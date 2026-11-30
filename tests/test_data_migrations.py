@@ -71,6 +71,7 @@ from pydantic import (
     RootModel,
     Strict,
     StringConstraints,
+    Tag,
     TypeAdapter,
     ValidationError,
     WrapSerializer,
@@ -9841,6 +9842,199 @@ def test__request_body_migration__with_union_of_models_as_body__should_stay_as_b
 
     for version_client in clients.values():
         assert version_client.post(test_path, json={"o": 1}).json() == {"other_value": 1}
+
+
+class _TaggedWithInt(BaseModel):
+    kind: Literal["int"] = "int"
+    number: int
+
+
+class _TaggedWithSerializationAlias(BaseModel):
+    kind: Literal["name"] = "name"
+    name: str = Field(serialization_alias="out_name")
+
+
+class _UnionMemberWithExtraForbid(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    value: Optional[int] = Field(default=None, validation_alias="v", serialization_alias="s")
+
+
+_SubUnionAlias = TypeAliasType("_SubUnionAlias", Union[OtherInnerSchema, InnerSchemaWithValidationAlias])
+_RepeatedUnionAlias = TypeAliasType(
+    "_RepeatedUnionAlias",
+    Union[_SubUnionAlias, Annotated[_SubUnionAlias, Field(description="sub")], int],
+)
+_SingleModelAlias = TypeAliasType("_SingleModelAlias", InnerSchemaWithValidationAlias)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "payload", "expected"),
+    [
+        pytest.param(
+            Union[OtherInnerSchema, InnerSchemaWithValidationAlias],
+            {"v": 1},
+            {"value": 1},
+            id="union",
+        ),
+        pytest.param(
+            OtherInnerSchema | InnerSchemaWithValidationAlias,
+            {"v": 1},
+            {"value": 1},
+            id="pep604_union",
+        ),
+        pytest.param(
+            Optional[Union[OtherInnerSchema, InnerSchemaWithValidationAlias]],
+            {"v": 1},
+            {"value": 1},
+            id="optional_union",
+        ),
+        pytest.param(
+            Union[OtherInnerSchema, _UnionMemberWithExtraForbid],
+            {"v": 1},
+            {"value": 1},
+            id="extra_forbid_member",
+        ),
+        pytest.param(
+            Annotated[
+                Union[Annotated[_TaggedWithInt, Tag("int")], Annotated[_TaggedWithSerializationAlias, Tag("name")]],
+                Field(discriminator="kind"),
+            ],
+            {"kind": "name", "name": "a"},
+            {"kind": "name", "name": "a"},
+            id="discriminated_union",
+        ),
+        pytest.param(
+            Annotated[Union[OtherInnerSchema, InnerSchemaWithValidationAlias], AfterValidator(lambda v: v)],
+            {"v": 1},
+            {"value": 1},
+            id="after_validator_on_union",
+        ),
+        pytest.param(
+            Union[OtherInnerSchema, Annotated[InnerSchemaWithValidationAlias, AfterValidator(lambda v: v)]],
+            {"v": 1},
+            {"value": 1},
+            id="after_validator_on_member",
+        ),
+        pytest.param(
+            Annotated[_RepeatedUnionAlias, Body()],
+            {"v": 1},
+            {"value": 1},
+            id="nested_repeated_type_alias_union",
+        ),
+        pytest.param(
+            Annotated[_SingleModelAlias, Body()],
+            {"v": 1},
+            {"value": 1},
+            id="single_model_type_alias",
+        ),
+    ],
+)
+def test__request_body_migration__with_union_body_whose_matching_member_has_serialization_alias__head_should_get_value(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+    annotation: Any,
+    payload: dict[str, Any],
+    expected: dict[str, Any],
+):
+    @router.post(test_path)
+    async def endpoint(body: annotation):
+        return body.model_dump()
+
+    clients = create_versioned_clients(version_change())
+
+    for version_client in clients.values():
+        assert version_client.post(test_path, json=payload).json() == expected
+
+
+def test__request_body_migration__with_union_member_migration_and_serialization_alias__head_should_get_migrated_value(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+):
+    class UnionMemberWithMigratedField(BaseModel):
+        name: str = Field(serialization_alias="out_name")
+        count: int
+
+    @router.post(test_path)
+    async def endpoint(body: Union[OtherInnerSchema, UnionMemberWithMigratedField]):
+        return body.model_dump()
+
+    @convert_request_to_next_version_for(UnionMemberWithMigratedField)
+    def migrator(request: RequestInfo):
+        request.body["count"] = request.body.pop("old_count")
+
+    clients = create_versioned_clients(
+        version_change(
+            schema(UnionMemberWithMigratedField).field("count").had(name="old_count"),
+            migrator=migrator,
+        )
+    )
+
+    assert clients["2000-01-01"].post(test_path, json={"name": "a", "old_count": 3}).json() == {
+        "name": "a",
+        "count": 3,
+    }
+    assert clients["2001-01-01"].post(test_path, json={"name": "a", "count": 5}).json() == {
+        "name": "a",
+        "count": 5,
+    }
+
+
+class _OptionalMemberWithSerializationAlias(BaseModel):
+    value: Optional[int] = Field(default=None, validation_alias="v", serialization_alias="s")
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected"),
+    [
+        pytest.param(
+            Union[OtherInnerSchema, _OptionalMemberWithSerializationAlias],
+            {"value": None},
+            id="optional_field",
+        ),
+        pytest.param(
+            Annotated[
+                Union[OtherInnerSchema, InnerSchemaWithValidationAlias],
+                BeforeValidator(lambda data: data),
+            ],
+            FAILS_AS_BEFORE,
+            id="before_validator_on_union",
+        ),
+        pytest.param(
+            Union[
+                OtherInnerSchema,
+                Annotated[InnerSchemaWithValidationAlias, BeforeValidator(lambda data: data)],
+            ],
+            FAILS_AS_BEFORE,
+            id="before_validator_on_member",
+        ),
+        pytest.param(
+            Union[OtherInnerSchema, OnErrorOmit[_OptionalMemberWithSerializationAlias]],
+            {"value": None},
+            id="on_error_omit_on_member",
+        ),
+    ],
+)
+def test__request_body_migration__with_unsafe_or_non_failing_union_member__should_stay_as_before(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+    annotation: Any,
+    expected: Any,
+):
+    @router.post(test_path)
+    async def endpoint(body: annotation):
+        return body.model_dump()
+
+    clients = create_versioned_clients(version_change())
+
+    for version_client in clients.values():
+        if expected is FAILS_AS_BEFORE:
+            with pytest.raises(CadwynHeadRequestValidationError):
+                version_client.post(test_path, json={"v": 1})
+        else:
+            assert version_client.post(test_path, json={"v": 1}).json() == expected
 
 
 def test__request_body_migration__with_after_model_validator_and_extra_forbid__head_should_get_the_values(

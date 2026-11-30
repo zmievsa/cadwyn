@@ -95,9 +95,6 @@ _FASTAPI_DEVIATIONS: dict[str, str] = {
     "list_of_models_in_request_body_with_dependency_overrides": (
         "List and dict bodies lose extra keys and set fields in apps with dependency overrides (#566)"
     ),
-    "union_with_serialization_alias_in_request_body": (
-        "Head validates the dump of a union body by its serialization aliases (#681)"
-    ),
     "dependency_with_side_effect": "Dependencies run twice: for the request's version and for head (#220)",
     "background_task_of_dependency_with_tasks_param": (
         "Dependencies run twice, so the background tasks that they add run twice (#220, #568)"
