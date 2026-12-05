@@ -5,6 +5,10 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Union request bodies whose matching member has a field with a `serialization_alias` (or another validation alias that differs from its serialization key, or an `extra="forbid"` model with one) no longer fail validation with a 500 `CadwynHeadRequestValidationError` when Cadwyn re-validates the dumped body on the HEAD route ([#681](https://github.com/zmievsa/cadwyn/issues/681)).
+
 ## [9.1.0]
 
 These are the changes since 9.0.0. The release candidate 9.1.0rc1 had all of them except the last two entries under Changed and the last entry under Fixed.
