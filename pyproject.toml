@@ -177,6 +177,9 @@ filterwarnings = [
     # Starlette's test client still imports the alias deprecated in AnyIO 4.15.
     'ignore:The anyio\.abc\.BlockingPortal alias is deprecated, use anyio\.from_thread\.BlockingPortal instead\.:DeprecationWarning:starlette\.testclient',
 
+    # FastAPI imports the logs API that opentelemetry-api 1.46 deprecated: https://github.com/fastapi/fastapi/discussions/16870
+    'ignore:The opentelemetry\._logs module is deprecated:DeprecationWarning:fastapi\.telemetry\._api',
+
     # Older pydantic syntax is currently supported.
     "ignore:Using extra keyword arguments on `Field` is deprecated:DeprecationWarning:pydantic.fields",
     "ignore:Pydantic V1 style `@root_validator` validators are deprecated:pydantic.PydanticDeprecatedSince20",
