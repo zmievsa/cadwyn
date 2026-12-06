@@ -32,6 +32,7 @@ from cadwyn_core._utils import (
 from ._core_schema import (
     _CORE_SCHEMA_DEFINITIONS,
     _CORE_SCHEMA_ERRORS,
+    _UNION_SCHEMA_TYPES,
     _do_compiled_aliases_match,
     _get_model_inner_core_schema,
     _get_validation_paths,
@@ -51,7 +52,7 @@ else:
 _RESTORATION = threading.local()
 
 
-def _rescue_body(body_field: "ModelField", data: Any) -> Any:
+def _rescue_body(body_field: "ModelField", data: Any, *, dumped_model: Union[type[BaseModel], None] = None) -> Any:
     """Restore the validation aliases of a `model_dump(by_alias=True)` body only if it surely fails validation as is.
 
     The dump uses serialization aliases, which can differ from what a field validates
@@ -59,15 +60,25 @@ def _rescue_body(body_field: "ModelField", data: Any) -> Any:
     That makes the body surely fail when a required field, or a model that forbids extra keys, gets a dumped key
     instead of a validation key. Bodies that the field accepts as they are stay exactly as they are, even if a field
     gets its default instead of its value. Anything that the restoration plans of the models don't cover is left as is.
+    For union bodies, `dumped_model` is the model of the request's version whose dump `data` is.
     """
     annotation = body_field.field_info.annotation
-    # Most bodies have no fields without which they fail, so they aren't walked at all
-    if not _annotation_reaches_models_with(annotation, _get_failing_renames, all_fields=False):
-        return data
     spec = _get_restorer_spec(annotation)
-    if spec is None or not _is_body_field_safe(body_field, spec):
+    if spec is not None:
+        # Most bodies have no fields without which they fail, so they aren't walked at all
+        if not _annotation_reaches_models_with(annotation, _get_failing_renames, all_fields=False):
+            return data
+        if not _is_body_field_safe(body_field, spec):
+            return data
+        return _restore_surely_failing_data(spec, data)
+    if dumped_model is None:
         return data
-    return _restore_surely_failing_data(spec, data)
+    head_model = getattr(dumped_model, "__cadwyn_original_model__", dumped_model)
+    if not _reaches_models_with(head_model, _get_failing_renames, all_fields=False):
+        return data
+    if head_model not in _get_safe_union_models(body_field):
+        return data
+    return _restore_surely_failing_data(("model", head_model), data)
 
 
 def _rescue_model_data(model: type[BaseModel], data: Any) -> Any:
@@ -199,6 +210,19 @@ def _get_field_serializers(model: type[BaseModel], name: str) -> list[Callable[.
 
 
 _IS_BODY_FIELD_SAFE: "dict[int, tuple[ModelField, bool]]" = {}
+_SAFE_UNION_MODELS: "dict[int, tuple[ModelField, frozenset[type[BaseModel]]]]" = {}
+
+
+def _unwrap_safe_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap schema wrappers that don't alter the input data before validation."""
+    # `OnErrorOmit` and other defaults that swallow errors make invalid data pass, so we stop at them
+    while (
+        schema["type"] in ("definition-ref", "nullable", "default", "function-after") or _is_renamed_key_check(schema)
+    ) and schema.get("on_error", "raise") == "raise":
+        schema = (
+            _CORE_SCHEMA_DEFINITIONS[schema["schema_ref"]] if schema["type"] == "definition-ref" else schema["schema"]
+        )
+    return schema
 
 
 def _is_body_field_safe(body_field: "ModelField", spec: "_RestorerSpec") -> bool:
@@ -214,16 +238,7 @@ def _is_body_field_safe(body_field: "ModelField", spec: "_RestorerSpec") -> bool
     try:
         schema = _register_core_schema_definitions(cast("dict[str, Any]", body_field._type_adapter.core_schema))
         while True:
-            # `OnErrorOmit` and other defaults that swallow errors make invalid data pass, so we stop at them
-            while (
-                schema["type"] in ("definition-ref", "nullable", "default", "function-after")
-                or _is_renamed_key_check(schema)
-            ) and schema.get("on_error", "raise") == "raise":
-                schema = (
-                    _CORE_SCHEMA_DEFINITIONS[schema["schema_ref"]]
-                    if schema["type"] == "definition-ref"
-                    else schema["schema"]
-                )
+            schema = _unwrap_safe_schema(schema)
             kind, inner = spec
             # The model's own validators and serializers are covered by its restoration plan,
             # and the keys of dicts are never renamed
@@ -236,6 +251,43 @@ def _is_body_field_safe(body_field: "ModelField", spec: "_RestorerSpec") -> bool
         is_safe = False
     _IS_BODY_FIELD_SAFE[id(body_field)] = (body_field, is_safe)
     return is_safe
+
+
+def _get_safe_union_models(body_field: "ModelField") -> frozenset[type[BaseModel]]:
+    """Return the models that the union body field validates without outer validators or error-swallowing defaults."""
+    cached = _SAFE_UNION_MODELS.get(id(body_field))
+    if cached is not None and cached[0] is body_field:
+        return cached[1]
+    models: set[type[BaseModel]] = set()
+    try:
+        schema = _unwrap_safe_schema(
+            _register_core_schema_definitions(cast("dict[str, Any]", body_field._type_adapter.core_schema))
+        )
+        if schema["type"] in _UNION_SCHEMA_TYPES:
+            stack = [schema]
+            seen_unions = {id(schema)}
+            while stack:
+                union_schema = stack.pop()
+                choices = (
+                    union_schema["choices"].values()
+                    if union_schema["type"] == "tagged-union"
+                    else union_schema["choices"]
+                )
+                for choice in choices:
+                    choice_schema = _unwrap_safe_schema(choice[0] if isinstance(choice, tuple) else choice)
+                    if choice_schema["type"] in _UNION_SCHEMA_TYPES:
+                        if id(choice_schema) not in seen_unions:
+                            seen_unions.add(id(choice_schema))
+                            stack.append(choice_schema)
+                    elif choice_schema["type"] == "model":
+                        models.add(choice_schema["cls"])
+        elif schema["type"] == "model":
+            models.add(schema["cls"])
+    except _CORE_SCHEMA_ERRORS:  # pragma: no cover # FastAPI and Pydantic don't build such schemas
+        models.clear()
+    result = frozenset(models)
+    _SAFE_UNION_MODELS[id(body_field)] = (body_field, result)
+    return result
 
 
 # What the restoration does with a value: `("list", item_spec)`, `("dict", value_spec)`, or `("model", model)`

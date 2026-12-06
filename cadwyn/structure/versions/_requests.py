@@ -157,7 +157,9 @@ async def _migrate_request(
             head_dependant, head_route, body_for_solving, embed_body_fields=embed_body_fields
         )
     elif dumped_body is not None:
-        body_for_solving = _rescue_body(head_dependant.body_params[0], body_with_head_members)
+        body_for_solving = _rescue_body(
+            head_dependant.body_params[0], body_with_head_members, dumped_model=type(dumped_body)
+        )
         body_for_solving = await _encode_json_values(
             request,
             head_dependant,
