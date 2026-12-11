@@ -7953,6 +7953,52 @@ def test__request_body_migration__with_upload_file_read_by_cached_dependency__sh
         assert version_client.post(test_path, files={"upload": b"HEADERdata"}).json() == ["HE", "ADERdata"]
 
 
+async def _store_upload_contents(request: Request, upload: bytes = File()) -> None:
+    request.state.contents = upload.decode()
+
+
+async def _move_upload_on_its_second_run(request: Request, upload: UploadFile = File()) -> None:
+    request.state.runs = getattr(request.state, "runs", 0) + 1
+    if request.state.runs == 2:
+        await upload.seek(2)
+
+
+async def _prepare_upload(_: None = Depends(_move_upload_on_its_second_run)) -> None:
+    pass
+
+
+_WRAPPED_PREPARE_UPLOAD = Security(_prepare_upload, scopes=["s"])
+
+
+def test__request_body_migration__with_upload_file_moved_by_a_security_dependency__should_stay_as_before(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+):
+    @router.post(
+        test_path,
+        dependencies=[Depends(_store_upload_contents), _WRAPPED_PREPARE_UPLOAD, _WRAPPED_PREPARE_UPLOAD],
+    )
+    async def endpoint(request: Request):
+        return request.state.contents
+
+    clients = create_versioned_clients(
+        version_change(
+            cadwyn_endpoint(test_path, ["POST"]).had(
+                dependencies=[
+                    Depends(_store_upload_contents),
+                    _WRAPPED_PREPARE_UPLOAD,
+                    # FastAPI counts this one apart from the copy inside the wrapper, so it moves the file twice
+                    Security(_move_upload_on_its_second_run, scopes=["s"]),
+                ]
+            )
+        )
+    )
+
+    assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == ""
+    assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
+
+
 async def _parse_form(request: Request) -> dict[str, Any]:
     return dict(await request.form())
 

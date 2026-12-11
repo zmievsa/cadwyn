@@ -12,6 +12,11 @@ from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_dependant
 from fastapi.routing import APIRoute
 
+try:  # FastAPI >= 0.158.2 drops the scopes of a dependency that doesn't use them from the cache key
+    from fastapi.dependencies.models import _uses_scopes as _fastapi_uses_scopes
+except ImportError:  # pragma: no cover # older FastAPI keys every scope
+    _fastapi_uses_scopes = None
+
 
 def _iter_dependants_that_fastapi_solves(  # pragma: no cover # FastAPI >= 0.158.2
     dependant: Dependant, route: APIRoute
@@ -53,13 +58,31 @@ def _iter_dependencies(
     """
     for sub_dependant in dependant.dependencies:
         call = sub_dependant.call
-        scopes = tuple(sorted({*(sub_dependant.parent_oauth_scopes or ()), *(sub_dependant.own_oauth_scopes or ())}))
+        scopes = _scopes_of_cache_key(sub_dependant)
         # Same lookup as in FastAPI, which only looks up overrides when there are any
         if dependency_overrides and (override := dependency_overrides.get(call, call)) is not call:
             yield (_OVERRIDE_KEY, call, id(override), scopes, sub_dependant.scope), None
         else:
             yield (call, scopes, sub_dependant.scope), sub_dependant
             yield from _iter_dependencies(sub_dependant, dependency_overrides)
+
+
+def _scopes_of_cache_key(sub_dependant: Dependant) -> tuple[str, ...]:
+    """Return the security scopes that FastAPI keeps in the cache key of the dependency, in its order.
+
+    FastAPI keys a dependency that uses scopes by all of its scopes, inherited ones included, and every other
+    dependency without any, so a scope that a parent passes on does not make two calls of the same dependency
+    equal when one of them has scopes of its own.
+    """
+    if not _scopes_are_in_cache_key(sub_dependant):
+        return ()
+    return tuple(sorted({*(sub_dependant.parent_oauth_scopes or ()), *(sub_dependant.own_oauth_scopes or ())}))
+
+
+def _scopes_are_in_cache_key(sub_dependant: Dependant) -> bool:
+    if _fastapi_uses_scopes is None:  # pragma: no cover # FastAPI < 0.158.2 keeps the scopes of every dependency
+        return True
+    return _fastapi_uses_scopes(dependant=sub_dependant)
 
 
 # Overrides stay alive in the overrides dict, so their ids identify them while we compare the trees

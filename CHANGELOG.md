@@ -5,6 +5,10 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- A versioned route no longer rewinds an uploaded file when one of its copies of a dependency has security scopes of its own and the head route's copies don't, because FastAPI counts those copies apart while Cadwyn counted them as one; the extra run that moved the file is left as it is ([#696](https://github.com/zmievsa/cadwyn/issues/696)).
+
 ## [9.1.0]
 
 These are the changes since 9.0.0. The release candidate 9.1.0rc1 had all of them except the last two entries under Changed and the last entry under Fixed.

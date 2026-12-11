@@ -456,6 +456,8 @@ _PRE_SPLIT_METADATA: dict[str, dict[str, tuple[str, Union[str, None]]]] = {
         "_restore_surely_failing_data": ("cadwyn.structure.versions", "_restore_surely_failing_data"),
         "_rewind_uploads_read_by_fastapi": ("cadwyn.structure.versions", "_rewind_uploads_read_by_fastapi"),
         "_run_request_migration": ("cadwyn.structure.versions", "_run_request_migration"),
+        "_scopes_are_in_cache_key": ("cadwyn.structure.versions", "_scopes_are_in_cache_key"),
+        "_scopes_of_cache_key": ("cadwyn.structure.versions", "_scopes_of_cache_key"),
         "_set_restored_child": ("cadwyn.structure.versions", "_set_restored_child"),
         "_split_spec": ("cadwyn.structure.versions", "_split_spec"),
         "_summarize_core_schema_unit": ("cadwyn.structure.versions", "_summarize_core_schema_unit"),
