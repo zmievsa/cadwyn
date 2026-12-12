@@ -13,6 +13,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ### Fixed
 
+- Type checkers now accept `Annotated[T, Depends(f)]` in the dependency lists of `Cadwyn()` and `endpoint(...).had()` ([#697](https://github.com/zmievsa/cadwyn/issues/697)).
+
 - Cadwyn preserves the upload position when an older API version makes an extra dependency call through an override ([#696](https://github.com/zmievsa/cadwyn/issues/696)).
 - With Pydantic before 2.14.3, the unresolved return annotation in [#324](https://github.com/zmievsa/cadwyn/issues/324) no longer causes an `ImportError` on the first request. Cadwyn now responds like FastAPI in that case. Thanks to @akash-algo1 for the original fix and optimization in [#688](https://github.com/zmievsa/cadwyn/pull/688).
 - Cadwyn no longer rewinds a `bytes` upload for HEAD when an older API version calls a dependency more often and that extra call moves the file. This can happen when the versions declare the same number of dependencies but differ in their order, `use_cache` settings, or security scopes ([#695](https://github.com/zmievsa/cadwyn/issues/695), [#696](https://github.com/zmievsa/cadwyn/issues/696)). Thanks to @Beehtrix for the original security scope fix and regression test in [#698](https://github.com/zmievsa/cadwyn/pull/698).

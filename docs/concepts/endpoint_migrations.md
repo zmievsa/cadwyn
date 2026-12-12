@@ -34,6 +34,8 @@ If you want to change an endpoint attribute (like description) in a new version,
 
 However, a migration is required only if it is a breaking change for your users.
 
+Both `Cadwyn(dependencies=...)` and `endpoint(...).had(dependencies=...)` accept `Depends(f)` and `Annotated[T, Depends(f)]`. For example, if you already use `CurrentUser = Annotated[User, Depends(get_user)]`, you can reuse it in `.had(dependencies=[CurrentUser])`.
+
 ### Warning: dependency changes
 
 Changing FastAPI endpoint dependencies affects only the initial validation. Cadwyn runs your altered dependencies for each request to the endpoint, but your endpoint code always uses the HEAD version of your dependencies.

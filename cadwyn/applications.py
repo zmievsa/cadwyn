@@ -17,7 +17,7 @@ from fastapi.openapi.docs import (
     get_swagger_ui_oauth2_redirect_html,
 )
 from fastapi.openapi.utils import get_openapi
-from fastapi.params import Depends
+from fastapi.params import Dependency, Depends
 from fastapi.responses import HTMLResponse
 from fastapi.routing import _EffectiveRouteContext, _iter_routes_with_context
 from fastapi.templating import Jinja2Templates
@@ -125,7 +125,7 @@ class Cadwyn(FastAPI):
         openapi_url: Union[str, None] = "/openapi.json",
         openapi_tags: Union[list[dict[str, Any]], None] = None,
         servers: Union[list[dict[str, Union[str, Any]]], None] = None,
-        dependencies: Union[Sequence[Depends], None] = None,
+        dependencies: Union[Sequence[Dependency], None] = None,
         default_response_class: type[Response] = JSONResponse,
         redirect_slashes: bool = True,
         routes: Union[list[BaseRoute], None] = None,
