@@ -12,7 +12,7 @@ from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_dependant
 from fastapi.routing import APIRoute
 
-from ._compat import _get_cache_key
+from ._compat import _get_cache_key, _get_oauth_scopes
 
 
 def _iter_dependants_that_fastapi_solves(  # pragma: no cover # FastAPI >= 0.158.2
@@ -49,8 +49,7 @@ def _iter_dependencies(
     Use FastAPI's own key so scopes and generator lifetimes match the installed version.
     Versioned callables compare equal to their originals. Overrides may be unhashable,
     so we also compare them by identity while retaining the original dependency's key.
-    FastAPI solves the dependant of an override instead of the overridden dependency, so for an overridden
-    dependency we yield no dependant and skip its sub-dependencies.
+    Count calls under overrides, but keep files read only by overrides out of the set of files to rewind.
     """
     for sub_dependant in dependant.dependencies:
         call = sub_dependant.call
@@ -60,6 +59,19 @@ def _iter_dependencies(
             key = _get_cache_key(dependant=sub_dependant)
         # Same lookup as in FastAPI, which only looks up overrides when there are any
         if dependency_overrides and (override := dependency_overrides.get(call, call)) is not call:
+            replacement = get_dependant(
+                path=cast("str", sub_dependant.path),
+                call=override,
+                name=sub_dependant.name,
+                parent_oauth_scopes=(
+                    _get_oauth_scopes(dependant=sub_dependant)
+                    if _get_oauth_scopes is not None
+                    else getattr(sub_dependant, "oauth_scopes")  # noqa: B009
+                ),
+                scope=sub_dependant.scope,
+            )
+            for child_key, use_cache, _ in _iter_dependencies(replacement, dependency_overrides):
+                yield child_key, use_cache, None
             yield (_OVERRIDE_KEY, key, id(override)), sub_dependant.use_cache, None
         else:
             yield from _iter_dependencies(sub_dependant, dependency_overrides)

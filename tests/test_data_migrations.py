@@ -7691,6 +7691,26 @@ async def _skip_nothing(upload: UploadFile = File()) -> None:
     raise NotImplementedError
 
 
+def test__request_body_migration__extra_call_under_override__should_preserve_upload_position(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    store = Depends(_store_upload)
+    uncached = Depends(_uncached_preparation)
+    overridden = Depends(_skip_nothing)
+
+    @router.post(test_path, dependencies=[store, uncached, overridden])
+    async def endpoint(request: Request):
+        return request.state.contents
+
+    clients = create_versioned_clients(
+        version_change(cadwyn_endpoint(test_path, ["POST"]).had(dependencies=[store, overridden, uncached]))
+    )
+    clients["2000-01-01"].app.dependency_overrides[_skip_nothing] = _cached_preparation
+
+    assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
+    assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == ""
+
+
 def test__request_body_migration__with_bytes_moved_by_dependency_of_every_version__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
