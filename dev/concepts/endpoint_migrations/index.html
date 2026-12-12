@@ -2016,6 +2016,7 @@
     <span class="p">)</span>
 </code></pre></div>
 <p>However, a migration is required only if it is a breaking change for your users.</p>
+<p>Both <code>Cadwyn(dependencies=...)</code> and <code>endpoint(...).had(dependencies=...)</code> accept <code>Depends(f)</code> and <code>Annotated[T, Depends(f)]</code>. For example, if you already use <code>CurrentUser = Annotated[User, Depends(get_user)]</code>, you can reuse it in <code>.had(dependencies=[CurrentUser])</code>.</p>
 <h3 id="warning-dependency-changes">Warning: dependency changes<a class="headerlink" href="#warning-dependency-changes" title="Permanent link">&para;</a></h3>
 <p>Changing FastAPI endpoint dependencies affects only the initial validation. Cadwyn runs your altered dependencies for each request to the endpoint, but your endpoint code always uses the HEAD version of your dependencies.</p>
 <p>Also note that if some of your dependencies are added at app/router level, they <strong>are</strong> going to be overwritten by the instructions above. This is usually safe because all the necessary dependencies still run on the HEAD version.</p>
