@@ -7,6 +7,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Union,
+    cast,
 )
 
 from fastapi import BackgroundTasks, params
@@ -19,15 +20,25 @@ from pydantic import BaseModel
 from starlette.datastructures import FormData
 
 from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
+from cadwyn_core._utils import lenient_issubclass
 from cadwyn_core.exceptions import (
     CadwynHeadRequestValidationError,
 )
+from cadwyn_core.schema_generation import generate_versioned_models
 from cadwyn_core.structure.common import VersionType
 from cadwyn_core.structure.data import (
     RequestInfo,
 )
 from cadwyn_core.structure.versions._aliases import _rescue_body
 from cadwyn_core.structure.versions._common import _CADWYN_REQUEST_PARAM_NAME
+from cadwyn_core.structure.versions._core_schema import (
+    _CORE_SCHEMA_DEFINITIONS,
+    _CORE_SCHEMA_ERRORS,
+    _get_child_core_schemas,
+    _has_core_schema_of_types,
+    _is_custom_serialization,
+    _register_core_schema_definitions,
+)
 from cadwyn_core.structure.versions._enums import (
     _can_body_have_lazy_iterators,
     _can_lazy_items_be_plain_enum_copies,
@@ -75,6 +86,104 @@ from ._uploads import (
 
 if TYPE_CHECKING:
     from cadwyn_core.structure.versions._bundle import VersionBundle
+
+
+# Whether the head validates the client's body as the route of the version does, by `(versions, version, model)`,
+# holding the bundle so that the id of a bundle that Python has reused doesn't give a wrong answer
+_HEAD_VALIDATES_CLIENT_BODY: "dict[tuple[int, str, type[BaseModel]], tuple[VersionBundle, bool]]" = {}
+
+
+def _head_validates_the_client_body(
+    versions: "VersionBundle",
+    current_version: VersionType,
+    route: APIRoute,
+    head_dependant: Dependant,
+    *,
+    embed_body_fields: bool,
+) -> bool:
+    """Whether the head validates what the client has sent exactly as the route of the request's version does.
+
+    If it does, the head gets the client's body instead of the dump of the version's model, as in plain FastAPI,
+    because the dump isn't the input that the model's validators and serializers are written for
+    (https://github.com/zmievsa/cadwyn/issues/682). Only bodies that a version change doesn't touch count:
+    an older version validates its own models, and the head must get their data, not the client's.
+    """
+    if embed_body_fields or len(head_dependant.body_params) != 1 or route.body_field is None:
+        return False
+    head_annotation = head_dependant.body_params[0].field_info.annotation
+    if not isinstance(head_annotation, type) or not lenient_issubclass(head_annotation, BaseModel):
+        return False
+    # The route of a version has its copies of the head models, which name the models that they copy
+    version_annotation = route.body_field.field_info.annotation
+    if getattr(version_annotation, "__cadwyn_original_model__", version_annotation) is not head_annotation:
+        return False
+    # `Json[...]` bodies have their own encoding, which the client's body would skip
+    if _get_route_json_values_plan(head_dependant, route, embed_body_fields=embed_body_fields) is not None:
+        return False
+    try:
+        head_body_schema = _register_core_schema_definitions(
+            cast("dict[str, Any]", head_dependant.body_params[0]._type_adapter.core_schema)
+        )
+        if _has_core_schema_of_types(head_body_schema, frozenset({"json"})):
+            return False
+    except _CORE_SCHEMA_ERRORS:
+        return False
+    cache_key = (id(versions), current_version, head_annotation)
+    cached = _HEAD_VALIDATES_CLIENT_BODY.get(cache_key)
+    if cached is not None and cached[0] is versions:
+        return cached[1]
+    generator = generate_versioned_models(versions)[current_version]
+    result = not generator.validates_models_that_differ_from_head(
+        [head_annotation]
+    ) and not _is_dump_of_body_valid_input(head_annotation)
+    _HEAD_VALIDATES_CLIENT_BODY[cache_key] = (versions, result)
+    return result
+
+
+@functools.cache
+def _is_dump_of_body_valid_input(model: type[BaseModel]) -> bool:
+    """Whether the dump of the model is valid input for it, e.g. it has no custom serializers or raw-input validators.
+
+    A serializer can turn a value into something that the model doesn't accept as input, such as an `int` into a `str`,
+    and a model validator that gets the raw input can read keys that the dump doesn't have, so their dumps are not
+    what the client has sent to the head (https://github.com/zmievsa/cadwyn/issues/682).
+    """
+    decorators = model.__pydantic_decorators__
+    if any(info.info.mode in ("before", "plain", "wrap") for info in decorators.model_validators.values()):
+        return False
+    try:
+        schema = _register_core_schema_definitions(cast("dict[str, Any]", model.__pydantic_core_schema__))
+    except _CORE_SCHEMA_ERRORS:
+        # An unreadable schema is not a reason to change what the head gets
+        return True
+    return not _has_custom_serialization(schema)
+
+
+def _has_custom_serialization(schema: Any) -> bool:
+    """Whether the core schema has a serializer that changes the values that `model_dump()` writes."""
+    stack = [schema]
+    seen: set[int] = set()
+    seen_refs: set[str] = set()
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if _is_custom_serialization(node.get("serialization")):
+            return True
+        try:
+            if node["type"] == "definition-ref":
+                ref = node["schema_ref"]
+                if ref not in seen_refs:
+                    seen_refs.add(ref)
+                    definition = _CORE_SCHEMA_DEFINITIONS.get(ref)
+                    if definition is not None:
+                        stack.append(definition)
+                continue
+            stack.extend(_get_child_core_schemas(node))
+        except _CORE_SCHEMA_ERRORS:
+            continue
+    return False
 
 
 async def _migrate_request(
@@ -157,16 +266,28 @@ async def _migrate_request(
             head_dependant, head_route, body_for_solving, embed_body_fields=embed_body_fields
         )
     elif dumped_body is not None:
-        body_for_solving = _rescue_body(head_dependant.body_params[0], body_with_head_members)
-        body_for_solving = await _encode_json_values(
-            request,
-            head_dependant,
-            head_route,
-            route,
-            body_for_solving,
-            client_json_strings,
-            embed_body_fields=embed_body_fields,
-        )
+        if (
+            not has_run_migrations
+            and hasattr(request, "_json")
+            and _head_validates_the_client_body(
+                versions, current_version, route, head_dependant, embed_body_fields=embed_body_fields
+            )
+        ):
+            # The head validates what the client sent, as in plain FastAPI. The dump of the body is not its input:
+            # a field serializer or a before-model validator makes the dump something that the head doesn't accept
+            # (https://github.com/zmievsa/cadwyn/issues/682).
+            body_for_solving = request._json
+        else:
+            body_for_solving = _rescue_body(head_dependant.body_params[0], body_with_head_members)
+            body_for_solving = await _encode_json_values(
+                request,
+                head_dependant,
+                head_route,
+                route,
+                body_for_solving,
+                client_json_strings,
+                embed_body_fields=embed_body_fields,
+            )
         form_model_lookup = await _get_form_model_lookup(
             request,
             head_dependant,

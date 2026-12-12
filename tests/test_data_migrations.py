@@ -9334,13 +9334,13 @@ class MoneyWithWrapSerializerOnNestedModel(BaseModel):
     ("model", "payload", "expected"),
     [
         pytest.param(MoneyWithFieldSerializerAndBeforeValidator, {"cents": 100}, 100, id="field_serializer"),
-        pytest.param(MoneyWithPlainSerializer, {"cents": 100}, 0, id="plain_serializer"),
-        pytest.param(MoneyWithWrapSerializer, {"cents": 100}, 0, id="wrap_serializer"),
-        pytest.param(MoneyWithModelSerializer, {"cents": 100}, 0, id="model_serializer"),
-        pytest.param(MoneyWithWrapValidator, {"cents": 100}, 100_000, id="wrap_model_validator"),
+        pytest.param(MoneyWithPlainSerializer, {"cents": 100}, 100, id="plain_serializer"),
+        pytest.param(MoneyWithWrapSerializer, {"cents": 100}, 100, id="wrap_serializer"),
+        pytest.param(MoneyWithModelSerializer, {"cents": 100}, 100, id="model_serializer"),
+        pytest.param(MoneyWithWrapValidator, {"cents": 100}, 100, id="wrap_model_validator"),
     ],
 )
-def test__request_body_migration__with_custom_serialization_or_model_validators__should_stay_as_before(
+def test__request_body_migration__with_custom_serialization_or_model_validators__should_keep_the_client_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -9354,7 +9354,7 @@ def test__request_body_migration__with_custom_serialization_or_model_validators_
 
     clients = create_versioned_clients(version_change())
 
-    # Known limitation: a serialized value might not be valid validation input, so we leave it as before
+    # The head gets what the client has sent, not the dump that serializers and validators have changed (#682)
     for version_client in clients.values():
         assert version_client.post(test_path, json=payload).json() == expected
 
@@ -9368,7 +9368,7 @@ def test__request_body_migration__with_custom_serialization_or_model_validators_
         pytest.param(MoneyWithWrapSerializerOnNestedModel, id="wrap_serializer_on_nested_model"),
     ],
 )
-def test__request_body_migration__with_custom_serialization_in_nested_model__should_stay_as_before(
+def test__request_body_migration__with_custom_serialization_in_nested_model__should_keep_the_client_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -9381,7 +9381,7 @@ def test__request_body_migration__with_custom_serialization_in_nested_model__sho
     clients = create_versioned_clients(version_change())
 
     for version_client in clients.values():
-        assert version_client.post(test_path, json={"m": {"cents": 100}}).json() == 0
+        assert version_client.post(test_path, json={"m": {"cents": 100}}).json() == 100
 
 
 class SchemaWithItemsThatAreOmittedOnError(BaseModel):
@@ -9424,7 +9424,7 @@ class MoneyWithSerializerTwoLevelsDeepAndSafeMoney(BaseModel):
     other_money: Cents = Field(validation_alias="o", serialization_alias="p")
 
 
-def test__request_body_migration__with_custom_serialization_two_levels_deep__should_only_restore_safe_fields(
+def test__request_body_migration__with_custom_serialization_two_levels_deep__should_keep_the_client_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -9437,7 +9437,7 @@ def test__request_body_migration__with_custom_serialization_two_levels_deep__sho
 
     payload = {"m": {"with_serializer": {"amount": 100}, "without_serializer": {"cents": 100}}, "o": {"cents": 100}}
     for version_client in clients.values():
-        assert version_client.post(test_path, json=payload).json() == [0, 0, 100]
+        assert version_client.post(test_path, json=payload).json() == [100, 100, 100]
 
 
 @pytest.mark.parametrize(
@@ -9824,10 +9824,12 @@ class SchemaWithNestedModelsSharingAnAlias(BaseModel):
         ),
         pytest.param(SchemaWithJson, {"v": "[1,2]"}, lambda b: b.value, [], id="json"),
         pytest.param(
-            SchemaWithCustomCoreSchemaType, {"v": 100}, lambda b: int(b.value), 0, id="custom_core_schema_type"
+            SchemaWithCustomCoreSchemaType, {"v": 100}, lambda b: int(b.value), 100, id="custom_core_schema_type"
         ),
-        pytest.param(SchemaWithSerializerInTypeAlias, {"v": 5}, lambda b: b.value, None, id="serializer_in_type_alias"),
-        pytest.param(SchemaWithDataclassWithFieldSerializer, {"v": {"x": 1}}, lambda b: b.value, None, id="dataclass"),
+        pytest.param(SchemaWithSerializerInTypeAlias, {"v": 5}, lambda b: b.value, 5, id="serializer_in_type_alias"),
+        pytest.param(
+            SchemaWithDataclassWithFieldSerializer, {"v": {"x": 1}}, lambda b: b.value, {"x": 1}, id="dataclass"
+        ),
         pytest.param(
             SchemaWithComputedFieldInExtraForbidModel, {"v": {"a": 1}}, lambda b: b.value, None, id="computed"
         ),
@@ -9835,11 +9837,11 @@ class SchemaWithNestedModelsSharingAnAlias(BaseModel):
             SchemaWithModelSerializerInNestedParentClass,
             {"inner": {"qq": 1}},
             lambda b: b.inner.q,
-            None,
+            1,
             id="model_serializer_in_nested_parent_class",
         ),
         pytest.param(
-            SchemaWithInheritedFieldSerializerChild, {"v": 5}, lambda b: b.value, None, id="inherited_serializer"
+            SchemaWithInheritedFieldSerializerChild, {"v": 5}, lambda b: b.value, 5, id="inherited_serializer"
         ),
         pytest.param(SchemaWithBeforeFieldValidator, {"t": "a,b"}, lambda b: b.tags, [], id="before_field_validator"),
         pytest.param(
@@ -9852,7 +9854,7 @@ class SchemaWithNestedModelsSharingAnAlias(BaseModel):
             SchemaWithBeforeValidatorReadingNestedDumpedKey,
             {"inner": {"v": 1}},
             lambda b: b.inner.a,
-            10,
+            1,
             id="model_validator_reading_nested_dumped_key",
         ),
         pytest.param(
@@ -9900,7 +9902,7 @@ class SchemaWithNestedModelsSharingAnAlias(BaseModel):
         ),
     ],
 )
-def test__request_body_migration__with_values_that_might_not_survive_the_dump__should_stay_as_before(
+def test__request_body_migration__with_lossy_dumps__should_keep_the_client_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -9915,7 +9917,7 @@ def test__request_body_migration__with_values_that_might_not_survive_the_dump__s
 
     clients = create_versioned_clients(version_change())
 
-    # Known limitation: Cadwyn can't know whether such dumped values are valid input, so it leaves them as before
+    # Serializers and raw-input validators change the dump, so the head gets what the client has sent (#682)
     for version_client in clients.values():
         assert version_client.post(test_path, json=payload).json() == expected
 
@@ -10240,7 +10242,7 @@ def test__request_body_migration__with_recursive_model__head_should_get_the_valu
         }
 
 
-def test__request_body_migration__with_custom_serialization_shared_by_nested_models__should_stay_as_before(
+def test__request_body_migration__with_custom_serialization_shared_by_nested_models__should_keep_the_client_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -10263,7 +10265,7 @@ def test__request_body_migration__with_custom_serialization_shared_by_nested_mod
     payload = {"f": {"money": {"cents": 100}}, "s": {"money": {"cents": 200}}}
 
     for version_client in clients.values():
-        assert version_client.post(test_path, json=payload).json() == [0, 0]
+        assert version_client.post(test_path, json=payload).json() == [100.0, 200.0]
 
 
 @pytest.mark.parametrize(
@@ -11097,7 +11099,7 @@ def test__request_body_migration__with_bulk_items_with_several_nested_models__he
         }
 
 
-def test__request_body_migration__with_safe_model_next_to_unsafe_one__should_restore_the_safe_one(
+def test__request_body_migration__with_safe_model_next_to_unsafe_one__should_keep_the_client_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -11114,7 +11116,7 @@ def test__request_body_migration__with_safe_model_next_to_unsafe_one__should_res
 
     class SchemaWithWrappers(BaseModel):
         unsafe_wrapper: WrapperWithUnsafeModel = Field(default_factory=WrapperWithUnsafeModel, validation_alias="u")
-        # Required, so that the head surely rejects the body as it is and we restore it
+        # The safe model keeps its values although the model next to it has a serializer
         safe_wrapper: WrapperWithSafeModel = Field(validation_alias="s")
 
     @router.post(test_path)
@@ -11125,7 +11127,7 @@ def test__request_body_migration__with_safe_model_next_to_unsafe_one__should_res
     payload = {"u": {"safe": {"q": 1}}, "s": {"safe": {"q": 2}}}
 
     for version_client in clients.values():
-        assert version_client.post(test_path, json=payload).json() == [0, 2]
+        assert version_client.post(test_path, json=payload).json() == [1, 2]
 
 
 def test__request_body_migration__with_json_form_field__should_stay_as_before(
