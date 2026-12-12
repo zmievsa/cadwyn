@@ -28,6 +28,7 @@ from uuid import UUID
 
 import anyio
 import fastapi
+import fastapi.params
 import httpx
 import pytest
 from annotated_types import GroupedMetadata
@@ -126,6 +127,7 @@ from cadwyn_core.structure.schemas import schema
 from cadwyn_core.structure.versions import Version, VersionBundle
 from tests._resources.utils import (
     FASTAPI_DISTINGUISHES_NULL_BODIES,
+    FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES,
     FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES,
     FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
     FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
@@ -7533,11 +7535,15 @@ class _EqualDependency:
     def __eq__(self, other: object) -> bool:
         return True if isinstance(other, _EqualDependency) else NotImplemented
 
-    async def __call__(self, upload: UploadFile = File()) -> None:
-        pass
+    async def __call__(self, request: Request, upload: UploadFile = File()) -> None:
+        await _prepare_upload_in_second_run(request, upload)
 
 
 _shared_dependency = _EqualDependency()
+# Before 0.157.0 the bytes reader consumes the file. From 0.167.0 the extra uncached call moves it to the end.
+_CONTENTS_AFTER_UNCACHED_COPY = (
+    "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES and not FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES else ""
+)
 
 
 @pytest.mark.parametrize(
@@ -7550,19 +7556,18 @@ _shared_dependency = _EqualDependency()
             "",
             id="same_override",
         ),
-        # Only FastAPI before 0.157.0 leaves the file at its end here
         pytest.param(
             Depends(_prepare_upload_in_second_run),
             Depends(_prepare_upload_in_second_run, use_cache=False),
             {},
-            "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else "",
+            _CONTENTS_AFTER_UNCACHED_COPY,
             id="uncached_copy",
         ),
         pytest.param(
             Depends(_shared_dependency, use_cache=False),
             Depends(_EqualDependency(), use_cache=False),
             {},
-            "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else "",
+            _CONTENTS_AFTER_UNCACHED_COPY,
             id="equal_callable",
         ),
     ],
@@ -7590,8 +7595,95 @@ def test__request_body_migration__with_bytes_and_old_version_dependency_like_a_h
     app = clients["2000-01-01"].app
     app.dependency_overrides.update(dependency_overrides)
 
-    # The old version runs one more dependency than the head, even though it looks like the head's one
+    # The old version declares one more dependency than the head, even though it looks like the head's one
     assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == expected_in_old_version
+    assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
+
+
+async def _cached_preparation(_: None = Depends(_prepare_upload_in_second_run)) -> None:
+    pass
+
+
+async def _uncached_preparation(_: None = Depends(_prepare_upload_in_second_run, use_cache=False)) -> None:
+    pass
+
+
+async def _prepare_and_yield(request: Request, upload: UploadFile = File()) -> typing.AsyncIterator[None]:
+    await _prepare_upload_in_second_run(request, upload)
+    yield
+
+
+async def _cached_generator(_: None = Depends(_prepare_and_yield)) -> None:
+    pass
+
+
+async def _uncached_generator(_: None = Depends(_prepare_and_yield, scope="request", use_cache=False)) -> None:
+    pass
+
+
+_SCOPED_PREPARATION = Security(_cached_preparation, scopes=["s"])
+
+
+@pytest.mark.parametrize(
+    ("head", "older", "expected"),
+    [
+        # An uncached call fills the cache, so reversing the order adds a call only in the older version.
+        pytest.param(
+            [Depends(_uncached_preparation), Depends(_cached_preparation)],
+            [Depends(_cached_preparation), Depends(_uncached_preparation)],
+            "",
+            id="cached_first",
+        ),
+        pytest.param(
+            [Depends(_uncached_generator), Depends(_cached_generator)],
+            [Depends(_cached_generator), Depends(_uncached_generator)],
+            "",
+            id="implicit_and_explicit_request_scope",
+        ),
+        # The nested dependency ignores the parent's scopes. The direct Security dependency has its own.
+        pytest.param(
+            [_SCOPED_PREPARATION, _SCOPED_PREPARATION],
+            [_SCOPED_PREPARATION, Security(_prepare_upload_in_second_run, scopes=["s"])],
+            "",
+            id="inherited_and_own_security_scopes",
+        ),
+        pytest.param(
+            [Depends(_prepare_upload_in_second_run)] * 2,
+            [Depends(_prepare_upload_in_second_run, use_cache=False)] * 2,
+            "" if FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES else "or",
+            id="route_dependencies",
+        ),
+        pytest.param(
+            [Depends(_cached_preparation), Depends(_uncached_preparation)],
+            [Depends(_cached_preparation), Depends(_uncached_preparation)],
+            "or",
+            id="both_call_twice",
+        ),
+        pytest.param(
+            [Depends(_prepare_upload_in_second_run)],
+            [Depends(_prepare_upload_in_second_run, use_cache=False)],
+            "or",
+            id="both_call_once",
+        ),
+    ],
+)
+def test__request_body_migration__with_same_number_of_dependencies__should_preserve_moves_by_extra_calls(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+    head: list[fastapi.params.Depends],
+    older: list[fastapi.params.Depends],
+    expected: str,
+):
+    @router.post(test_path, dependencies=[Depends(_store_upload), *head])
+    async def endpoint(request: Request):
+        return request.state.contents
+
+    clients = create_versioned_clients(
+        version_change(cadwyn_endpoint(test_path, ["POST"]).had(dependencies=[Depends(_store_upload), *older]))
+    )
+
+    assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == expected
     assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
 
 

@@ -3,6 +3,7 @@ import os
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import (
+    Hashable,
     Iterable,
     Iterator,
     Sequence,
@@ -104,7 +105,7 @@ def _get_bytes_file_params_of_dependencies(
     dependencies = list(_iter_dependencies(route.dependant, _get_dependency_overrides(route)))
     bytes_file_params = {
         param
-        for _, dependant in dependencies
+        for _, _, dependant in dependencies
         if dependant is not None
         for param in _get_bytes_file_params_of_fields(dependant.body_params)
     }
@@ -113,18 +114,27 @@ def _get_bytes_file_params_of_dependencies(
     head_dependencies = list(_iter_dependencies(head_dependant, _get_dependency_overrides(head_route)))
     bytes_file_params &= {
         param
-        for dependant in [head_dependant, *(dependant for _, dependant in head_dependencies)]
+        for dependant in [head_dependant, *(dependant for _, _, dependant in head_dependencies)]
         if dependant is not None
         for param in _get_bytes_file_params_of_fields(dependant.body_params)
     }
-    # Counted, so that a versioned route that runs a dependency more often than the head also counts as adding it
-    head_call_keys = Counter(call_key for call_key, _ in head_dependencies)
-    # A dependency that only the versioned route has won't run again for the head, so a rewind would undo what it
-    # did with a file. It can reach any file, e.g. through `Request.form()` or a sub-dependency that the head also
-    # has, so we leave the files of all dependencies as they are
-    if Counter(call_key for call_key, _ in dependencies) - head_call_keys:
+    # Keep the check for extra declarations. Even a cached dependency can read a file through its body params.
+    # An extra call can also move a file, even when both versions declare the same number of dependencies.
+    head_call_keys = Counter(call_key for call_key, _, _ in head_dependencies)
+    if (Counter(call_key for call_key, _, _ in dependencies) - head_call_keys) or (
+        _count_calls(dependencies) - _count_calls(head_dependencies)
+    ):
         return set()
     return bytes_file_params
+
+
+def _count_calls(dependencies: Iterable[tuple[Hashable, bool, object]]) -> Counter[Hashable]:
+    """Count calls in FastAPI's solve order. Even an uncached call fills the cache for later dependencies."""
+    calls: Counter[Hashable] = Counter()
+    for call_key, use_cache, _ in dependencies:
+        if not use_cache or call_key not in calls:
+            calls[call_key] += 1
+    return calls
 
 
 def _get_bytes_file_params_of_fields(fields: Sequence[ModelField]) -> list[tuple[str, bool]]:

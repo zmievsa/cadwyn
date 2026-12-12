@@ -36,3 +36,5 @@ FASTAPI_SUPPORTS_FORM_MODEL_UNIONS = _FASTAPI_MINOR_VERSION >= (0, 161)
 FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA = _FASTAPI_MINOR_VERSION >= (0, 153)
 # Since FastAPI 0.157.0, a form field takes the first of its aliases that has a value, not the values of all of them
 FASTAPI_TAKES_FIRST_ALIAS_OF_FORM_FIELDS_WITH_VALUE = _FASTAPI_MINOR_VERSION >= (0, 157)
+# Before 0.167.0, FastAPI cached dependencies in dependencies=[...] even with use_cache=False
+FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES = _FASTAPI_MINOR_VERSION >= (0, 167)
