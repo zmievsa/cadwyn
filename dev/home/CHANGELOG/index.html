@@ -10430,6 +10430,7 @@ Please follow <a href="https://keepachangelog.com/en/1.0.0/">the Keep a Changelo
 </ul>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <ul>
+<li>Cadwyn preserves the upload position when an older API version makes an extra dependency call through an override (<a href="https://github.com/zmievsa/cadwyn/issues/696">#696</a>).</li>
 <li>With Pydantic before 2.14.3, the unresolved return annotation in <a href="https://github.com/zmievsa/cadwyn/issues/324">#324</a> no longer causes an <code>ImportError</code> on the first request. Cadwyn now responds like FastAPI in that case. Thanks to @akash-algo1 for the original fix and optimization in <a href="https://github.com/zmievsa/cadwyn/pull/688">#688</a>.</li>
 <li>Cadwyn no longer rewinds a <code>bytes</code> upload for HEAD when an older API version calls a dependency more often and that extra call moves the file. This can happen when the versions declare the same number of dependencies but differ in their order, <code>use_cache</code> settings, or security scopes (<a href="https://github.com/zmievsa/cadwyn/issues/695">#695</a>, <a href="https://github.com/zmievsa/cadwyn/issues/696">#696</a>). Thanks to @Beehtrix for the original security scope fix and regression test in <a href="https://github.com/zmievsa/cadwyn/pull/698">#698</a>.</li>
 </ul>
