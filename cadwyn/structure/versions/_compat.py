@@ -99,6 +99,7 @@ def _can_be_called_with(  # pragma: no cover # FastAPI >= 0.153
 
 # FastAPI 0.140.0 moved Dependant.cache_key to a module function.
 _get_cache_key = getattr(fastapi.dependencies.models, "_get_cache_key", None)
+_get_oauth_scopes = getattr(fastapi.dependencies.models, "_get_oauth_scopes", None)
 if (  # pragma: no cover
     not hasattr(Dependant, "cache_key")
     if _get_cache_key is None
