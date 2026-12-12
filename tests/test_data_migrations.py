@@ -7857,34 +7857,6 @@ def test__form_migration__with_bytes_upload_stream_swapped_by_migration__should_
     assert clients["2000-01-01"].post(test_path, files={"upload": b"12345"}).json() == "TA"
 
 
-@pytest.mark.skipif(
-    FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES, reason="Since FastAPI 0.157.0, `bytes` params require seekable files"
-)
-@pytest.mark.parametrize(
-    ("migration", "expected"),
-    [(_replace_with_non_seekable_stream, "payload"), (_swap_stream_for_non_seekable_one, "decoded")],
-)
-def test__form_migration__with_non_seekable_stream_for_bytes_param__head_should_read_it_as_is(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-    migration: Callable[[RequestInfo], None],
-    expected: str,
-):
-    @router.post(test_path)
-    async def endpoint(upload: bytes = File()):
-        return upload.decode()
-
-    clients = create_versioned_clients(
-        version_change(migrator=convert_request_to_next_version_for(test_path, ["POST"])(migration))
-    )
-
-    assert clients["2000-01-01"].post(test_path, files={"upload": b"HDR:payload"}).json() == expected
-
-
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.157
-    not FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES, reason="Before FastAPI 0.157.0, `bytes` params take any stream"
-)
 @pytest.mark.parametrize("migration", [_replace_with_non_seekable_stream, _swap_stream_for_non_seekable_one])
 def test__form_migration__with_non_seekable_stream_for_bytes_param__should_raise_unsupported_operation_in_fastapi(
     create_versioned_clients: CreateVersionedClients,
@@ -12579,26 +12551,9 @@ def test__request_body_migration__with_json_container_replaced_by_migration__sho
 
 
 async def _raw_optional_json_body_with_default_endpoint(body: Annotated[Json[Optional[int]], Body()] = 23):
-    return {"body": body}
+    raise AssertionError("The null body should fail validation before reaching the endpoint")
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI < 0.151
-    FASTAPI_DISTINGUISHES_NULL_BODIES, reason="Since FastAPI 0.151.0, a body that is None isn't an omitted one"
-)
-def test__request_body_migration__with_raw_json_body_that_is_null__should_get_its_default_as_before(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-):
-    router.post(test_path)(_raw_optional_json_body_with_default_endpoint)
-    clients = create_versioned_clients(version_change(), router=router)
-
-    assert clients["2000-01-01"].post(test_path, json="null").json() == {"body": 23}
-
-
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.151
-    not FASTAPI_DISTINGUISHES_NULL_BODIES, reason="Before FastAPI 0.151.0, a body that is None is an omitted one"
-)
 def test__request_body_migration__with_raw_json_body_that_is_null__should_fail_with_json_type_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
