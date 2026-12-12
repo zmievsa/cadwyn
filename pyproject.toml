@@ -51,7 +51,7 @@ classifiers = [
 dependencies = [
     # Exactly the same version, which `cadwyn` and `cadwyn_core` also check at import
     "cadwyn-core==9.1.0",
-    "fastapi >=0.137.1",
+    "fastapi >=0.168.0",
     "starlette >=0.30.0",
     "pydantic >=2.12.0",
     "jinja2 >=3.1.2",
@@ -61,7 +61,7 @@ dependencies = [
 
 
 [project.optional-dependencies]
-standard = ["fastapi[standard]>=0.137.1", "typer>=0.7.0"]
+standard = ["fastapi[standard]>=0.168.0", "typer>=0.7.0"]
 
 
 [dependency-groups]

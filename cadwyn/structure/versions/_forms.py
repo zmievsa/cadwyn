@@ -39,7 +39,6 @@ from cadwyn_core.exceptions import (
 from cadwyn_core.structure.versions._migrations import _dump_request_body
 
 from ._compat import (
-    _FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
     _FORM_MODEL_BODY_KEY,
     _extract_form_body,
     _extract_form_items,
@@ -90,9 +89,7 @@ async def _get_form_model_omission(request: FastapiRequest, route: APIRoute) -> 
     Since FastAPI 0.158.2, FastAPI does so for an optional form model if the form has none of its fields. Cadwyn sees
     that default as None, and the head would reject None as a form body, so we omit the body for the head instead.
     """
-    if _FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS:  # pragma: no cover # FastAPI >= 0.158.2
-        return await _get_omission_of_optional_form_model(request, route)
-    return _FormModelOmission.NOT_OMITTED
+    return await _get_omission_of_optional_form_model(request, route)
 
 
 async def _get_omission_of_optional_form_model(  # pragma: no cover # FastAPI >= 0.158.2
@@ -334,7 +331,7 @@ async def _get_form_model_lookup(
     another value.
     """
     body_field = head_dependant.body_params[0]
-    form_models = _get_form_models(body_field) if _FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS else []
+    form_models = _get_form_models(body_field)
     form_union_readers = _get_form_union_readers(
         head_dependant, head_route, is_form_model=bool(form_models), embed_body_fields=embed_body_fields
     )
@@ -415,9 +412,7 @@ def _get_models_validated_as_form_data(field: ModelField) -> list[type[BaseModel
 
     Since FastAPI 0.153.0, FastAPI adds a validator that does this to each of them.
     """
-    if _normalize_form_model is None:
-        return []
-    return [  # pragma: no cover # FastAPI >= 0.153
+    return [
         validator.func.keywords["model"]
         for arg in get_args(field.field_info.annotation)
         if get_origin(arg) is Annotated

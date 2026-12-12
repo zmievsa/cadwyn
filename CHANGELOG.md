@@ -7,6 +7,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ### Changed
 
+- Cadwyn now requires FastAPI 0.168.0 or newer.
+
 - Cadwyn avoids copying and rebuilding response fields that route generation would discard. In @akash-algo1's [benchmark with 300 routes and 23 versions](https://github.com/zmievsa/cadwyn/pull/688), initialization took 7.6 seconds instead of 10.2.
 
 ### Fixed
