@@ -1,4 +1,5 @@
 import functools
+import json
 from collections.abc import (
     Callable,  # noqa: TC003 # Needed by runtime annotation introspection.
 )
@@ -186,6 +187,19 @@ def _has_custom_serialization(schema: Any) -> bool:
     return False
 
 
+def _get_json_body_as_sent(request: FastapiRequest) -> Any:
+    """Return the JSON payload as the client sent it, unaffected by what the version's validation did to it.
+
+    FastAPI parses the body once and caches the object, so a model validator that gets the raw input and changes it
+    in place also changes the cache. The raw bytes are the snapshot that was taken before anything consumed the body,
+    so the head parses them again and sees the client's values (https://github.com/zmievsa/cadwyn/issues/701).
+    """
+    raw_body = getattr(request, "_body", None)
+    if raw_body is None:  # pragma: no cover # a middleware has set the cached JSON without setting the body
+        return request._json
+    return json.loads(raw_body)
+
+
 async def _migrate_request(
     versions: "VersionBundle",
     body_target: "_SchemaMigrationTarget",
@@ -276,7 +290,7 @@ async def _migrate_request(
             # The head validates what the client sent, as in plain FastAPI. The dump of the body is not its input:
             # a field serializer or a before-model validator makes the dump something that the head doesn't accept
             # (https://github.com/zmievsa/cadwyn/issues/682).
-            body_for_solving = request._json
+            body_for_solving = _get_json_body_as_sent(request)
         else:
             body_for_solving = _rescue_body(head_dependant.body_params[0], body_with_head_members)
             body_for_solving = await _encode_json_values(

@@ -17631,3 +17631,26 @@ def test__request_body_migration__with_unvisited_alias_added_by_migration_and_fo
     with pytest.raises(CadwynHeadRequestValidationError) as exc_info:
         clients["2000-01-01"].post(test_path, data={"v": "primary"})
     assert [dict(error, loc=list(error["loc"])) for error in exc_info.value.errors] == expected.json()["detail"]
+
+
+def test__request_migration__validator_pops_input__should_keep_client_value(
+    router: VersionedAPIRouter, create_versioned_clients: CreateVersionedClients
+):
+    class Payload(BaseModel):
+        new_name: str = "unknown"
+
+        @model_validator(mode="before")
+        @classmethod
+        def rename(cls, data: Any):
+            if "old_name" in data:
+                return {"new_name": data.pop("old_name")}
+            return data
+
+    @router.post("/test")
+    async def handle(body: Payload):
+        return body.new_name
+
+    clients = create_versioned_clients(version_change())
+    response = clients["2000-01-01"].post("/test", json={"old_name": "a"})
+    assert response.status_code == 200
+    assert response.json() == "a"
