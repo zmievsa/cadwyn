@@ -51,23 +51,27 @@ def _make_apps():
 
 
 @pytest.mark.skipif(not PYDANTIC_RAISES_RECURSION_ERROR_ON_DEEPCOPY, reason="Fixed in pydantic 2.14.3")
-def test__missing_an_import_used_in_annotations_with_from_future_import_annotations():
-    """Regression test for https://github.com/zmievsa/cadwyn/issues/324"""
-    app, _ = _make_apps()
-    client_2000 = TestClient(app, headers={app.router.api_version_parameter_name: "2000-01-01"})
+def test__route_generation__with_unresolved_additional_response_model__should_raise_import_error(
+    router: VersionedAPIRouter,
+):
+    # Additional response fields still get deep copied, unlike the primary response field.
+    @router.get("/test", responses={404: {"model": "MissingSchema"}})
+    async def get_item():
+        raise AssertionError("Route generation should fail before the endpoint runs")
+
+    app = Cadwyn(versions=VersionBundle(Version("2000-01-01")))
+    app.generate_and_include_versioned_routers(router)
     with pytest.raises(
         ImportError,
         match=re.escape(
             "You are likely missing an import from typing such as typing.Literal which causes RecursionError"
         ),
     ):
-        client_2000.post("/test", json={"foo": 1})
+        TestClient(app).get("/test", headers={app.router.api_version_parameter_name: "2000-01-01"})
 
 
-# The lock pins an older pydantic so only the daily tests with the newest dependencies run this test
-@pytest.mark.skipif(PYDANTIC_RAISES_RECURSION_ERROR_ON_DEEPCOPY, reason="Needs pydantic 2.14.3 or later")
-def test__missing_an_import_used_in_annotations__behaves_like_fastapi():  # pragma: no cover
-    """Without the RecursionError, Cadwyn handles unresolved annotations the same way FastAPI does"""
+def test__missing_an_import_used_in_annotations__behaves_like_fastapi():
+    """Regression test for https://github.com/zmievsa/cadwyn/issues/324"""
     app, fastapi_app = _make_apps()
     expected = TestClient(fastapi_app).post("/test", json={"foo": 1})
     for version in ("2000-01-01", "2001-01-01"):

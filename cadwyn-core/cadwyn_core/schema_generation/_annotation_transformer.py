@@ -903,10 +903,10 @@ class _AnnotationTransformer:
     def _remake_endpoint_dependencies(cls, route: "APIRoute") -> None:
         import fastapi.routing
 
-        # Unlike get_dependant, APIRoute is the public API of FastAPI and it's (almost) guaranteed to be stable.
-
+        # Use FastAPI's public APIRoute API to rebuild the dependencies and body field.
+        # Explicit None keeps FastAPI from inferring and rebuilding the response field we already have.
         route_copy = fastapi.routing.APIRoute(
-            route.path, route.endpoint, dependencies=route.dependencies, response_model=route.response_model
+            route.path, route.endpoint, dependencies=route.dependencies, response_model=None
         )
         route.dependant = route_copy.dependant
         route.body_field = route_copy.body_field
