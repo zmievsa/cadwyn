@@ -5,9 +5,11 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.0]
+
 ### Changed
 
-- Cadwyn now requires FastAPI 0.168.0 or newer.
+- Cadwyn now requires FastAPI 0.168.0 or newer. If this upgrades FastAPI in your project, its breaking changes may affect existing API versions too. See the [FastAPI release notes](https://fastapi.tiangolo.com/release-notes/).
 
 - Cadwyn avoids copying and rebuilding response fields that route generation would discard. In @akash-algo1's [benchmark with 300 routes and 23 versions](https://github.com/zmievsa/cadwyn/pull/688), initialization took 7.6 seconds instead of 10.2.
 
