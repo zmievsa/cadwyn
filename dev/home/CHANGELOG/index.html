@@ -1555,7 +1555,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#920" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [9.2.0]
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[9.2.0]">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -6098,7 +6109,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#920" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [9.2.0]
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[9.2.0]">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -10419,10 +10441,11 @@
 <p>All notable changes to this project will be documented in this file.
 Please follow <a href="https://keepachangelog.com/en/1.0.0/">the Keep a Changelog standard</a>.</p>
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<h2 id="920">[9.2.0]<a class="headerlink" href="#920" title="Permanent link">&para;</a></h2>
 <h3 id="changed">Changed<a class="headerlink" href="#changed" title="Permanent link">&para;</a></h3>
 <ul>
 <li>
-<p>Cadwyn now requires FastAPI 0.168.0 or newer.</p>
+<p>Cadwyn now requires FastAPI 0.168.0 or newer. If this upgrades FastAPI in your project, its breaking changes may affect existing API versions too. See the <a href="https://fastapi.tiangolo.com/release-notes/">FastAPI release notes</a>.</p>
 </li>
 <li>
 <p>Cadwyn avoids copying and rebuilding response fields that route generation would discard. In @akash-algo1's <a href="https://github.com/zmievsa/cadwyn/pull/688">benchmark with 300 routes and 23 versions</a>, initialization took 7.6 seconds instead of 10.2.</p>
