@@ -160,7 +160,16 @@ def copy_route(route: _RouteT, effective_route_context: _EffectiveRouteContext |
     # FastAPI checks `example is not _Unset` by identity when building OpenAPI, so a copied sentinel
     # inside our endpoint wrappers' param defaults would be rendered as `"example": {}`.
     memo: dict[int, Any] = {id(_Unset): _Unset}
-    for attr in ("dependant", _FLAT_DEPENDANT_ATTR, "body_field", "response_model", "dependency_overrides_provider"):
+    for attr in (
+        "dependant",
+        _FLAT_DEPENDANT_ATTR,
+        "body_field",
+        "response_model",
+        # Route versioning and FastAPI's include context each build their own response field.
+        # Share the original until then to avoid deep copying its TypeAdapter.
+        "response_field",
+        "dependency_overrides_provider",
+    ):
         obj = getattr(route, attr, None)
         if obj is not None:
             memo[id(obj)] = obj

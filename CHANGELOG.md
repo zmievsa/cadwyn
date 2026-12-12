@@ -5,8 +5,13 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Cadwyn avoids copying and rebuilding response fields that route generation would discard. In @akash-algo1's [benchmark with 300 routes and 23 versions](https://github.com/zmievsa/cadwyn/pull/688), initialization took 7.6 seconds instead of 10.2.
+
 ### Fixed
 
+- With Pydantic before 2.14.3, the unresolved return annotation in [#324](https://github.com/zmievsa/cadwyn/issues/324) no longer causes an `ImportError` on the first request. Cadwyn now responds like FastAPI in that case. Thanks to @akash-algo1 for the original fix and optimization in [#688](https://github.com/zmievsa/cadwyn/pull/688).
 - Cadwyn no longer rewinds a `bytes` upload for HEAD when an older API version calls a dependency more often and that extra call moves the file. This can happen when the versions declare the same number of dependencies but differ in their order, `use_cache` settings, or security scopes ([#695](https://github.com/zmievsa/cadwyn/issues/695), [#696](https://github.com/zmievsa/cadwyn/issues/696)). Thanks to @Beehtrix for the original security scope fix and regression test in [#698](https://github.com/zmievsa/cadwyn/pull/698).
 
 ## [9.1.0]
