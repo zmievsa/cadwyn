@@ -5,14 +5,14 @@ from typing import TYPE_CHECKING, Any, Union
 
 if TYPE_CHECKING:
     from fastapi import Response
-    from fastapi.params import Depends
+    from fastapi.params import Dependency
     from fastapi.routing import APIRoute
     from starlette.routing import BaseRoute
 else:
     from cadwyn_core._stand_ins import (  # noqa: TC001 # For runtime annotation introspection
         APIRoute,
         BaseRoute,
-        Depends,
+        Dependency,
         Response,
     )
 
@@ -45,7 +45,7 @@ class EndpointAttributesPayload:
     # overwrite all dependencies of a route at once. Hence you always know exactly
     # which dependencies have been specified, no matter how many migrations you have.
 
-    dependencies: "Sequence[Depends]"
+    dependencies: "Sequence[Dependency]"
     summary: str
     description: str
     response_description: str
@@ -112,7 +112,7 @@ class EndpointInstructionFactory:
         response_model: Any = Sentinel,
         status_code: int = Sentinel,
         tags: list[Union[str, Enum]] = Sentinel,
-        dependencies: "Sequence[Depends]" = Sentinel,
+        dependencies: "Sequence[Dependency]" = Sentinel,
         summary: str = Sentinel,
         description: str = Sentinel,
         response_description: str = Sentinel,

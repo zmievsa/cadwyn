@@ -61,8 +61,8 @@ from cadwyn_core import endpoint
 assert "cadwyn" not in sys.modules
 assert isinstance(fastapi.params.Depends(), depends)
 assert issubclass(fastapi.params.Depends, depends)
-# FastAPI's own class if it's imported first, otherwise a stand-in that checks objects against it
-assert (depends is fastapi.params.Depends) is {fastapi_first}
+# FastAPI's dependency type if imported first, otherwise a stand-in for it
+assert (depends is fastapi.params.Dependency) is {fastapi_first}
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
 

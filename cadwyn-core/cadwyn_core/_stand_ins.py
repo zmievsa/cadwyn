@@ -115,6 +115,7 @@ except ModuleNotFoundError as exc:
 
 ModelField = _make_stand_in("fastapi._compat", "ModelField")
 Dependant = _make_stand_in("fastapi.dependencies.models", "Dependant")
+Dependency = _make_stand_in("fastapi.params", "Dependency")
 Depends = _make_stand_in("fastapi.params", "Depends")
 APIRoute = _make_stand_in("fastapi.routing", "APIRoute")
 APIRouter = _make_stand_in("fastapi.routing", "APIRouter")
