@@ -84,11 +84,9 @@ _FASTAPI_DEVIATIONS: dict[str, str] = {
     ),
     "non_idempotent_validator_in_request_body": "Requests are validated twice: by their version and by head",
     "non_idempotent_validator_in_response_model": "Returned models are validated again by the response model (#592)",
-    "before_model_validator_in_request_body": "Head validates the dump of the body instead of what was sent (#682)",
     "model_construct_with_wrong_type_in_response": (
         "Returned models are validated again by the response model, which coerces their values (#592)"
     ),
-    "field_serializer_in_request_body": "Head validates the dump of the body, which serializers changed (#682)",
     "field_serializer_in_response_model": (
         "Returned models are dumped and validated again, after serializers have changed the dump (#592)"
     ),
