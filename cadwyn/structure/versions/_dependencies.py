@@ -12,6 +12,8 @@ from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_dependant
 from fastapi.routing import APIRoute
 
+from ._compat import _get_cache_key
+
 
 def _iter_dependants_that_fastapi_solves(  # pragma: no cover # FastAPI >= 0.158.2
     dependant: Dependant, route: APIRoute
@@ -39,27 +41,29 @@ def _get_dependency_overrides(route: APIRoute) -> dict[Any, Any]:
 
 def _iter_dependencies(
     dependant: Dependant, dependency_overrides: dict[Any, Any]
-) -> Iterator[tuple[Hashable, Union[Dependant, None]]]:
-    """Yield a key of every dependency in the tree that FastAPI solves, with the dependency's dependant.
+) -> Iterator[tuple[Hashable, bool, Union[Dependant, None]]]:
+    """Yield a key of every dependency in the tree that FastAPI solves, with its `use_cache` and its dependant.
 
-    The keys of the same dependency are equal in the trees of all versions. Like FastAPI's dependency cache keys,
-    they consist of the callable that FastAPI calls, all security scopes of the dependency, and its scope. Versioned
-    routes use copies of dependencies that compare equal to the originals, and FastAPI already hashes these
-    callables. Overrides come from the same dict for every route but can be unhashable, so we key them by identity,
-    together with the overridden callable (a key of that dict) because FastAPI keeps dependencies with the same
-    override apart.
+    Like FastAPI, which calls a dependency after its sub-dependencies, we yield the sub-dependencies first.
+
+    Use FastAPI's own key so scopes and generator lifetimes match the installed version.
+    Versioned callables compare equal to their originals. Overrides may be unhashable,
+    so we also compare them by identity while retaining the original dependency's key.
     FastAPI solves the dependant of an override instead of the overridden dependency, so for an overridden
     dependency we yield no dependant and skip its sub-dependencies.
     """
     for sub_dependant in dependant.dependencies:
         call = sub_dependant.call
-        scopes = tuple(sorted({*(sub_dependant.parent_oauth_scopes or ()), *(sub_dependant.own_oauth_scopes or ())}))
+        if _get_cache_key is None:  # pragma: no cover # FastAPI < 0.140.0
+            key = getattr(sub_dependant, "cache_key")  # noqa: B009
+        else:
+            key = _get_cache_key(dependant=sub_dependant)
         # Same lookup as in FastAPI, which only looks up overrides when there are any
         if dependency_overrides and (override := dependency_overrides.get(call, call)) is not call:
-            yield (_OVERRIDE_KEY, call, id(override), scopes, sub_dependant.scope), None
+            yield (_OVERRIDE_KEY, key, id(override)), sub_dependant.use_cache, None
         else:
-            yield (call, scopes, sub_dependant.scope), sub_dependant
             yield from _iter_dependencies(sub_dependant, dependency_overrides)
+            yield key, sub_dependant.use_cache, sub_dependant
 
 
 # Overrides stay alive in the overrides dict, so their ids identify them while we compare the trees

@@ -12,6 +12,7 @@ from typing import (
     cast,
 )
 
+import fastapi.dependencies.models
 import fastapi.dependencies.utils
 from fastapi._compat import (
     ModelField,
@@ -94,6 +95,19 @@ def _can_be_called_with(  # pragma: no cover # FastAPI >= 0.153
     except (TypeError, ValueError):
         return False
     return True
+
+
+# FastAPI 0.140.0 moved Dependant.cache_key to a module function.
+_get_cache_key = getattr(fastapi.dependencies.models, "_get_cache_key", None)
+if (  # pragma: no cover
+    not hasattr(Dependant, "cache_key")
+    if _get_cache_key is None
+    else not _can_be_called_with(_get_cache_key, dependant=None)
+):
+    raise ImportError(
+        "Cadwyn needs FastAPI's Dependant.cache_key or fastapi.dependencies.models._get_cache_key(dependant=...) "
+        "to determine which uploads to rewind. Please open an issue on Cadwyn's GitHub."
+    )
 
 
 # We call these functions as FastAPI 0.153.0 to 0.162 do, so a change of their arguments must fail at import

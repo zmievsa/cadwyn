@@ -761,9 +761,10 @@ def test__endpoint_had_dependencies(
 
     assert len(routes_2000) == len(routes_2001) == 2
     assert len(routes_2000[1].dependencies) == 2
-    dependency = routes_2000[1].dependencies[1].dependency
-    assert dependency is not None
-    assert dependency() == "hewwo"
+    dependency = routes_2000[1].dependencies[1]
+    assert isinstance(dependency, fastapi.params.Depends)
+    assert dependency.dependency is not None
+    assert dependency.dependency() == "hewwo"
 
     assert len(routes_2001[1].dependencies) == 1
 

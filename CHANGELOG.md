@@ -5,6 +5,10 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Cadwyn no longer rewinds a `bytes` upload for HEAD when an older API version calls a dependency more often and that extra call moves the file. This can happen when the versions declare the same number of dependencies but differ in their order, `use_cache` settings, or security scopes ([#695](https://github.com/zmievsa/cadwyn/issues/695), [#696](https://github.com/zmievsa/cadwyn/issues/696)). Thanks to @Beehtrix for the original security scope fix and regression test in [#698](https://github.com/zmievsa/cadwyn/pull/698).
+
 ## [9.1.0]
 
 These are the changes since 9.0.0. The release candidate 9.1.0rc1 had all of them except the last two entries under Changed and the last entry under Fixed.
