@@ -219,6 +219,33 @@ def test__cadwyn__with_dependency_overrides_of_non_function_dependencies__should
                 assert response.json() == "overridden"
 
 
+def test__annotated_dependencies__should_run_for_the_app_and_the_selected_version() -> None:
+    calls: list[str] = []
+
+    def app_dependency() -> None:
+        calls.append("app")
+
+    def old_dependency() -> None:
+        calls.append("old")
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    def handler() -> None:
+        pass
+
+    change = version_change(endpoint("/test", ["GET"]).had(dependencies=[Annotated[None, Depends(old_dependency)]]))
+    app = Cadwyn(versions=VersionBundle(*versions(change)), dependencies=[Annotated[None, Depends(app_dependency)]])
+    app.generate_and_include_versioned_routers(router)
+
+    with TestClient(app) as client:
+        assert client.get("/test", headers={"x-api-version": "2001-01-01"}).status_code == 200
+        assert calls == ["app"]
+        calls.clear()
+        assert client.get("/test", headers={"x-api-version": "2000-01-01"}).status_code == 200
+        assert calls == ["app", "old"]
+
+
 def test__unversioned_include_router__route_added_after_inclusion_is_available():
     app = Cadwyn(versions=VersionBundle(Version("2022-11-16")))
     parent_router = APIRouter(prefix="/api")
