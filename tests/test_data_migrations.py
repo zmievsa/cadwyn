@@ -2,6 +2,7 @@ import asyncio
 import collections
 import copy
 import dataclasses
+import gc
 import http.cookies
 import inspect
 import itertools
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time as time_module
 import typing
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine, Generator, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from collections.abc import Set as AbstractSet
@@ -28,6 +30,7 @@ from uuid import UUID
 
 import anyio
 import fastapi
+import fastapi.dependencies.models
 import fastapi.params
 import httpx
 import pytest
@@ -15733,6 +15736,40 @@ def test__request_body_migration__with_other_lazy_body_reader__should_give_both_
         assert version_client.post(test_path, json={"values": ["a", "a"]}).json() is True
         # FastAPI's own run gets the client's JSON, and Cadwyn's run gets the dump of the request version's body
         assert seen == ["a", PlainEnum.a]
+
+
+def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_let_app_be_garbage_collected(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+):
+    class Payload(BaseModel):
+        values: Iterable[PlainEnum]
+
+    def dependency(body: dict = Body()):
+        next(iter(body["values"]))
+
+    @router.post(test_path, dependencies=[Depends(dependency)])
+    async def endpoint(body: Payload):
+        return next(iter(body.values)) is PlainEnum.a
+
+    def serve_and_drop() -> "weakref.ref[Cadwyn]":
+        clients = create_versioned_clients(version_change(enum(PlainEnum).didnt_have("b")))
+        for version_client in clients.values():
+            assert version_client.post(test_path, json={"values": ["a", "a"]}).json() is True
+        return weakref.ref(next(iter(clients.values())).app)
+
+    app_ref = serve_and_drop()
+    # FastAPI's own caches of endpoint classifications are bounded, but would keep the last app alive too
+    for cache in (
+        fastapi.dependencies.models._is_gen_callable_cached,
+        fastapi.dependencies.models._is_async_gen_callable_cached,
+        fastapi.dependencies.models._is_coroutine_callable_cached,
+    ):
+        cache.cache_clear()
+    gc.collect()
+
+    assert app_ref() is None
 
 
 @pytest.mark.parametrize("wrap_fields", [False, True])
