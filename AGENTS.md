@@ -6,4 +6,4 @@
 - A silent wrong value is worse than an error most of the time. Better crash early
 - Cadwyn should not be stricter/safer than FastAPI or Pydantic, and it should not try to fix their shortcomings
 - When our PR replaces a contributor's PR, link theirs and credit them as the original author of the fix in our PR description. Include their `Co-authored-by` trailer in the Git commit, including when squashing.
-- End every PR description, issue, and GitHub comment that an agent writes with the model name and version and the harness/ADE that made it, e.g. `Created with Claude Opus 5.5 in Claude Code.` Name subagent models that wrote part of it too. Use the model name reported by your harness or runtime; omit the model only if the harness does not report one
+- End every PR description, issue, and GitHub comment that an agent writes with the model name and version and the harness/ADE that made it, e.g. `Created with Claude Opus 5.5 in Claude Code.` Name subagent models that wrote part of it too. Use the model name reported by your harness or runtime
