@@ -1,6 +1,6 @@
 [project]
 name = "cadwyn-core"
-version = "9.2.0"
+version = "9.2.1"
 description = "Cadwyn's Stripe-like API versioning without FastAPI"
 authors = [{ name = "Stanislav Zmiev", email = "zmievsa@gmail.com" }]
 license = "MIT"
