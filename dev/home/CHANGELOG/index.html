@@ -1555,7 +1555,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#921" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [9.2.1]
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[9.2.1]">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -6126,7 +6137,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="[Unreleased]">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#921" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        [9.2.1]
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="[9.2.1]">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -10475,6 +10497,7 @@
 <p>All notable changes to this project will be documented in this file.
 Please follow <a href="https://keepachangelog.com/en/1.0.0/">the Keep a Changelog standard</a>.</p>
 <h2 id="unreleased">[Unreleased]<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<h2 id="921">[9.2.1]<a class="headerlink" href="#921" title="Permanent link">&para;</a></h2>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Cadwyn no longer keeps every route that has migrated a request body, and the app of each, alive for the rest of the process. The results of its body checks were kept in module-level caches that held the routes' dependants and fields, and through their endpoints, the routes and apps. A process that builds many apps, such as a test suite that makes one per test, grew with every app and spent seconds in each garbage collection (<a href="https://github.com/zmievsa/cadwyn/issues/706">#706</a>).</li>
