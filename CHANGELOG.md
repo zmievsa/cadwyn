@@ -5,6 +5,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.1]
+
 ### Fixed
 
 - Cadwyn no longer keeps every route that has migrated a request body, and the app of each, alive for the rest of the process. The results of its body checks were kept in module-level caches that held the routes' dependants and fields, and through their endpoints, the routes and apps. A process that builds many apps, such as a test suite that makes one per test, grew with every app and spent seconds in each garbage collection ([#706](https://github.com/zmievsa/cadwyn/issues/706)).
