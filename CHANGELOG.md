@@ -5,6 +5,12 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.5]
+
+### Fixed
+
+- Migrations by path no longer run for the wrong route, or several times for one request, in processes that create many apps with the same `VersionBundle`, such as test suites. Cadwyn remembered the routes of these migrations by their `id()` and didn't forget the routes of apps that were already garbage collected, so a route of a newer app could get the same id and their migrations. This mostly affects 9.2.1 and newer: before 9.2.1, apps that had migrated a request body were never garbage collected.
+
 ## [9.2.4]
 
 ### Fixed

@@ -15917,6 +15917,15 @@ def test__request_body_migration__with_other_lazy_body_reader__should_give_both_
         assert seen == ["a", PlainEnum.a]
 
 
+def _collect_dropped_apps() -> None:
+    # FastAPI's own caches of endpoint classifications are bounded, but some versions of them would keep the last apps
+    # alive too. Their names differ between the versions.
+    for value in vars(fastapi.dependencies.models).values():
+        if hasattr(value, "cache_clear"):
+            value.cache_clear()
+    gc.collect()
+
+
 def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_let_app_be_garbage_collected(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -15939,14 +15948,41 @@ def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_le
         return weakref.ref(next(iter(clients.values())).app)
 
     app_ref = serve_and_drop()
-    # FastAPI's own caches of endpoint classifications are bounded, but some versions of them would keep the last apps
-    # alive too. Their names differ between the versions.
-    for value in vars(fastapi.dependencies.models).values():
-        if hasattr(value, "cache_clear"):
-            value.cache_clear()
-    gc.collect()
+    _collect_dropped_apps()
 
     assert app_ref() is None
+
+
+def test__migrations_by_path__with_many_dropped_apps_with_the_same_versions__should_run_once_for_their_route_only():
+    @convert_request_to_next_version_for("/migrated", ["POST"])
+    def migrate_request(request: RequestInfo):
+        request.body["value"] += 1
+
+    @convert_response_to_previous_version_for("/migrated", ["POST"])
+    def migrate_response(response: ResponseInfo):
+        response.body["value"] += 100
+
+    version_bundle = VersionBundle(
+        Version("2001-01-01", version_change(request=migrate_request, response=migrate_response)),
+        Version("2000-01-01"),
+    )
+
+    def serve_and_drop() -> tuple[int, int]:
+        async def endpoint(body: dict[str, int]):
+            return body
+
+        router = VersionedAPIRouter()
+        router.post("/migrated")(endpoint)
+        router.post("/untouched")(endpoint)
+        app = Cadwyn(versions=version_bundle)
+        app.generate_and_include_versioned_routers(router)
+        client = TestClient(app, headers={"x-api-version": "2000-01-01"})
+        return tuple(client.post(path, json={"value": 0}).json()["value"] for path in ("/migrated", "/untouched"))
+
+    # Python often gives the memory, and so the ids, of the routes of dropped apps to the routes of new apps
+    for _ in range(15):
+        assert serve_and_drop() == (101, 0)
+        _collect_dropped_apps()
 
 
 @pytest.mark.parametrize("wrap_fields", [False, True])

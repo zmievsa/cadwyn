@@ -1,3 +1,4 @@
+import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy, deepcopy
@@ -421,10 +422,15 @@ class _EndpointTransformer(Generic[_R, _WR]):
             if method in path_to_route_methods_mapping[by_path_converter.path]:
                 for route_index in path_to_route_methods_mapping[by_path_converter.path][method]:
                     route = head_router.routes[route_index]
-                    if isinstance(by_path_converter, _AlterResponseByPathInstruction):
-                        version_change._route_to_response_migration_mapping[id(route)].append(by_path_converter)
-                    else:
-                        version_change._route_to_request_migration_mapping[id(route)].append(by_path_converter)
+                    mapping: dict[_RouteId, list[Any]] = (
+                        version_change._route_to_response_migration_mapping
+                        if isinstance(by_path_converter, _AlterResponseByPathInstruction)
+                        else version_change._route_to_request_migration_mapping
+                    )
+                    if id(route) not in mapping:
+                        # Python can give the id of a freed route to a route of another app with the same versions
+                        weakref.finalize(route, mapping.pop, id(route), None).atexit = False
+                    mapping[id(route)].append(by_path_converter)
             else:
                 missing_methods.add(method)
 
