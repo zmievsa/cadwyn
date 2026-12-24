@@ -15953,6 +15953,27 @@ def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_le
     assert app_ref() is None
 
 
+def test__migrations_by_path__with_route_that_has_several_of_their_methods__should_run_once(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    @router.api_route(test_path, methods=["POST", "PUT"])
+    async def endpoint(body: dict[str, int]):
+        return body
+
+    @convert_request_to_next_version_for(test_path, ["POST", "PUT"])
+    def migrate_request(request: RequestInfo):
+        request.body["value"] += 1
+
+    @convert_response_to_previous_version_for(test_path, ["POST", "PUT"])
+    def migrate_response(response: ResponseInfo):
+        response.body["value"] += 100
+
+    clients = create_versioned_clients(version_change(request=migrate_request, response=migrate_response))
+    client = clients["2000-01-01"]
+    assert client.post(test_path, json={"value": 0}).json() == {"value": 101}
+    assert client.put(test_path, json={"value": 0}).json() == {"value": 101}
+
+
 def test__migrations_by_path__with_many_dropped_apps_with_the_same_versions__should_run_once_for_their_route_only():
     @convert_request_to_next_version_for("/migrated", ["POST"])
     def migrate_request(request: RequestInfo):

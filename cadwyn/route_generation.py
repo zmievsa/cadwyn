@@ -418,21 +418,24 @@ class _EndpointTransformer(Generic[_R, _WR]):
         by_path_converter: Union[_AlterResponseByPathInstruction, _AlterRequestByPathInstruction],
     ):
         missing_methods = set()
+        # A route can have several of the methods, but the migration must run only once for it
+        route_indexes: set[int] = set()
         for method in by_path_converter.methods:
             if method in path_to_route_methods_mapping[by_path_converter.path]:
-                for route_index in path_to_route_methods_mapping[by_path_converter.path][method]:
-                    route = head_router.routes[route_index]
-                    mapping: dict[_RouteId, list[Any]] = (
-                        version_change._route_to_response_migration_mapping
-                        if isinstance(by_path_converter, _AlterResponseByPathInstruction)
-                        else version_change._route_to_request_migration_mapping
-                    )
-                    if id(route) not in mapping:
-                        # Python can give the id of a freed route to a route of another app with the same versions
-                        weakref.finalize(route, mapping.pop, id(route), None).atexit = False
-                    mapping[id(route)].append(by_path_converter)
+                route_indexes |= path_to_route_methods_mapping[by_path_converter.path][method]
             else:
                 missing_methods.add(method)
+
+        mapping: dict[_RouteId, list[Any]] = (
+            version_change._route_to_response_migration_mapping
+            if isinstance(by_path_converter, _AlterResponseByPathInstruction)
+            else version_change._route_to_request_migration_mapping
+        )
+        for route_index in route_indexes:
+            route = head_router.routes[route_index]
+            mapping[id(route)].append(by_path_converter)
+            # Python can give the id of a freed route to a route of another app with the same versions
+            weakref.finalize(route, mapping.pop, id(route), None).atexit = False
 
         if missing_methods:
             raise RouteByPathConverterDoesNotApplyToAnythingError(
