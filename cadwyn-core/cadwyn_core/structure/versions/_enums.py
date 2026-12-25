@@ -249,6 +249,9 @@ def _to_head_values(
         frame = stack[-1]
         child = next(frame[1], _NO_CHILD)
         if child is not _NO_CHILD:
+            if child is None or (t := type(child)) is str or t is int or t is float or t is bool:
+                frame[2].append(child)
+                continue
             grandchildren = None if id(child) in containers_on_stack else _get_children_to_walk(child)
             if grandchildren is None:
                 head_child = to_head_value(child)

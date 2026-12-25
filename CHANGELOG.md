@@ -17,7 +17,11 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - Cadwyn passes on a `JSONResponse` with an object or an array as it is if no migrations can run for it, instead of decoding and encoding its body, which took most of the time for large bodies. If the content has keys that are the same in JSON, such as `{1: "a", "1": "b"}`, clients now get both keys, as with FastAPI, instead of only the last one.
 
-- Responses that are dicts or lists of dicts take less time to prepare for migrations, and apps with many routes and versions start slightly faster.
+- Responses that are dicts or lists of dicts take less time to prepare for migrations. In apps whose version changes have `enum(...)` instructions for plain enums, large request bodies do too.
+
+- Apps with many routes and versions start slightly faster.
+
+- `migrate_request()`, `migrate_response()`, and `migrate_response_body()` find the migrations to run faster in apps with many version changes.
 
 - `import cadwyn` no longer imports `pydantic_settings`. `cadwyn.schema_generation` no longer has the name `BaseSettings`, which it had by accident; import it from `pydantic_settings` instead.
 

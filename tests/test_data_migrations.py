@@ -15498,6 +15498,60 @@ def test__request_body_migration__with_plain_enum_that_has_enum_instructions__he
         assert version_client.post(test_path, json=payload).json() is True
 
 
+def test__migrate_request__with_custom_value__should_not_compare_its_type_to_str():
+    class Meta(type):
+        __hash__ = type.__hash__
+
+        @override
+        def __eq__(cls, other: object) -> bool:
+            assert other is not str
+            return cls is other
+
+    class Value(metaclass=Meta):
+        pass
+
+    class Payload(BaseModel):
+        value: Any
+
+    value = Value()
+
+    @convert_request_to_next_version_for(Payload)
+    def migration(request: RequestInfo):
+        request.body["value"] = value
+
+    versions = VersionBundle(*conftest_versions(version_change(enum(PlainEnum).didnt_have("b"), migration=migration)))
+    migrated = migrate_request(versions, Payload, body={"value": None}, version="2000-01-01")
+
+    assert migrated.body.value is value
+
+
+def test__request_body_migration__with_plain_enums_between_other_values__should_give_head_members_in_the_same_order(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+):
+    class Payload(BaseModel):
+        values: list[Union[PlainEnum, int, float, bool, list[Union[PlainEnum, int]], None]]
+
+    @router.post(test_path)
+    async def endpoint(body: Payload):
+        return [repr(value) for value in body.values]
+
+    clients = create_versioned_clients(version_change(enum(PlainEnum).didnt_have("b")))
+
+    for version_client in clients.values():
+        response = version_client.post(test_path, json={"values": [1, "a", None, True, 1.5, [2, "a", 3], "a"]})
+        assert response.json() == [
+            "1",
+            repr(PlainEnum.a),
+            "None",
+            "True",
+            "1.5",
+            f"[2, {PlainEnum.a!r}, 3]",
+            repr(PlainEnum.a),
+        ]
+
+
 @pytest.mark.parametrize("container", [Iterable, Generator, Sequence, list])
 @pytest.mark.parametrize("nested", [False, True], ids=["members", "nested_containers"])
 def test__request_body_migration__with_plain_enums_in_lazy_or_sequence_fields__should_give_head_members(

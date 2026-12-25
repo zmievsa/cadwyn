@@ -28,7 +28,6 @@ from cadwyn_core.structure.data import (
 from ._aliases import _get_restorer_spec, _is_dumped_from_models
 from ._changes import VersionChange  # Needed by runtime annotation introspection.
 from ._migration_targets import (
-    _can_schema_migrations_run,
     _get_schema_migrations,
     _no_union_member,
     _SchemaMigrationTarget,
@@ -54,11 +53,12 @@ def _get_changes_that_can_migrate_request(
     Most version changes have none, so requests only go through these ones. Whether a migration of a union member runs
     depends on the request, so we keep the changes that have one for any member.
     """
+    schemas = (*body_target.keys, *body_target.union_members)
     return tuple(
         (index, version_change)
         for index, version in reversed(tuple(enumerate(versions.versions)))
         for version_change in version.changes
-        if _can_schema_migrations_run(version_change.alter_request_by_schema_instructions, body_target)
+        if not version_change.alter_request_by_schema_instructions.keys().isdisjoint(schemas)
         or (head_route is not None and id(head_route) in version_change._route_to_request_migration_mapping)
     )
 
@@ -67,11 +67,12 @@ def _get_changes_that_can_migrate_response(
     versions: "VersionBundle", response_target: "_SchemaMigrationTarget", head_route: "Union[APIRoute, None]"
 ) -> _VersionedChanges:
     """Do what `_get_changes_that_can_migrate_request` does for response migrations, but the newest change is first"""
+    schemas = (*response_target.keys, *response_target.union_members)
     return tuple(
         (index, version_change)
         for index, version in enumerate(versions.versions)
         for version_change in version.changes
-        if _can_schema_migrations_run(version_change.alter_response_by_schema_instructions, response_target)
+        if not version_change.alter_response_by_schema_instructions.keys().isdisjoint(schemas)
         or (head_route is not None and id(head_route) in version_change._route_to_response_migration_mapping)
     )
 
