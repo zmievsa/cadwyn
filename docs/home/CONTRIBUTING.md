@@ -58,8 +58,17 @@ would be better covered through a public interface.
 Keep tests atomic. Separate distinct positive and negative scenarios, and use
 parametrization when the same behavior needs to be checked with several inputs.
 
-While editing, pass the paths you're working on to pytest, ty, and prek.
-For example, to check the moved modules, run the following commands.
+While editing, use `make focus` to run selected tests and check their files
+with prek and ty. Give `TESTS` one or more test files or pytest node IDs.
+Use `FILES` for other Python files you want prek and ty to check.
+Both lists are space-separated, so use pytest directly for IDs containing spaces.
+
+```sh
+make focus TESTS=tests/test_type_hints.py FILES=cadwyn-core/cadwyn_core/_stand_ins.py
+make focus TESTS=tests/test_cli.py::test__render_module
+```
+
+You can also run each tool separately.
 
 ```sh
 uv run pytest tests/test_moved_modules.py
@@ -69,6 +78,8 @@ uv run prek run --files tests/test_moved_modules.py
 
 Passing a file path or node ID to pytest avoids collecting the whole suite.
 Using `-k` alone still collects every test before filtering them.
+For a small selection, start with one process. With `pytest -n`, each
+worker has to collect the tests before it can run any of them.
 If several people or agents share a machine, run focused checks in each worktree
 and run the full suite once on the combined changes.
 
@@ -120,6 +131,9 @@ The documentation is located in the `/docs` directory and uses
 We welcome contributions that improve the appearance and usability of the docs. We use [mkdocs-material](https://squidfunk.github.io/mkdocs-material/). If you wish to contribute to the docs style, setup, or static site generation, consult the theme docs first.
 
 ### Running the docs locally
+
+Run `make docs` to build the site in strict mode and check local links.
+It runs just the `docs` and `links` environments from `make check`.
 
 After improving the docs, serve the documentation with `uv run mkdocs serve`.
 

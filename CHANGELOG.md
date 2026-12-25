@@ -5,7 +5,13 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+### Added
+
+- Contributors can run selected tests and check their files with `make focus TESTS=tests/test_cli.py`. Use `make docs` to build the documentation in strict mode and check local links.
+
 ### Changed
+
+- The subprocesses that check type hints in both import orders start faster by loading only the pytest plugins they need.
 
 - For contributors, `make check` runs up to two tox environments at once. Use `make check TOX_PARALLEL=auto` for the previous behavior. The Makefile uses the project's prek and tox, so `make install` no longer installs global tools. The checks install fewer dependencies and start fewer Python processes.
 
