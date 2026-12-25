@@ -13,11 +13,11 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - Requests to versioned routes no longer wait for a worker thread just to read the API version. Async endpoints of apps whose worker threads are all busy now respond without waiting for a free one.
 
-- Requests and responses only go through the version changes that have migrations for the route, so requests in old versions of apps with many versions take less time.
+- Requests and responses only go through the version changes that have migrations for the route, so requests in old versions of apps with many versions take less time. Requests for the latest version skip the migration loops entirely.
 
 - Cadwyn passes on a `JSONResponse` with an object or an array as it is if no migrations can run for it, instead of decoding and encoding its body, which took most of the time for large bodies. If the content has keys that are the same in JSON, such as `{1: "a", "1": "b"}`, clients now get both keys, as with FastAPI, instead of only the last one.
 
-- Responses that are dicts or lists of dicts take less time to prepare for migrations. In apps whose version changes have `enum(...)` instructions for plain enums, large request bodies do too.
+- Responses that are dicts or lists of dicts take less time to prepare for migrations. In apps whose version changes have `enum(...)` instructions for plain enums, large request bodies do too. Converting dictionaries of enum members also uses less temporary memory.
 
 - Apps with many versions start faster because routes without unions skip looking for union member migrations. Cadwyn also uses less memory to cache the migrations for each route.
 

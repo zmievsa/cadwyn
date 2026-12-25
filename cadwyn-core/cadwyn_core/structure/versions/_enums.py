@@ -349,7 +349,9 @@ def _copy_container_with_children(container: Any, children: list[Any]) -> Any:
     """Return a copy of the container that has the children instead of its own, or the container if they don't fit"""
     try:
         if type(container) in _MAPPINGS_THAT_PYDANTIC_MAKES:
-            items = list(zip(children[::2], children[1::2], strict=True))
+            # Take a key and then its value from the same iterator, without copying the two halves of the data.
+            children_iter = iter(children)
+            items = zip(children_iter, children_iter, strict=True)
             if type(container) is defaultdict:
                 copied = defaultdict(container.default_factory, items)
             elif type(container) is Counter:
@@ -357,8 +359,9 @@ def _copy_container_with_children(container: Any, children: list[Any]) -> Any:
             elif type(container) is OrderedDict:
                 # The children have the order of the dict, while `move_to_end` only changes the order of the
                 # `OrderedDict`. Iterating it hashes the keys, so we only do it here, where a copy hashes them anyway.
+                items_in_dict_order = list(items)
                 index_by_key_id = {id(key): index for index, key in enumerate(dict.keys(container))}
-                copied = OrderedDict(items[index_by_key_id[id(key)]] for key in container)
+                copied = OrderedDict(items_in_dict_order[index_by_key_id[id(key)]] for key in container)
             else:
                 copied = dict(items)
         elif type(container) is deque:

@@ -125,6 +125,8 @@ def _run_request_migrations(
     """
     start = 0 if to_version is None else versions.version_values.index(to_version)
     end = versions.version_values.index(current_version)
+    if start == end:
+        return False
     has_run_migrations = False
     for index, version_change in changes:
         if not start <= index < end:
@@ -160,6 +162,8 @@ def _migrate_response(
     head_route_id = id(head_route)
     start = 0 if from_version is None else versions.version_values.index(from_version)
     end = versions.version_values.index(current_version)
+    if start == end:
+        return response_info
     for index, version_change in changes:
         if not start <= index < end:
             continue
