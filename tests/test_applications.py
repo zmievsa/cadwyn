@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Annotated, Any, Literal, cast
 
+import anyio
+import anyio.to_thread
 import httpx
 import pytest
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
@@ -1997,6 +1999,30 @@ def test__background_tasks__of_route_that_drops_tasks__should_leave_the_route_an
     assert response.json() == _PARAMS_OF_ROUTE_WITHOUT_BACKGROUND_TASKS
     assert response.headers["x-background-tasks"] == "1"
     assert background_task_calls == ["dependency of fastapi"]
+
+
+def test__versioned_async_endpoint__when_all_worker_threads_are_busy__should_still_respond():
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def handler():
+        return "ok"
+
+    app = _client_of(router).app
+
+    async def send_request_while_threads_are_busy() -> httpx.Response:
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = 1
+        async with (
+            limiter,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test", headers=BASIC_HEADERS
+            ) as client,
+        ):
+            with anyio.fail_after(30):
+                return await client.get("/test")
+
+    assert asyncio.run(send_request_while_threads_are_busy()).json() == "ok"
 
 
 def test__background_tasks__dropped_in_concurrent_requests__should_warn_once(background_task_calls: list[str]):

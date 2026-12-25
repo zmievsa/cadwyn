@@ -28,6 +28,11 @@ from cadwyn_core.structure.versions._migration_targets import (
     _get_schema_migration_target,
     _has_union_member_migrations,
 )
+from cadwyn_core.structure.versions._migrations import (
+    _get_changes_that_can_migrate_request,
+    _get_changes_that_can_migrate_response,
+    _VersionedChanges,
+)
 
 from ._background import _add_keyword_only_parameter, _DroppedBackgroundTasksWarning
 from ._requests import _convert_endpoint_kwargs_to_version
@@ -67,6 +72,16 @@ def _versioned(
     ):
         response_target = response_target._replace(union_members=())
 
+    # We find them on the first request to the route, because finding them for every route of every version would slow
+    # down the startup of apps with many version changes
+    @functools.cache
+    def get_request_changes() -> _VersionedChanges:
+        return _get_changes_that_can_migrate_request(versions, request_target, head_route)
+
+    @functools.cache
+    def get_response_changes() -> _VersionedChanges:
+        return _get_changes_that_can_migrate_response(versions, response_target, head_route)
+
     def wrapper(endpoint: "Endpoint[_P, _R]") -> "Callable[..., Coroutine[Any, Any, _R]]":
         @functools.wraps(endpoint)
         async def decorator(*args: Any, **kwargs: Any) -> _R:
@@ -100,6 +115,7 @@ def _versioned(
                     embed_body_fields=route._embed_body_fields,
                     background_tasks=background_tasks_of_latest_version,
                     request_target=request_target,
+                    get_request_changes=get_request_changes,
                 )
 
                 response = await _convert_endpoint_response_to_version(
@@ -112,6 +128,7 @@ def _versioned(
                     kwargs,
                     response_param,
                     response_target=response_target,
+                    get_response_changes=get_response_changes,
                 )
             if response is Sentinel:  # pragma: no cover
                 raise CadwynError(

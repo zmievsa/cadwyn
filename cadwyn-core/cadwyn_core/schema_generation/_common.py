@@ -1,3 +1,4 @@
+import sys
 from enum import Enum
 from typing import (
     Any,
@@ -19,14 +20,13 @@ from cadwyn_core.exceptions import SchemaGenerationError
 
 _T_ANY_MODEL = TypeVar("_T_ANY_MODEL", bound=Union[BaseModel, Enum])
 _PYDANTIC_ALL_EXPORTED_NAMES = set(pydantic.__all__)
-_DEFAULT_PYDANTIC_CLASSES = (BaseModel, RootModel)
 
-try:
-    from pydantic_settings import BaseSettings
 
-    _DEFAULT_PYDANTIC_CLASSES = (*_DEFAULT_PYDANTIC_CLASSES, BaseSettings)
-except ImportError:  # pragma: no cover
-    pass
+def _is_default_pydantic_class(model: type) -> bool:
+    if model in (BaseModel, RootModel):
+        return True
+    # Importing pydantic_settings is slow, and the model can only be its class if it's already imported
+    return model is getattr(sys.modules.get("pydantic_settings"), "BaseSettings", None)
 
 
 def _get_deep_copy_error(description: str, error: Exception) -> SchemaGenerationError:
@@ -51,6 +51,6 @@ def _is_versionable_model(model: Any) -> bool:
     return (
         isinstance(model, type)
         and lenient_issubclass(model, (BaseModel, Enum))
-        and model not in _DEFAULT_PYDANTIC_CLASSES
+        and not _is_default_pydantic_class(model)
         and not is_sqlalchemy_model(model)
     )

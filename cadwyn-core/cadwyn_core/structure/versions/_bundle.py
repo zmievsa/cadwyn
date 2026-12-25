@@ -25,7 +25,10 @@ from ._migration_targets import (
     _get_models_of_schema,
     _SchemaMigrationTarget,  # Needed by runtime annotation introspection.
 )
-from ._migrations import _migrate_response
+from ._migrations import (
+    _migrate_response,
+    _VersionedChanges,  # Needed by runtime annotation introspection.
+)
 
 if TYPE_CHECKING:
     from fastapi.routing import APIRoute
@@ -144,6 +147,7 @@ class VersionBundle:
         current_version: VersionType,
         head_route: "Union[APIRoute, None]",
         response_target: "_SchemaMigrationTarget",
+        changes: _VersionedChanges,
         get_response_union_member: "Union[Callable[[], Union[type[BaseModel], None]], None]" = None,
     ) -> ResponseInfo:
         return _migrate_response(
@@ -152,5 +156,6 @@ class VersionBundle:
             current_version,
             head_route,
             response_target,
+            changes,
             get_response_union_member,
         )

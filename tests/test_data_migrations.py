@@ -13790,6 +13790,49 @@ def _raise_not_found() -> Response:
     raise HTTPException(status_code=404, detail="Not found")
 
 
+class IndentedJSONResponse(JSONResponse):
+    @override
+    def render(self, content: Any) -> bytes:
+        return json.dumps(content, indent=2).encode()
+
+
+def _replace_body_of_json_response() -> Response:
+    response = JSONResponse({"a": 1})
+    response.body = b'{"a": 1, "b": 2}'
+    return response
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "expected_content"),
+    [
+        pytest.param(lambda: JSONResponse({"a": ["é", 1.0, None]}), '{"a":["é",1.0,null]}'.encode(), id="object"),
+        pytest.param(lambda: JSONResponse([{"a": 1}]), b'[{"a":1}]', id="array"),
+        pytest.param(lambda: IndentedJSONResponse({"a": 1}), b'{"a":1}', id="subclass"),
+        pytest.param(_replace_body_of_json_response, b'{"a":1,"b":2}', id="replaced_body"),
+        pytest.param(lambda: JSONResponse("a", media_type="text/plain"), b"a", id="text"),
+    ],
+)
+def test__json_response__with_migration_in_older_version_only__newer_versions_should_get_unmigrated_response(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    endpoint: Callable[[], Response],
+    expected_content: bytes,
+):
+    router.post("/test")(endpoint)
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def response_converter(response: ResponseInfo):
+        response.body = {"migrated": True}
+
+    clients = create_versioned_clients(version_change(resp=response_converter), version_change())
+
+    assert clients["2000-01-01"].post("/test").json() == {"migrated": True}
+    for version in ("2001-01-01", "2002-01-01"):
+        response = clients[version].post("/test")
+        assert response.content == expected_content
+        assert response.headers["content-length"] == str(len(expected_content))
+
+
 # One endpoint for every way of returning a response whose body Cadwyn decodes for migrations and encodes back
 _RESPONSE_KINDS = [
     pytest.param(lambda: Response(b'{"a": 1}', media_type="application/json"), id="plain_json"),
@@ -13891,6 +13934,66 @@ def test__response_migrations__with_migration_that_edits_text_of_plain_json_resp
     assert resp_2000.headers["content-length"] == "8"
 
     assert clients["2001-01-01"].post("/test").content == b'{"a": 1}'
+
+
+def test__migrations__by_schema_and_by_path_in_several_versions__should_run_in_order_for_older_versions_only(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+):
+    class Steps(BaseModel):
+        steps: list[str]
+
+    @router.post("/test", response_model=Steps)
+    async def endpoint(body: Steps):
+        return body
+
+    def create_change(version: str) -> type[VersionChange]:
+        @convert_request_to_next_version_for(Steps)
+        def migrate_request_by_schema(request: RequestInfo):
+            request.body["steps"].append(f"request by schema from {version}")
+
+        @convert_request_to_next_version_for("/test", ["POST"])
+        def migrate_request_by_path(request: RequestInfo):
+            request.body["steps"].append(f"request by path from {version}")
+
+        @convert_response_to_previous_version_for(Steps)
+        def migrate_response_by_schema(response: ResponseInfo):
+            response.body["steps"].append(f"response by schema to {version}")
+
+        @convert_response_to_previous_version_for("/test", ["POST"])
+        def migrate_response_by_path(response: ResponseInfo):
+            response.body["steps"].append(f"response by path to {version}")
+
+        return version_change(
+            request_by_path=migrate_request_by_path,
+            request_by_schema=migrate_request_by_schema,
+            response_by_path=migrate_response_by_path,
+            response_by_schema=migrate_response_by_schema,
+        )
+
+    clients = create_versioned_clients(create_change("2000"), version_change(), create_change("2002"))
+
+    steps_of_2002 = [
+        "request by schema from 2002",
+        "request by path from 2002",
+        "response by schema to 2002",
+        "response by path to 2002",
+    ]
+    steps_of_2000 = [
+        "request by schema from 2000",
+        "request by path from 2000",
+        *steps_of_2002,
+        "response by schema to 2000",
+        "response by path to 2000",
+    ]
+    assert {
+        version: client.post("/test", json={"steps": []}).json()["steps"] for version, client in clients.items()
+    } == {
+        "2000-01-01": steps_of_2000,
+        "2001-01-01": steps_of_2002,
+        "2002-01-01": steps_of_2002,
+        "2003-01-01": [],
+    }
 
 
 @pytest.mark.parametrize(("path", "method"), [("/NOT_test", "POST"), ("/test", "PUT")])

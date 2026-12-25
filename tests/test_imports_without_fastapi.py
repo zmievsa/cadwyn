@@ -377,6 +377,40 @@ def test__migrations__that_use_headers_without_starlette__should_raise_cadwyn_er
     assert result.returncode == 0, result.stderr
 
 
+def test__pydantic_settings__imported_after_cadwyn__should_still_have_its_base_class_recognized():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                """
+                import sys
+
+                from cadwyn import Version, VersionBundle, generate_versioned_models
+
+                assert "pydantic_settings" not in sys.modules, "Cadwyn must not import it, because its import is slow"
+
+                from pydantic_settings import BaseSettings
+
+
+                class Settings(BaseSettings):
+                    base: type[BaseSettings] = BaseSettings
+
+
+                models = generate_versioned_models(VersionBundle(Version("2000-01-01")))["2000-01-01"]
+                assert models[BaseSettings] is BaseSettings
+                assert models[Settings] is not Settings
+                """
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test__migrations__that_copy_the_request_without_starlette__should_work():
     result = _run_without_fastapi(
         _VERSIONS_OF_USERS

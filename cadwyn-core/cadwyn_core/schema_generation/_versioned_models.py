@@ -46,6 +46,8 @@ from cadwyn_core.structure.versions._json import (
 from cadwyn_core.structure.versions._migration_targets import _get_schema_migration_target, _no_union_member
 from cadwyn_core.structure.versions._migrations import (
     _dump_request_body,
+    _get_changes_that_can_migrate_request,
+    _get_changes_that_can_migrate_response,
     _keep_restored_dumps_of_head_models,
     _migrate_response,
     _prepare_response_content,
@@ -164,14 +166,16 @@ def migrate_request(
             dict(cookies or {}),
             dict(query_params or {}),
         )
+        body_target = _get_schema_migration_target(latest_request_model)
         has_run_migrations = _run_request_migrations(
             versions,
             request_info,
             version,
-            _get_schema_migration_target(latest_request_model),
+            body_target,
             _no_union_member,
             head_route=None,
             uploads=None,
+            changes=_get_changes_that_can_migrate_request(versions, body_target, head_route=None),
             to_version=to_version,
         )
         if has_run_migrations:
@@ -324,12 +328,14 @@ def _run_response_migrations(
     from_version: Union[VersionType, None] = None,
 ) -> tuple[type[_ModelT], Any]:
     """Run the response migrations by schema from from_version or head down to the version, and return its model"""
+    response_target = _get_schema_migration_target(latest_response_model)
     migrated_response = _migrate_response(
         versions,
         response_info,
         current_version=version,
         head_route=None,
-        response_target=_get_schema_migration_target(latest_response_model),
+        response_target=response_target,
+        changes=_get_changes_that_can_migrate_response(versions, response_target, head_route=None),
         from_version=from_version,
     )
     return generate_versioned_models(versions)[version][latest_response_model], migrated_response.body

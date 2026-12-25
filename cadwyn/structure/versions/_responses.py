@@ -1,6 +1,9 @@
 import functools
 import http
 import json
+from collections.abc import (
+    Callable,  # noqa: TC003 # Needed by runtime annotation introspection.
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,7 +23,7 @@ from pydantic import BaseModel
 from starlette._utils import is_async_callable
 
 from cadwyn_core.exceptions import CadwynError
-from cadwyn_core.structure.common import Endpoint
+from cadwyn_core.structure.common import Endpoint, VersionType
 from cadwyn_core.structure.data import (
     ResponseInfo,
 )
@@ -31,7 +34,11 @@ from cadwyn_core.structure.versions._migration_targets import (
     _no_union_member,
     _SchemaMigrationTarget,
 )
-from cadwyn_core.structure.versions._migrations import _keep_restored_dumps_of_head_models, _prepare_response_content
+from cadwyn_core.structure.versions._migrations import (
+    _keep_restored_dumps_of_head_models,
+    _prepare_response_content,
+    _VersionedChanges,
+)
 
 if TYPE_CHECKING:
     from cadwyn_core.structure.versions._bundle import VersionBundle
@@ -62,6 +69,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     fastapi_response_dependency: FastapiResponse,
     *,
     response_target: "_SchemaMigrationTarget",
+    get_response_changes: "Callable[[], _VersionedChanges]",
 ) -> Any:
     raised_exception = None
     if response_param_name == _CADWYN_RESPONSE_PARAM_NAME:
@@ -85,6 +93,13 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
             del response_or_response_body.headers["content-length"]
     api_version = versions.api_version_var.get()
     if api_version is None:
+        return response_or_response_body
+    response_changes = get_response_changes()
+    if (
+        raised_exception is None
+        and _is_json_response_as_rendered(response_or_response_body)
+        and not _can_migrate_response_to(versions, response_changes, api_version)
+    ):
         return response_or_response_body
 
     # Whether Cadwyn decoded the body of the returned response as JSON. Only such a body can be encoded back as JSON,
@@ -137,6 +152,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
         api_version,
         head_route,
         response_target,
+        response_changes,
         (
             functools.partial(
                 _get_union_member_of_response,
@@ -197,6 +213,27 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
         return response_info.body
     return _rescue_response(
         route.response_field, head_route.response_model, response_or_response_body, response_info.body
+    )
+
+
+def _can_migrate_response_to(versions: "VersionBundle", changes: _VersionedChanges, version: VersionType) -> bool:
+    """Whether any of the changes, the first of which is the newest, belongs to a newer version than this one"""
+    return bool(changes) and changes[0][0] < versions.version_values.index(version)
+
+
+def _is_json_response_as_rendered(response: object) -> bool:
+    """Whether decoding the body of the response and encoding it again gives the same JSON.
+
+    Without migrations, we pass such a response on as it is, which saves a lot of time for large bodies. Subclasses can
+    render JSON in their own way (e.g. with indents), and endpoints can replace the body after it's rendered. Clients
+    get these bodies as Cadwyn encodes them, so we keep encoding them. We also leave out the bodies that aren't objects
+    or arrays, because Cadwyn sends strings without quotes for some content types.
+    """
+    return (
+        type(response) is JSONResponse
+        and type(response.body) is bytes
+        and response.body.startswith((b"{", b"["))
+        and response.headers.get("content-length") == str(len(response.body))
     )
 
 

@@ -12,6 +12,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Protocol,
+    TypeAlias,
     Union,
 )
 
@@ -25,7 +26,9 @@ from cadwyn_core.structure.data import (
 )
 
 from ._aliases import _get_restorer_spec, _is_dumped_from_models
+from ._changes import VersionChange  # Needed by runtime annotation introspection.
 from ._migration_targets import (
+    _can_schema_migrations_run,
     _get_schema_migrations,
     _no_union_member,
     _SchemaMigrationTarget,
@@ -37,6 +40,40 @@ if TYPE_CHECKING:
     from ._bundle import VersionBundle
 else:
     from cadwyn_core._stand_ins import APIRoute  # noqa: TC001 # For runtime annotation introspection
+
+
+# Version changes with the positions of their versions in `VersionBundle.versions`
+_VersionedChanges: TypeAlias = tuple[tuple[int, type[VersionChange]], ...]
+
+
+def _get_changes_that_can_migrate_request(
+    versions: "VersionBundle", body_target: "_SchemaMigrationTarget", head_route: "Union[APIRoute, None]"
+) -> _VersionedChanges:
+    """Return the version changes whose request migrations can run for the target or the route, the oldest first.
+
+    Most version changes have none, so requests only go through these ones. Whether a migration of a union member runs
+    depends on the request, so we keep the changes that have one for any member.
+    """
+    return tuple(
+        (index, version_change)
+        for index, version in reversed(tuple(enumerate(versions.versions)))
+        for version_change in version.changes
+        if _can_schema_migrations_run(version_change.alter_request_by_schema_instructions, body_target)
+        or (head_route is not None and id(head_route) in version_change._route_to_request_migration_mapping)
+    )
+
+
+def _get_changes_that_can_migrate_response(
+    versions: "VersionBundle", response_target: "_SchemaMigrationTarget", head_route: "Union[APIRoute, None]"
+) -> _VersionedChanges:
+    """Do what `_get_changes_that_can_migrate_request` does for response migrations, but the newest change is first"""
+    return tuple(
+        (index, version_change)
+        for index, version in enumerate(versions.versions)
+        for version_change in version.changes
+        if _can_schema_migrations_run(version_change.alter_response_by_schema_instructions, response_target)
+        or (head_route is not None and id(head_route) in version_change._route_to_response_migration_mapping)
+    )
 
 
 class _Uploads(Protocol):
@@ -77,26 +114,29 @@ def _run_request_migrations(
     get_body_union_member: "Callable[[], Union[type[BaseModel], None]]",
     head_route: "Union[APIRoute, None]",
     uploads: "Union[_Uploads, None]",
+    changes: _VersionedChanges,
     to_version: Union[VersionType, None] = None,
 ) -> bool:
     """Run the request migrations from the request's version up to to_version or head, and return whether any has run.
 
     Routes and `migrate_request()` both migrate requests with it. Without a route, only migrations by schema run.
+    The changes are those of `_get_changes_that_can_migrate_request` for the same target and route.
     """
-    start = versions.reversed_version_values.index(current_version)
-    end = None if to_version is None else versions.reversed_version_values.index(to_version) + 1
+    start = 0 if to_version is None else versions.version_values.index(to_version)
+    end = versions.version_values.index(current_version)
     has_run_migrations = False
-    for v in versions.reversed_versions[start + 1 : end]:
-        for version_change in v.changes:
-            for instruction in _get_schema_migrations(
-                version_change.alter_request_by_schema_instructions, body_target, get_body_union_member
-            ):
+    for index, version_change in changes:
+        if not start <= index < end:
+            continue
+        for instruction in _get_schema_migrations(
+            version_change.alter_request_by_schema_instructions, body_target, get_body_union_member
+        ):
+            _run_request_migration(instruction, request_info, uploads)
+            has_run_migrations = True
+        if head_route is not None and id(head_route) in version_change._route_to_request_migration_mapping:
+            for instruction in version_change._route_to_request_migration_mapping[id(head_route)]:
                 _run_request_migration(instruction, request_info, uploads)
                 has_run_migrations = True
-            if head_route is not None and id(head_route) in version_change._route_to_request_migration_mapping:
-                for instruction in version_change._route_to_request_migration_mapping[id(head_route)]:
-                    _run_request_migration(instruction, request_info, uploads)
-                    has_run_migrations = True
     return has_run_migrations
 
 
@@ -106,34 +146,39 @@ def _migrate_response(
     current_version: VersionType,
     head_route: "Union[APIRoute, None]",
     response_target: "_SchemaMigrationTarget",
+    changes: _VersionedChanges,
     get_response_union_member: "Union[Callable[[], Union[type[BaseModel], None]], None]" = None,
     from_version: Union[VersionType, None] = None,
 ) -> ResponseInfo:
-    """Run the response migrations from from_version or head down to the response's version"""
+    """Run the response migrations from from_version or head down to the response's version.
+
+    The changes are those of `_get_changes_that_can_migrate_response` for the same target and route.
+    """
     if get_response_union_member is None:
         get_response_union_member = _no_union_member
     head_route_id = id(head_route)
     start = 0 if from_version is None else versions.version_values.index(from_version)
     end = versions.version_values.index(current_version)
-    for v in versions.versions[start:end]:
-        for version_change in v.changes:
-            migrations_to_apply: list[_BaseAlterResponseInstruction] = list(
-                _get_schema_migrations(
-                    version_change.alter_response_by_schema_instructions,
-                    # Route generation makes sure that the migrations of the members don't migrate HTTP errors
-                    response_target if response_info.status_code < 300 else response_target._replace(union_members=()),
-                    get_response_union_member,
-                )
+    for index, version_change in changes:
+        if not start <= index < end:
+            continue
+        migrations_to_apply: list[_BaseAlterResponseInstruction] = list(
+            _get_schema_migrations(
+                version_change.alter_response_by_schema_instructions,
+                # Route generation makes sure that the migrations of the members don't migrate HTTP errors
+                response_target if response_info.status_code < 300 else response_target._replace(union_members=()),
+                get_response_union_member,
             )
+        )
 
-            if head_route_id in version_change._route_to_response_migration_mapping:
-                migrations_to_apply.extend(version_change._route_to_response_migration_mapping[head_route_id])
+        if head_route_id in version_change._route_to_response_migration_mapping:
+            migrations_to_apply.extend(version_change._route_to_response_migration_mapping[head_route_id])
 
-            for migration in migrations_to_apply:
-                # Once a migration turns the response into an error, the older migrations that are written for its
-                # successful body must not run on the error body, unless they migrate HTTP errors
-                if response_info.status_code < 300 or migration.migrate_http_errors:
-                    migration(response_info)
+        for migration in migrations_to_apply:
+            # Once a migration turns the response into an error, the older migrations that are written for its
+            # successful body must not run on the error body, unless they migrate HTTP errors
+            if response_info.status_code < 300 or migration.migrate_http_errors:
+                migration(response_info)
     return response_info
 
 

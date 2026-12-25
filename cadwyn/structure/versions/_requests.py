@@ -47,7 +47,11 @@ from cadwyn_core.structure.versions._migration_targets import (
     _raise_unknown_union_member_of_body,
     _SchemaMigrationTarget,
 )
-from cadwyn_core.structure.versions._migrations import _dump_request_body, _run_request_migrations
+from cadwyn_core.structure.versions._migrations import (
+    _dump_request_body,
+    _run_request_migrations,
+    _VersionedChanges,
+)
 
 from ._body_inputs import _to_head_input
 from ._compat import _OMITTED_BODY
@@ -97,11 +101,19 @@ async def _migrate_request(
     uploads_read_by_fastapi: "Union[_UploadPositions, None]",
     get_body_union_member: "Callable[[], Union[type[BaseModel], None]]",
     client_json_strings: "_ClientJsonStrings",
+    request_changes: _VersionedChanges,
 ) -> dict[str, Any]:
     # Migrations can put new uploads into the form, which FastAPI doesn't know about
     uploads = _get_uploads_to_close(request) if request_info._form is not None else None
     has_run_migrations = _run_request_migrations(
-        versions, request_info, current_version, body_target, get_body_union_member, head_route, uploads
+        versions,
+        request_info,
+        current_version,
+        body_target,
+        get_body_union_member,
+        head_route,
+        uploads,
+        request_changes,
     )
     if has_run_migrations:
         client_json_strings.forget_shared_strings()
@@ -232,6 +244,7 @@ async def _convert_endpoint_kwargs_to_version(
     embed_body_fields: bool,
     background_tasks: Union[BackgroundTasks, None],
     request_target: "_SchemaMigrationTarget",
+    get_request_changes: "Callable[[], _VersionedChanges]",
 ) -> dict[str, Any]:
     request: FastapiRequest = kwargs[request_param_name]
     if request_param_name == _CADWYN_REQUEST_PARAM_NAME:
@@ -313,6 +326,7 @@ async def _convert_endpoint_kwargs_to_version(
         uploads_read_by_fastapi=uploads_read_by_fastapi,
         get_body_union_member=get_body_union_member,
         client_json_strings=client_json_strings,
+        request_changes=get_request_changes(),
     )
     # Because we re-added it into our kwargs when we did solve_dependencies
     if _CADWYN_REQUEST_PARAM_NAME in new_kwargs:

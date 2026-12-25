@@ -117,6 +117,11 @@ def _has_union_member_migrations(target: _SchemaMigrationTarget, version_changes
     return any(member in instructions for instructions in version_changes for member in target.union_members)
 
 
+def _can_schema_migrations_run(schema_instructions: "dict[Any, Any]", target: _SchemaMigrationTarget) -> bool:
+    """Whether `_get_schema_migrations` can return any migrations for the target, whichever union member it finds."""
+    return any(schema in schema_instructions for schema in (*target.keys, *target.union_members))
+
+
 def _get_schema_migrations(
     schema_instructions: "dict[Any, list[_SchemaInstruction]]",
     target: _SchemaMigrationTarget,

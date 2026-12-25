@@ -31,6 +31,7 @@ from typing_extensions import (
     TypeVar,
     _AnnotatedAlias,
 )
+from typing_inspection.typing_objects import is_any, is_newtype, is_typealiastype
 
 from cadwyn_core._asts import GenericAliasUnionArgs
 from cadwyn_core._utils import (
@@ -369,8 +370,6 @@ class _AnnotationTransformer:
         self, annotation: Any, *, callable_kind: _CallableKind = _CallableKind.OTHER
     ) -> Any:
         """callable_kind tells how FastAPI uses the annotation if it is a callable"""
-        from typing_inspection.typing_objects import is_any, is_newtype, is_typealiastype
-
         if self._expands_type_aliases and self._record_expanded_type_alias(annotation):
             return annotation
         if isinstance(annotation, GenericAliasUnionArgs):
@@ -581,8 +580,6 @@ class _AnnotationTransformer:
         Generic arguments can deliberately keep HEAD models to avoid reference cycles. Type parameters must
         not silently inherit that fallback, including when the generic was already copied and cached.
         """
-        from typing_inspection.typing_objects import is_typealiastype
-
         values = [value]
         visited: set[int] = set()
         while values:
@@ -784,8 +781,6 @@ class _AnnotationTransformer:
         cast("_ReferencedModelCollector", self.generator).is_complete = False
 
     def _change_version_of_generic_alias(self, annotation: Any) -> Any:
-        from typing_inspection.typing_objects import is_typealiastype
-
         origin = get_origin(annotation)
         args = get_args(annotation)
         if origin is ClassVar or origin is collections.abc.Callable:

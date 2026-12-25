@@ -11,6 +11,14 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ### Changed
 
+- Requests to versioned routes no longer wait for a worker thread just to read the API version. Async endpoints of apps whose worker threads are all busy now respond without waiting for a free one.
+
+- Requests and responses only go through the version changes that have migrations for the route, so requests in old versions of apps with many versions take less time.
+
+- Cadwyn passes on a `JSONResponse` with an object or an array as it is if no migrations can run for it, instead of decoding and encoding its body, which took most of the time for large bodies. If the content has keys that are the same in JSON, such as `{1: "a", "1": "b"}`, clients now get both keys, as with FastAPI, instead of only the last one.
+
+- `import cadwyn` no longer imports `pydantic_settings`. `cadwyn.schema_generation` no longer has the name `BaseSettings`, which it had by accident; import it from `pydantic_settings` instead.
+
 - The test suite builds fewer apps for request parsing checks and starts fewer Python processes for import checks.
 
 - The subprocesses that check type hints in both import orders start faster by loading only the pytest plugins they need.

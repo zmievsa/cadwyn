@@ -144,7 +144,8 @@ def _generate_api_version_dependency(
     title: Optional[str] = None,
     description: Optional[str] = None,
 ):
-    def api_version_dependency(**kwargs: Any) -> Any:
+    # FastAPI would run a sync function in a worker thread for every request to a versioned route
+    async def api_version_dependency(**kwargs: Any) -> Any:
         # TODO: What do I return?
         return next(iter(kwargs.values()))
 
