@@ -284,7 +284,7 @@ def is_same_value(left: Any, right: Any) -> bool:
     try:
         return _is_same_value(left, right, set())
     except Exception:  # noqa: BLE001  # pragma: no cover
-        # We run no user code, so only a value nested too deeply to compare (RecursionError) can get here
+        # Fall back conservatively when comparison fails (e.g. RecursionError or missing slots).
         return False
 
 

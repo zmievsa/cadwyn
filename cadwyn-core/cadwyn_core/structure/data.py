@@ -245,10 +245,6 @@ class _BaseAlterBySchemaInstruction:
 # A schema of a migration: a model, or a union of models, such as `Union[A, B]`, `A | B`, or `Optional[A]`
 _Schema: TypeAlias = Union[type, types.UnionType]
 
-##########
-# Requests
-##########
-
 
 @dataclass
 class _BaseAlterRequestInstruction(_AlterDataInstruction):
@@ -323,11 +319,6 @@ def convert_request_to_next_version_for(
     return decorator
 
 
-###########
-# Responses
-###########
-
-
 @dataclass
 class _BaseAlterResponseInstruction(_AlterDataInstruction):
     _payload_arg_name = "response"
@@ -392,7 +383,6 @@ def convert_response_to_previous_version_for(
         transformer: Callable[[ResponseInfo], None],
     ) -> Union[_AlterResponseBySchemaInstruction, _AlterResponseByPathInstruction]:
         if isinstance(schema_or_path, str):
-            # The validation above checks that methods is not None
             return _AlterResponseByPathInstruction(
                 path=schema_or_path,
                 methods=set(cast("list[str]", methods_or_second_schema)),

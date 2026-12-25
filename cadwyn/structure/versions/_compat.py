@@ -111,21 +111,6 @@ if (  # pragma: no cover
     )
 
 
-# We call these functions as FastAPI 0.153.0 to 0.162 do, so a change of their arguments must fail at import
-if _normalize_form_model is not None and not (  # pragma: no cover
-    _can_be_called_with(_normalize_form_model, None, model=None)
-    and _can_be_called_with(_extract_form_items, None, None)
-    and _can_be_called_with(_get_multidict_value, None, None, None)
-    and _can_be_called_with(_get_cached_model_fields, None)
-):
-    raise ImportError(
-        "Cadwyn does not support this version of FastAPI: `_normalize_form_model`, `_extract_form_items`, "
-        "`_get_multidict_value`, or `get_cached_model_fields` is missing from `fastapi.dependencies.utils` or takes "
-        "other arguments. Cadwyn uses them to pass unions of form models to FastAPI. Please, open an issue on "
-        "Cadwyn's GitHub."
-    )
-
-
 def _get_form_models_before_fastapi_0_161(field: ModelField) -> list[type[BaseModel]]:  # pragma: no cover
     model = _get_form_model(field)
     return [] if model is None else [model]

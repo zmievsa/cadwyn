@@ -1,6 +1,3 @@
-# NOTE: It's OK that any_string might not be correctly sortable such as v10 vs v9.
-# we can simply remove waterfalling from any_string api version style.
-
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -146,7 +143,6 @@ def _generate_api_version_dependency(
 ):
     # FastAPI would run a sync function in a worker thread for every request to a versioned route
     async def api_version_dependency(**kwargs: Any) -> Any:
-        # TODO: What do I return?
         return next(iter(kwargs.values()))
 
     api_version_dependency.__signature__ = inspect.Signature(  # ty: ignore[missing-attribute]

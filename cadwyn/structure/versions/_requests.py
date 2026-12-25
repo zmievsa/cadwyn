@@ -208,7 +208,6 @@ async def _migrate_request(
             embed_body_fields=embed_body_fields,
         )
 
-    # Remember this: if len(body_params) == 1, then route.body_schema == route.dependant.body_params[0]
     # We solve the head's dependencies exactly once, because solving them again would run the dependencies
     # that aren't cached, e.g. `use_cache=False` and `yield` ones, once more. If the head rejects the restored body,
     # we report its errors instead of solving again with the body as it is, which would also hide the client's

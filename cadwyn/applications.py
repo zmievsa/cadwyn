@@ -3,7 +3,6 @@ import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import date
 from inspect import iscoroutinefunction
-from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Self, Union, assert_never, cast, overload
 from urllib.parse import quote
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
     from cadwyn_core.structure.common import VersionType
 
 CURR_DIR = Path(__file__).resolve()
-logger = getLogger(__name__)
 # FastAPI silently keeps unknown keyword arguments in `app.extra`, so we reject these ourselves. The 8.x docs told
 # apps to pass the values that turn the changelog off, which still do what they did, so we only warn about them
 _REMOVED_CHANGELOG_ARGUMENTS = {"changelog_url": None, "include_changelog_url_in_schema": False}
@@ -267,7 +265,6 @@ class Cadwyn(FastAPI):
         self.docs_url = docs_url
         self.redoc_url = redoc_url
         self.openapi_url = openapi_url
-        self.redoc_url = redoc_url
         self.swagger_js_url = swagger_js_url
         self.swagger_css_url = swagger_css_url
         self.swagger_favicon_url = swagger_favicon_url
@@ -305,14 +302,12 @@ class Cadwyn(FastAPI):
             self._api_version_fastapi_depends_class = fastapi.Path
         else:
             assert_never(api_version_location)
-        # TODO: Add a test validating the error message when there are no versions
-        default_version_example = next(iter(self.versions._version_values_set))
         if api_version_format == "date":
             self.api_version_validation_data_type = date
         elif api_version_format == "string":
             self.api_version_validation_data_type = str
         else:
-            assert_never(default_version_example)
+            assert_never(api_version_format)
         self.router = _RootCadwynAPIRouter(
             **self._kwargs_to_router,
             on_startup=on_startup,
@@ -383,8 +378,7 @@ class Cadwyn(FastAPI):
         for version, router in generated_routers.endpoints.items():
             self._add_versioned_routers(router, version=version)
 
-        for version, router in generated_routers.webhooks.items():
-            self._versioned_webhook_routers[version] = router
+        self._versioned_webhook_routers.update(generated_routers.webhooks)
         self._cadwyn_initialized = True
 
     def _add_default_versioned_routers(self) -> None:
@@ -508,9 +502,10 @@ class Cadwyn(FastAPI):
             return self.openapi_tags
         used_tags: set[str | Enum] = set()
         for route, effective_route_context in _iter_routes_with_context(routes):
-            route_data = cast("Any", effective_route_context or route)
-            if isinstance(route, routing.APIRoute) and route_data.include_in_schema:
-                used_tags.update(route_data.tags)
+            if isinstance(route, routing.APIRoute):
+                route_data = effective_route_context or route
+                if route_data.include_in_schema:
+                    used_tags.update(route_data.tags)
         return [tag for tag in self.openapi_tags if tag.get("name") in used_tags]
 
     async def swagger_dashboard(self, req: Request) -> Response:

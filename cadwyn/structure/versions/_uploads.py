@@ -208,7 +208,6 @@ class _UploadsToClose:
     __slots__ = ("_uploads",)
 
     def __init__(self) -> None:
-        super().__init__()
         # Keyed by id, so that we close every upload once. The values keep the ids valid
         self._uploads: dict[int, UploadFile] = {}
 

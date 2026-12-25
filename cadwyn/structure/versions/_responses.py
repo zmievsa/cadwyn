@@ -138,8 +138,6 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
             status_code = fastapi_response_dependency.status_code
         elif route.status_code is not None:
             status_code = route.status_code
-        elif raised_exception is not None:
-            raise NotImplementedError
         else:
             status_code = 200
         fastapi_response_dependency.status_code = status_code

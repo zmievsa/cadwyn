@@ -192,7 +192,7 @@ class _ReferenceCycles:
         instead of the copy of `Pair[str, int]` itself, which is the only one that has the instructions of
         `schema(Pair[str, int])`. So when such parametrizations lead to parametrizations with their own
         instructions, the copy defines these fields itself with the annotations that pydantic resolved for the head
-        parametrization, which the generator then versions as usual. Everything else stays as on main: the fields
+        parametrization, which the generator then versions as usual. Everything else keeps inherited fields: the fields
         of the parametrizations whose generic, its bases, or the parametrization itself have instructions (their
         fields can differ from the head ones), and the parametrizations whose redefined fields would lead back to
         them (copying them would never finish).
@@ -285,7 +285,7 @@ class _ReferenceCycles:
                 origin_models = _get_models_in_field(origin_fields[name])
                 if models is None or origin_models is None:
                     # E.g. a recursive type alias: we cannot know what copying the field would request so the copy
-                    # inherits it as on main
+                    # inherits it unchanged
                     continue
                 field_parametrizations = frozenset(
                     referenced_model
@@ -324,7 +324,7 @@ class _ReferenceCycles:
     def _is_in_cycle_with_redefined_fields(self, model: type[BaseModel]) -> bool:
         """Whether copying the model would request the model itself again if every candidate field was redefined.
 
-        The fields are only redefined in the models outside of such cycles so the cycles stay the same as on main.
+        The fields are only redefined in the models outside of such cycles so the cycles stay unchanged.
         """
 
         def get_successors(current_model: type[Union[BaseModel, Enum]]) -> "set[type[Union[BaseModel, Enum]]]":

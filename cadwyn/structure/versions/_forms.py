@@ -793,8 +793,6 @@ async def _get_expected_form_model_value(  # pragma: no cover # FastAPI >= 0.158
                     break
             if isinstance(picked_value, _ExpectedFormValue):
                 value[picked_value.alias] = picked_value.value
-            elif picked_value is _FormValueMarker.UNKNOWN:
-                return picked_value
     for key in keys:
         if key in field_aliases or (
             len(models) == 1 and known_param_names is not None and key in known_param_names and key not in own_names

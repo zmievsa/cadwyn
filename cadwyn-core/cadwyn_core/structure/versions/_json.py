@@ -203,7 +203,6 @@ _NORMALIZED_CORE_SCHEMAS: dict[int, tuple[_JsonPlanSource, Any]] = {}
 _JSON_VALUES_PLANS: dict[tuple[int, int], tuple[_JsonPlanSource, _JsonPlanSource, Union[_JsonValuesPlan, None]]] = {}
 # The descriptions of the models of one body field by `(is_in_json, model, depth)`, so that describing stays linear
 _JsonPlanMemo: TypeAlias = dict[tuple[bool, type[BaseModel], int], Any]
-_UNSAFE_JSON_VALUE = object()
 # The greatest number of nested models that we walk into, so that the first request of a deep body doesn't need
 # a much deeper stack than the next ones
 _MAX_JSON_PLAN_DEPTH = 8
@@ -540,12 +539,7 @@ def _walk_json_model(
     # A model can be in many places, so we only describe it once for each depth
     key = (is_in_json, model, depth)
     if key not in memo:
-        try:
-            memo[key] = _describe_json_model(model, visiting | {model}, memo, is_in_json=is_in_json)
-        except _UnsafeJsonValueError:
-            memo[key] = _UNSAFE_JSON_VALUE
-    if memo[key] is _UNSAFE_JSON_VALUE:
-        raise _UnsafeJsonValueError
+        memo[key] = _describe_json_model(model, visiting | {model}, memo, is_in_json=is_in_json)
     return memo[key]
 
 
@@ -686,7 +680,6 @@ def _is_json_value_to_encode(
     check: _JsonValuesPlan, value: Any, path: "_JsonPath", *, strings: "dict[_JsonPath, str]"
 ) -> bool:
     """Whether to encode the value of a `Json[...]` field, or raise `_UnsafeJsonValueError` if we can't encode it"""
-    # None stays as it is because FastAPI before 0.151.0 gives a body that is None its default
     if value is None:
         return False
     # Any other string might be JSON that a migration has encoded already

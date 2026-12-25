@@ -36,8 +36,8 @@ def _add_keyword_only_parameter(
     signature = inspect.signature(func)
     func.__signature__ = signature.replace(  # ty: ignore[missing-attribute]
         parameters=[
-            *list(signature.parameters.values()),
-            inspect.Parameter(param_name, kind=inspect._ParameterKind.KEYWORD_ONLY, annotation=param_annotation),
+            *signature.parameters.values(),
+            inspect.Parameter(param_name, kind=inspect.Parameter.KEYWORD_ONLY, annotation=param_annotation),
         ]
     )
 

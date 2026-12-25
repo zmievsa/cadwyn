@@ -480,15 +480,11 @@ def _add_field_to_model(
             f'in "{version_change_name}" but there is already a field with that name.',
         )
 
-    # Special handling for ClassVar fields
     if get_origin(alter_schema_instruction.field.annotation) is ClassVar:
-        # ClassVar fields should not be in model.fields, only in annotations and other_attributes
         model.annotations[alter_schema_instruction.name] = alter_schema_instruction.field.annotation
-        # Set the actual ClassVar value in other_attributes
         if alter_schema_instruction.field.default is not PydanticUndefined:
             model.other_attributes[alter_schema_instruction.name] = alter_schema_instruction.field.default
     else:
-        # Regular field handling
         field = PydanticFieldWrapper(
             alter_schema_instruction.field, alter_schema_instruction.field.annotation, alter_schema_instruction.name
         )
@@ -519,7 +515,6 @@ def _change_field_in_model(
     model.annotations[alter_schema_instruction.name] = defined_annotations[alter_schema_instruction.name]
 
     if isinstance(alter_schema_instruction, FieldHadInstruction):
-        # TODO: This naming sucks
         _change_field(
             model,
             alter_schema_instruction,

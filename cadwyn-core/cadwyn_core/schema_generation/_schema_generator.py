@@ -623,10 +623,9 @@ class SchemaGenerator:
     def _analyze_generation_of_cycle(self, cycle: frozenset[type[BaseModel]]) -> _GenerationAnalysis:
         """Analyze the generation of the copies of a reference cycle that this version copies when they are needed.
 
-        If this version copies the cycle in any case (see _is_copied_eagerly), where main failed, the generic args
-        that refer to it use its copies like any other versioned args. Otherwise, they keep the head models, exactly
-        as on main, which never copied such a cycle. Copying such a cycle later on its own (e.g. in
-        migrate_response_body, where main failed) does not change them.
+        If this version copies the cycle eagerly (see _is_copied_eagerly), the generic args
+        that refer to it use its copies like any other versioned args. Otherwise, they keep the head models.
+        Copying such a cycle later on its own (e.g. in migrate_response_body) does not change them.
         """
         if self._is_copied_eagerly(cycle):
             # Its models need copies so they are versioned
@@ -674,7 +673,7 @@ class SchemaGenerator:
             self._root_models |= route_models
 
     def _is_copied_eagerly(self, cycle: frozenset[type[BaseModel]]) -> bool:
-        """Whether this version copies the cycle in any case, where main failed.
+        """Whether this version always copies the cycle eagerly.
 
         This version copies the models with instructions when its generator is created, the models of its routes,
         and every model that they refer to (except for the generic args that keep the head models). The decision
@@ -806,8 +805,8 @@ class SchemaGenerator:
     def _check_copy_outside_of_cycles(self, model: type[BaseModel], model_copy: type[BaseModel]) -> None:
         """Check a copy outside of the copied cycles if it can use the head models of these cycles.
 
-        Once a version copies a cycle eagerly, where main failed, we check every copy of the version. Otherwise,
-        we only check the copies that reach the lazily copied cycles, so the copies that work as on main stay so.
+        Once a version copies a cycle eagerly, we check every copy of the version. Otherwise,
+        we only check the copies that reach the lazily copied cycles, leaving unaffected copies untouched.
         """
         get_models_reached_by_copying = functools.cache(
             lambda: self._get_models_reached_by_copying(list(self._get_models_that_copying_requests(model)))
@@ -824,7 +823,7 @@ class SchemaGenerator:
                 # used: the cycles that this version copies eagerly, and the ones that copying the model itself copies
                 # (e.g. `category: Category` along with `related: Page[Category]`, whose args are the head models
                 # when Category is copied lazily). Other cycles do not count because the generics around them keep
-                # their head models, as on main.
+                # their head models.
                 lambda cls: not hasattr(cls, "__cadwyn_original_model__") and is_in_cycle_used_by(cls),
                 is_in_cycle_used_by,
                 skipped_classes=set(self.concrete_models.values()),
@@ -850,7 +849,7 @@ class SchemaGenerator:
         head models for which is_latest_cycle_model (is_latest_model by default) is true.
         """
         if not model_copy.__pydantic_complete__:
-            # E.g. defer_build=True. We only check the copies in the versions that copy cycles, where main failed
+            # E.g. defer_build=True. Only check copies in versions that copy cycles
             model_copy.model_rebuild(raise_errors=False, _types_namespace={})
             if not model_copy.__pydantic_complete__:
                 raise SchemaGenerationError(
@@ -887,7 +886,7 @@ class SchemaGenerator:
         Settings and lose the changes of the older versions. We look into the default values themselves, but we
         cannot know what most default factories return, so we only accept the ones that create the copies.
         Enum members do not count because they are serialized by their values, as in all other models. The fields
-        that do not use the checked models (e.g. `Any` or `dict`) keep their defaults as on main, except for the
+        that do not use the checked models (e.g. `Any` or `dict`) keep their defaults untouched, except for the
         head models of the cycles in their values.
         """
         definitions = _get_core_schema_definitions(core_schema)
@@ -987,7 +986,7 @@ class SchemaGenerator:
         The cycles are found statically in the references between the models that this version copies, which
         can differ from the head references because of instructions. Without instructions that add references
         to models, every such cycle is within a cycle among the head models, so we only look for cycles around
-        the models in the head cycles, which keeps all other models exactly as on main.
+        the models in the head cycles, leaving all other models unchanged.
         """
         if not lenient_issubclass(model, BaseModel):
             return None
@@ -1167,8 +1166,6 @@ class SchemaGenerator:
         if issubclass(model, BaseModel):
             if model in self.model_bundle.schemas:
                 return self.model_bundle.schemas[model]
-            # TODO: My god, what if one of its fields is in our concrete schemas and we don't use it? :O
-            # TODO: Add an argument with our concrete schemas for _wrap_pydantic_model
             wrapper = _wrap_pydantic_model(model, self._reference_cycles.get_redefined_fields(model))
             self.model_bundle.schemas[model] = wrapper
         elif issubclass(model, Enum):

@@ -64,12 +64,12 @@ _T_EVALUATED = TypeVar("_T_EVALUATED")
 def _evaluate_user_annotations(evaluate: Callable[[], _T_EVALUATED]) -> _T_EVALUATED:
     """Evaluate the annotations of the user's code for reference discovery, returning _UNRESOLVED if they fail.
 
-    Discovery evaluates the annotations of models that main may never copy, e.g. the ones in untouched generic args.
-    Any exception from evaluating them, such as a NameError for a name that is not defined yet, a TypeError for
-    a generic that only exists in stubs (`pandas.Series[int]`, Django's `QuerySet[Model]`) or an AttributeError,
-    means that discovery cannot know which models copying would request. The generic args that lead to them then
-    keep their head models, which is exactly main's behavior, so catching every exception here is safe. Only the
-    evaluation of the user's annotations goes through here so the bugs in Cadwyn's own logic still surface.
+    Discovery evaluates the annotations of models that schema generation may never copy, e.g. the ones in untouched
+    generic args. Any exception from evaluating them, such as a NameError for a name that is not defined yet, a
+    TypeError for a generic that only exists in stubs (`pandas.Series[int]`, Django's `QuerySet[Model]`) or an
+    AttributeError, means that discovery cannot know which models copying would request. The generic args that lead
+    to them then keep their head models, so catching every exception here is safe. Only the evaluation of the user's
+    annotations goes through here so the bugs in Cadwyn's own logic still surface.
     """
     try:
         return evaluate()
@@ -122,7 +122,7 @@ def _get_model_annotations(
 def _is_unresolved_annotation(annotation: Any) -> bool:
     """Whether the annotation is a string or a forward ref that annotationlib created for undefined names.
 
-    Forward refs that the user wrote (e.g. `ForwardRef("Model")` in create_model) stay as they are, as on main.
+    Forward refs that the user wrote (e.g. `ForwardRef("Model")` in create_model) stay as they are.
     """
     if isinstance(annotation, str):
         return True
@@ -366,7 +366,7 @@ def _eval_forward_refs(annotation: Any, model: type[BaseModel]) -> Any:
     globalns = getattr(sys.modules.get(model.__module__), "__dict__", None)
     localns = {model.__name__: model} | (unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {})
     evaluated_annotation = _evaluate_user_annotations(lambda: pydantic_try_eval_type(annotation, globalns, localns)[0])
-    # The forward refs that are left make discovery keep the head args, like main
+    # Any forward refs that remain unresolved make discovery keep the head args
     return annotation if evaluated_annotation is _UNRESOLVED else evaluated_annotation
 
 

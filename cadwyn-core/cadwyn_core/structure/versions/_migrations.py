@@ -114,7 +114,7 @@ class _Uploads(Protocol):
     def add(self, form: "Iterable[tuple[str, Any]]") -> None: ...
 
 
-def _dump_request_body(body: BaseModel) -> dict[str, Any]:
+def _dump_request_body(body: BaseModel) -> Any:
     """Return the data that the client has sent for a model body, without the values of its computed fields.
 
     The head would take them as input: as extra keys, as a 500 for models that forbid extra keys, or as the values of

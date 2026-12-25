@@ -47,7 +47,6 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
-# TODO (https://github.com/zmievsa/cadwyn/issues/113): Refactor this function and all functions it calls.
 def _versioned(
     versions: "VersionBundle",
     head_body_field: object,

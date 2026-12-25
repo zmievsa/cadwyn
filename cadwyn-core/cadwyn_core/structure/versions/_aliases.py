@@ -421,7 +421,6 @@ def _get_model_height(root: type[BaseModel]) -> Union[int, None]:
     # Each frame is [model, the (containers, model) of its nested fields, its height so far, containers of the child]
     stack: list[list[Any]] = [[root, _iter_nested_models(root), 1, 0]]
     models_on_stack = {root}
-    child_height: Union[int, None] = 0
     while True:
         frame = stack[-1]
         child = next(frame[1], None)

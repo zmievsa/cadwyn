@@ -59,7 +59,6 @@ _Call = TypeVar("_Call", bound=Callable[..., Any])
 _R = TypeVar("_R", bound=APIRouter)
 _WR = TypeVar("_WR", bound=APIRouter, default=APIRouter)
 _RouteT = TypeVar("_RouteT", bound=BaseRoute)
-# This is a hack we do because we can't guarantee how the user will use the router.
 _FLAT_DEPENDANT_ATTR: Final = "_flat_dependant"
 _RoutePath = str
 _RouteMethod = str
@@ -291,10 +290,11 @@ class _EndpointTransformer(Generic[_R, _WR]):
 
             routers[version.value] = router
             webhook_routers[version.value] = webhook_router
-            # Applying changes for the next version
-            router = copy_router(router)
-            webhook_router = copy_router(webhook_router)
-            self._apply_endpoint_changes_to_router(router.routes + webhook_router.routes, version)
+            if version is not self.versions.versions[-1]:
+                # Applying changes for the next version
+                router = copy_router(router)
+                webhook_router = copy_router(webhook_router)
+                self._apply_endpoint_changes_to_router(router.routes + webhook_router.routes, version)
 
         if self.routes_that_never_existed:
             raise RouterGenerationError(
@@ -317,7 +317,7 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 f'"{list(_route_methods(head_route))} {head_route.path}"'
             )
 
-            for older_router in list(routers.values()):
+            for older_router in routers.values():
                 older_route = older_router.routes[route_index]
 
                 # We know they are APIRoutes because of the check at the very beginning of the top loop.
@@ -325,7 +325,6 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 older_route = cast("APIRoute", older_route)
                 if _DELETED_ROUTE_TAG in older_route.tags:
                     continue
-                # Wait.. Why do we need this code again?
                 if older_route.body_field is not None and _route_has_a_simple_body_schema(older_route):
                     annotation = older_route.body_field.field_info.annotation
                     if hasattr(annotation, "__cadwyn_original_model__"):
@@ -336,7 +335,6 @@ class _EndpointTransformer(Generic[_R, _WR]):
                     template_older_body_model = None
                 _add_data_migrations_to_route(
                     older_route,
-                    # NOTE: The fact that we use latest here assumes that the route can never change its response schema
                     head_route,
                     template_older_body_model,
                     older_route.body_field.alias if older_route.body_field is not None else None,
@@ -347,23 +345,15 @@ class _EndpointTransformer(Generic[_R, _WR]):
                     ),
                     dropped_background_tasks_warning=dropped_background_tasks_warning,
                 )
-        for router in routers.values():
-            router.routes = [
+        for version_router in (*routers.values(), *webhook_routers.values()):
+            version_router.routes = [
                 route
-                for route in router.routes
-                if not (isinstance(route, APIRoute | APIWebSocketRoute) and _route_is_deleted(route))
-            ]
-        for webhook_router in webhook_routers.values():
-            webhook_router.routes = [
-                route
-                for route in webhook_router.routes
+                for route in version_router.routes
                 if not (isinstance(route, APIRoute | APIWebSocketRoute) and _route_is_deleted(route))
             ]
         return GeneratedRouters(routers, webhook_routers)
 
     def _attach_routes_to_data_converters(self, router: APIRouter, head_router: APIRouter, version: Version):
-        # This method is way out of its league in terms of complexity. We gotta refactor it.
-
         path_to_route_methods_mapping, head_response_models, head_request_bodies = (
             self._extract_all_routes_identifiers_for_route_to_converter_matching(router, head_router)
         )
@@ -463,7 +453,6 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 head_route = cast("APIRoute", head_router.routes[index])
                 response_target = _get_schema_migration_target(head_route.response_model)
                 response_models.update(response_target.keys, response_target.union_members)
-                # Not sure if it can ever be None when it's a simple schema. Eh, I would rather be safe than sorry
                 if _route_has_a_simple_body_schema(route) and route.body_field is not None:
                     annotation = route.body_field.field_info.annotation
                     if annotation is not None and lenient_issubclass(annotation, BaseModel):
@@ -552,8 +541,6 @@ class _EndpointTransformer(Generic[_R, _WR]):
             self.routes_that_never_existed, route.path, methods, _callable_name(route.endpoint), is_deleted=True
         )
         if len(matching_routes) > 1:  # pragma: no cover
-            # I am not sure if it's possible to get to this error but I also don't want
-            # to remove it because I like its clarity very much
             raise RouterGenerationError(
                 f'Endpoint "{list(methods)} {route.path}" you tried to restore in "{version_change_name}" has '
                 f"{len(matching_routes)} applicable routes with the same function name and path that could be "
@@ -590,7 +577,7 @@ def _validate_no_repetitions_in_routes(routes: list[APIRoute | APIWebSocketRoute
 
 def _add_data_migrations_to_route(
     route: APIRoute,
-    head_route: Any,
+    head_route: APIRoute,
     # A single body parameter can also use a primitive, union, or generic annotation.
     template_body_field: object,
     template_body_field_name: Union[str, None],

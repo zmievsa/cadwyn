@@ -53,7 +53,6 @@ def render_module_by_path(module_path: str, app_path: str, version: str):
 
 
 def render_model_by_path(model_path: str, app_path: str, version: str) -> str:
-    # cadwyn render model schemas:MySchema --app=run:app --version=2000-01-01
     model: type[Union[BaseModel, Enum]] = import_attribute_from_string(model_path)
     app: Cadwyn = import_attribute_from_string(app_path)
     return render_model(model, app.versions, version)
@@ -85,7 +84,6 @@ def _render_model_from_ast(
 
 
 def _render_enum_model(wrapper: _EnumWrapper[Enum], original_cls_node: ast.ClassDef):
-    # This is for possible schema renaming
     original_cls_node.name = wrapper.cls.__name__
 
     new_body = [
@@ -97,9 +95,7 @@ def _render_enum_model(wrapper: _EnumWrapper[Enum], original_cls_node: ast.Class
         for member, member_value in wrapper.members.items()
     ]
 
-    old_body = [
-        n for n in original_cls_node.body if not isinstance(n, ast.AnnAssign | ast.Assign | ast.Pass | ast.Constant)
-    ]
+    old_body = [n for n in original_cls_node.body if not isinstance(n, ast.AnnAssign | ast.Assign | ast.Pass)]
     docstring = pop_docstring_from_cls_body(old_body)
 
     original_cls_node.body = docstring + new_body + old_body
@@ -111,10 +107,8 @@ def _render_enum_model(wrapper: _EnumWrapper[Enum], original_cls_node: ast.Class
 def _render_pydantic_model(
     wrapper: _PydanticModelWrapper[BaseModel], original_cls_node: ast.ClassDef, generator: SchemaGenerator
 ):
-    # This is for possible schema renaming
     original_cls_node.name = wrapper.name
 
-    # The same fields as in the copies of the model
     field_attributes, annotations = wrapper.get_field_attributes_and_annotations(generator.model_bundle.schemas)
     # Without config instructions `cadwyn render` omits model_config, so we render the aliases that an alias
     # generator gives the fields whose alias an instruction changed. We only generate the model for such fields

@@ -73,12 +73,10 @@ PYDANTIC_DECORATOR_TYPE_TO_DECORATOR_MAP: dict[type[_decorators.DecoratorInfo], 
 
 
 VALIDATOR_CONFIG_KEY = "__validators__"
-_all_field_arg_names = sorted(
-    [
-        name
-        for name, param in inspect.signature(Field).parameters.items()
-        if param.kind in {inspect._ParameterKind.KEYWORD_ONLY, inspect._ParameterKind.POSITIONAL_OR_KEYWORD}
-    ],
+_all_field_arg_names = frozenset(
+    name
+    for name, param in inspect.signature(Field).parameters.items()
+    if param.kind in {inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
 )
 EXTRA_FIELD_NAME = "json_schema_extra"
 
@@ -390,10 +388,7 @@ def _change_field(
                 "but it already has that name.",
             )
         model.fields[alter_schema_instruction.new_name] = model.fields.pop(alter_schema_instruction.name)
-        model.annotations[alter_schema_instruction.new_name] = model.annotations.pop(
-            alter_schema_instruction.name,
-            defined_annotations[alter_schema_instruction.name],
-        )
+        model.annotations[alter_schema_instruction.new_name] = model.annotations.pop(alter_schema_instruction.name)
 
     for attr_name in alter_schema_instruction.field_changes.__dataclass_fields__:
         attr_value = getattr(alter_schema_instruction.field_changes, attr_name)
@@ -545,20 +540,13 @@ def _delete_field_from_model(model: "_PydanticModelWrapper[BaseModel]", field_na
     if field_name in model.fields:
         model.fields.pop(field_name)
         model.annotations.pop(field_name)
-        for validator_name, validator in model.validators.copy().items():
+        for validator_name, validator in model.validators.items():
             if isinstance(validator, _PerFieldValidatorWrapper) and field_name in validator.fields:
                 validator.fields.remove(field_name)
-                # TODO: This behavior doesn't feel natural
                 if not validator.fields:
                     model.validators[validator_name].is_deleted = True
 
-    elif (
-        field_name in model.validators
-        and isinstance(model.validators[field_name], _ValidatorWrapper)
-        and hasattr(model.validators[field_name], "decorator")
-        and model.validators[field_name].decorator == pydantic.computed_field
-    ):
-        validator = model.validators[field_name]
+    elif field_name in model.validators and model.validators[field_name].decorator == pydantic.computed_field:
         model.validators[field_name].is_deleted = True
         model.annotations.pop(field_name, None)
     elif field_name in model.annotations and get_origin(model.annotations[field_name]) is ClassVar:

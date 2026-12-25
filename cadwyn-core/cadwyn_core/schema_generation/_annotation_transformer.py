@@ -183,13 +183,7 @@ class _AnnotationTransformer:
         # The copies of the parameters of the model that a _BareGenericCopier copies, by the parameters
         self.versioned_parameters: dict[Any, Any] = {}
         self.change_versions_of_a_non_container_annotation = self._change_version_of_a_non_container_annotation
-        # This cache cannot be used until something is done regarding https://github.com/fastapi/fastapi/pull/14320
-        # This cache is not here for speeding things up. It's for preventing the creation of copies of the same object
-        # because such copies could produce weird behaviors at runtime, especially if you/FastAPI do any comparisons.
-        # It's defined here and not on the method because of this: https://youtu.be/sVjtp6tGo0g
-        # self.change_versions_of_a_non_container_annotation = functools.cache(
-        #     self._change_version_of_a_non_container_annotation,
-        # )
+        # Caching is disabled while https://github.com/fastapi/fastapi/pull/14320 remains unresolved.
 
     @property
     def is_in_hard_position(self) -> bool:
@@ -713,8 +707,8 @@ class _AnnotationTransformer:
         """Record the values within the object unless we are already recording it.
 
         Copying an object that leads back to itself (e.g. `type Json = dict[str, Json] | int`, or a default
-        factory whose default argument is a registry that contains the factory) would recurse forever, as it does
-        on main, so its references are unknown.
+        factory whose default argument is a registry that contains the factory) would recurse forever,
+        so its references are unknown.
         """
         if id(obj) in self._ids_being_recorded:
             self._record_unknown_references()
@@ -734,7 +728,7 @@ class _AnnotationTransformer:
             # The annotations are read from the same wrapper as in _modify_callable_annotations
             wrapper = self._copy_function_through_class_based_wrapper(call, is_called_by_fastapi=False)
             if _has_undefined_names_in_lazy_annotations(wrapper):
-                # Copying it fails on Python 3.14, as on main
+                # Copying fails on Python 3.14 when lazy annotations contain undefined names
                 self._record_unknown_references()
                 return _UNRESOLVED
             callable_annotations = _get_annotations_without_evaluating(wrapper)
@@ -749,7 +743,7 @@ class _AnnotationTransformer:
             # The models of the routes must include every model that versioning the routes requests (see
             # SchemaGenerator._add_route_models) so we read their endpoints and dependencies exactly like copying does,
             # which resolves the annotations one by one if some names are only defined for type checkers. Elsewhere,
-            # we keep the decisions that main made about the models that refer to such callables
+            # use standard signature inspection so models referencing such callables keep the same behavior
             get_signature = (
                 _get_signature if self._records_routes else functools.partial(inspect.signature, eval_str=True)
             )
@@ -993,8 +987,6 @@ class _AnnotationTransformer:
         annotations_written_as_strings = {
             name for name, param in unevaluated_signature.parameters.items() if type(param.annotation) is str
         }
-        if type(unevaluated_signature.return_annotation) is str:
-            annotations_written_as_strings.add("return")
         call_globals = _get_best_effort_globals(cls._unwrap_callable(call))
         evaluate = evaluate or _try_eval_type
         return {
@@ -1040,7 +1032,7 @@ class _AnnotationTransformer:
 
     @classmethod
     def _copy_function_through_class_based_wrapper(cls, call: _Call, *, is_called_by_fastapi: bool) -> _CallableWrapper:
-        """Separate from copy_endpoint because endpoints MUST be functions in FastAPI, they cannot be cls instances"""
+        """Wrap non-endpoint callables; FastAPI endpoints must stay plain functions rather than class instances"""
         call = cls._unwrap_callable(call)
         if is_called_by_fastapi:
             actual_call = _get_function_behind_callable(call)
@@ -1149,8 +1141,7 @@ class _ModelReferences(NamedTuple):
     # annotations (fields, class variables, quoted generic args, annotations of default factories, values of type
     # aliases, etc.) are not defined yet: once they get defined, copying the model can request any model. We do not
     # either when copying it would recurse forever through a type alias that refers to itself. So we always copy
-    # such a model and never version the generic args that lead to it, even after the names get defined, which
-    # keeps them exactly as on main.
+    # such a model and never version the generic args that lead to it, even after the names get defined.
     is_complete: bool = True
     # The models among `models` that are requested in positions that need the classes themselves rather than
     # forward refs to them, e.g. default factories (see _AnnotationTransformer.is_in_hard_position)

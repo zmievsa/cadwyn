@@ -76,7 +76,6 @@ _ValidatorReturnT = TypeVar("_ValidatorReturnT")
 _ValidatorReference: TypeAlias = Union[Callable[..., object], PydanticDescriptorProxy[object]]
 
 
-# TODO: Add json_schema_extra as a breaking change in a major version
 @dataclass(**DATACLASS_SLOTS)
 class FieldChanges:
     default: Any
