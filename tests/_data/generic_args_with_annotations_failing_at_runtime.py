@@ -1,7 +1,7 @@
 """Generic args whose annotations fail when evaluated at runtime, e.g. generics that only exist in stubs.
 
-`KIND` is set by the tests before this module is executed. Main never evaluates these annotations because
-it never copies the models in generic args.
+`KIND` is set by the tests before this module is executed. These annotations must stay unevaluated when
+the models in generic args are not copied.
 """
 
 from __future__ import annotations

@@ -981,20 +981,6 @@ def test__router_generation__route_with_unresolvable_dependency_annotation__shou
     assert client.post("/pages", json={"items": [tree]}).json() == {"ok": True}
 
 
-def test__router_generation__generic_that_keeps_head_args_around_cycle_that_a_route_copies__should_raise(
-    create_versioned_app: CreateVersionedApp,
-):
-    """The changed shelf is copied before Cadwyn knows the routes, so its generic keeps the latest LazyTree"""
-    router = VersionedAPIRouter()
-
-    @router.get("/tree", response_model=LazyTree)
-    async def get_tree() -> dict[str, Any]:
-        raise NotImplementedError
-
-    with pytest.raises(SchemaGenerationError, match=r"LazyTree.* the latest models in the type args of generics"):
-        create_versioned_app(version_change(short_name(LazyItem), short_name(LazyShelf)), router=router)
-
-
 def test__router_generation__generic_that_keeps_head_args_around_cycle_that_a_route_copies__should_raise_every_time():
     """A failed attempt to start the app must not register the routes, or the next attempt would skip the check"""
     router = VersionedAPIRouter()

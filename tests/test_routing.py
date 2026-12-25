@@ -112,9 +112,6 @@ def test__lifespan__with_async_startup_and_shutdown_handlers__should_run_each_ha
     startup_complete = False
     shutdown_complete = False
 
-    async def hello_world(request: Request):
-        return PlainTextResponse("hello, world")
-
     async def run_startup():
         nonlocal startup_complete
         startup_complete = True
@@ -128,14 +125,12 @@ def test__lifespan__with_async_startup_and_shutdown_handlers__should_run_each_ha
         on_startup=[run_startup],
         on_shutdown=[run_shutdown],
     )
-    app.add_route("/v1/", hello_world)
 
     assert not startup_complete
     assert not shutdown_complete
-    with TestClient(app) as client:
+    with TestClient(app):
         assert startup_complete
         assert not shutdown_complete
-        client.get("/v1/")
     assert startup_complete
     assert shutdown_complete
 

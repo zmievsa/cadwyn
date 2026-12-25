@@ -182,7 +182,6 @@ def _create_apps(case: _Case) -> tuple[FastAPI, Cadwyn]:
     app = Cadwyn(versions=VersionBundle(Version(_NEWER_VERSION, case.change()), Version(_OLDER_VERSION)))
     app.generate_and_include_versioned_routers(cadwyn_router)
     app.dependency_overrides.update(case.dependency_overrides)
-    app._cadwyn_initialize()
     return fastapi_app, app
 
 

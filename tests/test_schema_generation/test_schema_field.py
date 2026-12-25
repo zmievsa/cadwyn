@@ -2660,8 +2660,6 @@ def test__schema_field_didnt_have__annotated_default_after_child_set_default_fac
         )
     )
 
-    # Cadwyn 7.4.0 ignored didnt_have("default") for the default from Field() in the annotation. Applying it would
-    # make the older versions reject the requests without the field that they have always accepted, so it stays ignored
     assert schemas["2000-01-01"][AnnotatedParentWithDefaultInField]().foo == 0
     assert schemas["2000-01-01"][AnnotatedChildWithDefaultInField]().foo == 0
 
@@ -2903,8 +2901,6 @@ def test__schema_field_had__pattern(create_runtime_schemas: CreateRuntimeSchemas
     ],
 )
 def test__schema_field_had__decimal_field(attr: str, attr_value: Any, create_runtime_schemas: CreateRuntimeSchemas):
-    from decimal import Decimal
-
     class SchemaWithOneDecimalField(BaseModel):
         foo: Decimal
 
@@ -2957,7 +2953,6 @@ def test_schema_field_had__json_schema_extra_as_dict(create_runtime_schemas: Cre
         create_runtime_schemas,
     )
 
-    # Validate the JSON Schema produced by Pydantic contains the extra
     model_cls = schemas["2000-01-01"][SchemaWithFooHadDictJsonSchemaExtra]
     json_schema = model_cls.model_json_schema()
     assert json_schema["properties"]["foo"]["example"] == "bar"
@@ -2978,7 +2973,6 @@ def test__schema_field_had__json_schema_extra_as_callable(create_runtime_schemas
         create_runtime_schemas,
     )
 
-    # Validate the JSON Schema produced by Pydantic contains changes from the callable
     model_cls = schemas["2000-01-01"][SchemaWithFooHadCallableJsonSchemaExtra]
     json_schema = model_cls.model_json_schema()
     props = json_schema["properties"]["foo"]
@@ -4943,9 +4937,6 @@ def test__schema_with_classvar__should_be_recreated_in_older_version(create_runt
 
     assert latest_instance.regular_field == "test"
     assert old_instance.regular_field == "test"
-
-    assert "class_level_config" in latest_model.__annotations__
-    assert "class_level_config" in old_model.__annotations__
 
     assert get_origin(latest_model.__annotations__["class_level_config"]) is ClassVar
     assert get_origin(old_model.__annotations__["class_level_config"]) is ClassVar

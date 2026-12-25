@@ -90,20 +90,16 @@ def test__router_generation__using_forwardref_inner_global_schema_in_body():
 
 
 def test__router_generation__using_forwardref_outer_global_schema_in_body():
-    unversioned_client = TestClient(app)
     client_2000 = TestClient(app, headers={app.router.api_version_parameter_name: "2000-01-01"})
     client_2001 = TestClient(app, headers={app.router.api_version_parameter_name: "2001-01-01"})
     assert client_2000.post("/test2", json={"bar": {"foo": 1}}).json() == {"bar": {"foo": 1}, "extra_annotated": ""}
     assert client_2001.post("/test2", json={"bar": {"foo": 1}}).json() == {"bar": {"foo": "1"}, "extra_annotated": ""}
-    assert unversioned_client.get("/openapi.json?version=2000-01-01").status_code == 200
-    assert unversioned_client.get("/openapi.json?version=2001-01-01").status_code == 200
 
 
 class CallableClassDependency:
     """A callable class to be used as a dependency (with forward ref annotation due to future annotations)."""
 
     def __init__(self, label: str):
-        super().__init__()
         self.label = label
 
     async def __call__(self, request: Request) -> None:

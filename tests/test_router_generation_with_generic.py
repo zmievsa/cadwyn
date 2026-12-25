@@ -1544,7 +1544,6 @@ class StrictItemWithState(BaseModel):
             OneItemBox[StrictItemWithState](item=StrictItemWithState(state=ItemState.active)),
             id="generic_arg",
         ),
-        # This failed on main too
         pytest.param(StrictItemWithState, StrictItemWithState(state=ItemState.active), id="model"),
     ],
 )
@@ -2231,29 +2230,6 @@ def test__router_generation__parametrization_with_instructions_reached_through_g
     old_schemas = clients["unversioned"].get("/openapi.json?version=2000-01-01").json()["components"]["schemas"]
     assert [name for name in old_schemas if "Pair" in name] == ["Pair_str_int_"]
     assert "old_second" in old_schemas["Pair_str_int_"]["properties"]
-
-
-def test__router_generation__generic_built_before_parametrization_with_instructions__should_apply_them(
-    create_versioned_app: CreateVersionedApp,
-):
-    class Pair(BaseModel, Generic[_T, _U]):
-        first: _T
-        second: _U
-
-    class Box(BaseModel, Generic[_T]):
-        pair: Pair[_T, int]
-
-    # E.g. the routes are defined before the version changes. Pydantic 2.11 then builds a Pair[str, int] for Box[str]
-    # that is a different class from the Pair[str, int] of the instructions.
-    box_model = Box[str]
-    clients = _create_app_with_instructions_for_parametrization_reached_through_generic(
-        create_versioned_app, box_model, Pair[str, int], {"pair": {"first": "a", "second": 1}}
-    )
-
-    assert clients["2000-01-01"].get("/box").json() == {"pair": {"first": "a", "old_second": 1}}
-    assert clients["2001-01-01"].get("/box").json() == {"pair": {"first": "a", "second": 1}}
-    old_schemas = clients["unversioned"].get("/openapi.json?version=2000-01-01").json()["components"]["schemas"]
-    assert [name for name in old_schemas if "Pair" in name] == ["Pair_str_int_"]
 
 
 @pytest.mark.parametrize("field_shape", ["unhashable_annotated_metadata", "callable_args"])

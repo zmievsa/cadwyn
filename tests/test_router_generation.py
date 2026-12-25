@@ -96,7 +96,7 @@ from cadwyn_core.schema_generation._annotation_evaluation import _UNRESOLVED, _g
 from cadwyn_core.structure import Version, convert_request_to_next_version_for, endpoint, schema
 from cadwyn_core.structure.data import RequestInfo, ResponseInfo, convert_response_to_previous_version_for
 from cadwyn_core.structure.enums import enum
-from cadwyn_core.structure.versions import HeadVersion, VersionChange
+from cadwyn_core.structure.versions import VersionChange
 from tests._data.sqlalchemy_models import ImperativelyMappedModel, MappedChild, MappedModel, ModelFields
 from tests._data.unversioned_schema_dir import UnversionedSchema2
 from tests._data.unversioned_schema_dir.unversioned_schemas import UnversionedSchema1
@@ -109,7 +109,6 @@ from tests.conftest import (
     version_change,
 )
 
-Default = object()
 Endpoint: TypeAlias = Callable[..., Awaitable[Any]]
 
 
@@ -455,7 +454,6 @@ def test__versioned_router_generation__uses_routes_added_to_included_router_afte
 
     app = Cadwyn(
         versions=VersionBundle(
-            HeadVersion(),
             Version("2003-01-01", V2003),
             Version("2002-01-01", V2002),
             Version("2001-01-01"),
@@ -495,7 +493,6 @@ def test__versioned_router_generation__preserves_included_route_openapi_metadata
 
     app = Cadwyn(
         versions=VersionBundle(
-            HeadVersion(),
             Version("2003-01-01"),
             Version("2002-01-01"),
             Version("2001-01-01"),
@@ -659,7 +656,7 @@ def test__versioned_router_generation__hidden_included_route_still_routes_but_is
     internal_router = VersionedAPIRouter()
     api_router.include_router(internal_router, prefix="/internal", include_in_schema=False)
 
-    app = Cadwyn(versions=VersionBundle(HeadVersion(), Version("2022-11-16")))
+    app = Cadwyn(versions=VersionBundle(Version("2022-11-16")))
     app.generate_and_include_versioned_routers(api_router)
 
     @internal_router.get("/health")
@@ -684,7 +681,7 @@ def test__versioned_router_generation__materializes_plain_routes_and_mounts_adde
     tools_router = VersionedAPIRouter()
     api_router.include_router(tools_router, prefix="/tools")
 
-    app = Cadwyn(versions=VersionBundle(HeadVersion(), Version("2022-11-16")))
+    app = Cadwyn(versions=VersionBundle(Version("2022-11-16")))
     app.generate_and_include_versioned_routers(api_router)
 
     async def plain_route(_request):
@@ -733,9 +730,7 @@ def test__generate_and_include_versioned_routers__plain_router__uses_routes_adde
     assert "/api/items/{item_id}" in schema_response.json()["paths"]
 
 
-def test__endpoint_had__another_path_with_the_other_migration_at_the_same_time__should_require_old_name(
-    create_versioned_app: CreateVersionedApp,
-):
+def test__endpoint_had__another_path_with_the_other_migration_at_the_same_time__should_require_old_name():
     router = VersionedAPIRouter()
 
     @router.post("/A")
@@ -837,7 +832,6 @@ def test__only_exists_in_older_versions__with_non_string_callable_name__should_u
 
 def test__only_exists_in_older_versions__applied_twice__should_raise_error(
     router: VersionedAPIRouter,
-    create_versioned_api_routes: CreateVersionedAPIRoutes,
 ):
     with pytest.raises(
         CadwynError,
@@ -870,7 +864,6 @@ def test__router_generation__changing_a_deleted_endpoint__should_raise_router_ge
 
 
 def test__router_generation__changing_a_non_existent_endpoint__should_raise_router_generation_error(
-    router: VersionedAPIRouter,
     create_versioned_app: CreateVersionedApp,
 ):
     with pytest.raises(
@@ -987,7 +980,6 @@ def test__router_generation__deleting_a_deleted_endpoint__should_raise_router_ge
     async def test():
         raise NotImplementedError
 
-    # with insert_pytest_raises():
     with pytest.raises(
         RouterGenerationError,
         match=re.escape(
@@ -1197,7 +1189,6 @@ def test__endpoint_existed__deleting_and_restoring_two_routes_for_the_same_endpo
 
 
 def get_nested_field_type(annotation: Any) -> Union[type[BaseModel], None]:
-    get_args(annotation)[1]
     first_generic_arg_of_second_generic_arg = get_args(get_args(annotation)[1])[0]
     its_fields = first_generic_arg_of_second_generic_arg.model_fields
     annotation_of_its_foo_field = its_fields["foo"].annotation
@@ -3188,9 +3179,7 @@ class SchemaWithOnlyDocStringInAnnotated(BaseModel):
     foo: Annotated[str, "Some documentation"]
 
 
-def test__router_generation__field_didnt_have_unset_title__with_string_in_annotated__should_raise_error(
-    create_versioned_clients: CreateVersionedClients,
-):
+def test__router_generation__field_didnt_have_unset_title__with_string_in_annotated__should_raise_error():
     with pytest.raises(
         InvalidGenerationInstructionError,
         match='You tried to delete the attribute "title" of field "foo" from "SchemaWithOnlyDocStringInAnnotated"',
@@ -3287,7 +3276,6 @@ def test__router_generation__updating_request_depends(
     def sub_dependency2(my_schema: EmptySchema) -> EmptySchema:
         return my_schema
 
-    # TASK: What if "a" gets deleted? https://github.com/zmievsa/cadwyn/issues/25
     def dependency2(
         dep: Annotated[Union[EmptySchema, None], Depends(sub_dependency2)] = None,
     ):
@@ -3615,7 +3603,6 @@ def test__generate_versioned_routers__two_routers(
         test_endpoint,
         test_endpoint2,
     }
-    assert endpoints_equal(route_endpoint(routers["2000-01-01"].routes[0]), test_endpoint2)
     assert endpoints_equal(route_endpoint(routers["2000-01-01"].routes[0]), test_endpoint2)
 
 
@@ -5443,7 +5430,6 @@ def test__router_generation__with_pydantic_settings_dependency(
 
     @router.get("/test")
     def read_root(settings: Annotated[Settings, Depends(settings)]):
-        assert settings
         return {"foo": settings.foo}
 
     app = create_versioned_app(version_change())
@@ -5466,12 +5452,10 @@ def test__router_generation__using_svcs_in_dependencies(
     router: VersionedAPIRouter,
     create_versioned_api_routes: CreateVersionedAPIRoutes,
 ):
-    # This makes sure that svcs is compatible with Cadwyn
     @router.api_route("/test")
     async def test(my_dep: svcs.fastapi.DepContainer):
         raise NotImplementedError
 
-    # We are simply validating that the routes were generated without errors
     routes_2000, routes_2001 = create_versioned_api_routes(version_change())
     assert len(routes_2000) == len(routes_2001) == 2
 

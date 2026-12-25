@@ -1162,7 +1162,7 @@ def _render_config(config: ConfigDict) -> str:
     ],
 )
 def test__render_model__config_lambda__should_inline_its_source(config: ConfigDict):
-    namespace: dict[str, Any] = {"BaseModel": BaseModel, "Field": Field, **globals()}
+    namespace: dict[str, Any] = dict(globals())
     exec(_render_config(config), namespace)
     assert namespace["RenderedConfig"].model_json_schema()["x-legacy"] is True
 

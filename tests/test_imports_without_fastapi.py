@@ -219,7 +219,6 @@ _VERSIONS_OF_USERS = """
     from cadwyn_core.schema_generation import generate_versioned_models, migrate_request, migrate_response
     from cadwyn_core.structure import (
         MigratedRequest,
-        MigratedResponse,
         RequestInfo,
         ResponseInfo,
         Version,

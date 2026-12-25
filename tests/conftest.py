@@ -3,7 +3,6 @@ from collections.abc import Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from enum import Enum
-from pathlib import Path
 from typing import Any, Union
 
 import pytest
@@ -32,7 +31,6 @@ from cadwyn_core.structure.enums import AlterEnumSubInstruction
 from cadwyn_core.structure.schemas import AlterSchemaSubInstruction, SchemaHadInstruction
 from cadwyn_core.structure.versions import HeadVersion
 
-CURRENT_DIR = Path(__file__).parent
 Undefined = object()
 
 
@@ -311,7 +309,6 @@ def versions(*version_changes: type[VersionChange]) -> list[Version]:
 @fixture_class(name="create_versioned_clients")
 class CreateVersionedClients:
     create_versioned_app: CreateVersionedApp
-    api_version_var: ContextVar[Union[str, None]]
 
     def __call__(
         self,

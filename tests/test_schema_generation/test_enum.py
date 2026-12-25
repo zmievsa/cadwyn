@@ -878,8 +878,6 @@ def test__enum_didnt_have__enum_with_own_slots__should_copy_the_slots(
     assert [(m.name, m.double) for m in old_enum] == [("a", 2)]
     assert "double" not in vars(old_enum.a)
 
-    assert [(m.name, m.double) for m in old_enum] == [("a", 2)]
-
 
 class EnumBaseWithSetAndUnsetSlots(Enum):
     __slots__ = ("__cache", "double")

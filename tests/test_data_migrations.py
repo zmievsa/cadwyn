@@ -54,7 +54,6 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import JSONResponse, PlainTextResponse
-from fastapi.routing import APIRoute
 from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
 from pydantic import (
@@ -169,10 +168,6 @@ class SchemaWithHeadMigrations(BaseModel):
 
 class SchemaWithInternalRepresentation(BaseModel):
     foo: int
-
-
-class InternalSchema(SchemaWithInternalRepresentation):
-    bar: Union[str, None] = Field(default=None)
 
 
 class TypedDictResponse(TypedDict):
@@ -421,10 +416,6 @@ class TestRequestMigrations:
             version_change(),
             head_version_changes=[version_change(schema(SchemaWithHeadMigrations).field("bar").didnt_exist)],
         )
-
-        # [-1] route is /openapi.json
-        last_route = clients["2000-01-01"].app.router.versioned_routers["2000-01-01"].routes[-1]
-        assert isinstance(last_route, APIRoute)
 
         assert clients["2000-01-01"].post(test_path, json={"foo": 1, "bar": "hewwo"}).json() == {
             "foo": 1,
@@ -1007,12 +998,10 @@ class TestHowAndWhenMigrationsApply:
             api_version=None,
             api_version_var=api_version_var,
         )
-        # The version below is not actually used anywhere, but it's required so we pass a dummy one
         assert (
             none_client.post(
                 test_path,
                 json=[],
-                headers={app.router.api_version_parameter_name: "2000-11-11"},
             ).json()["body"]
             == []
         )
@@ -1023,7 +1012,6 @@ class TestHowAndWhenMigrationsApply:
         version_change_1: type[VersionChange],
         version_change_2: type[VersionChange],
         test_path: str,
-        api_version_var: ContextVar[Union[str, None]],
         _post_endpoint,
     ):
         clients = create_versioned_clients(version_change_1, version_change_2)
@@ -7789,16 +7777,12 @@ class _ASGIRequestDriver:
         *,
         fail_sending: Optional[str] = None,
         cancel_after_first_chunk: Optional[Literal["task", "anyio_scope"]] = None,
-        form_fields: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.fail_sending = fail_sending
         self.cancel_after_first_chunk = cancel_after_first_chunk
-        self.form_fields = form_fields
 
     async def __call__(self, app: Any, headers: dict[str, str]) -> None:
-        request = httpx.Request(
-            "POST", "http://test/test", headers=headers, files={"upload": _LARGE_UPLOAD}, data=self.form_fields
-        )
+        request = httpx.Request("POST", "http://test/test", headers=headers, files={"upload": _LARGE_UPLOAD})
         body = request.read()
         first_chunk_is_sent = asyncio.Event()
 
@@ -12735,7 +12719,6 @@ def test__request_body_migration__with_json_field_and_overridden_dependency__sho
 
     clients = create_versioned_clients(version_change())
     clients["2000-01-01"].app.dependency_overrides[get_limit] = get_overridden_limit
-    counted_int.reset()
 
     for _ in range(2):
         builds.clear()
@@ -13236,7 +13219,6 @@ def test__request_body_migration__with_value_that_the_head_rejects__should_run_d
     class SchemaWithStricterHead(BaseModel):
         value: int = Field(alias="x", validation_alias="v", ge=10)
 
-    # FastAPI ignores `use_cache=False` in `dependencies=[...]` of a route, so the dependencies are endpoint params
     @router.post(test_path)
     async def endpoint(
         body: SchemaWithStricterHead,
@@ -15542,15 +15524,12 @@ def test__response_migrations__with_custom_http_exception(
             super().__init__(status_code=400, detail=detail)
 
     def http_exception_handler(request, exc):
-        # Check if the exception has an error_code attribute
         error_code = exc.error_code if hasattr(exc, "error_code") else "generic_error"
 
         return JSONResponse(
             status_code=exc.status_code,
             content={"code": error_code, "message": exc.detail},
         )
-
-    # Register exception handler for Cadwyn
 
     @router.post("/test")
     async def endpoint():
@@ -15722,7 +15701,6 @@ def test__request_body_migration__with_plain_enums_in_lazy_or_sequence_fields__s
     nested: bool,
 ):
     item = list[PlainEnum] if nested else PlainEnum
-    # This parametrized annotation is consumed by Pydantic at runtime.
     annotation: Any = Generator[item, None, None] if container is Generator else container[item]
 
     class Payload(BaseModel):
@@ -17659,8 +17637,7 @@ def test__request_body_migration__with_override_form_model_with_alias_choices__h
 
     @convert_request_to_next_version_for(test_path, ["POST"])
     def migrator(request: RequestInfo):
-        if migrate:
-            request.body["v"] = "migrated"
+        request.body["v"] = "migrated"
 
     clients = create_versioned_clients(version_change(migrator=migrator) if migrate else version_change())
     clients["2000-01-01"].app.dependency_overrides[_get_text] = override

@@ -2,7 +2,6 @@ from pydantic import Field, conbytes
 
 from cadwyn import Version, VersionBundle
 from cadwyn.applications import Cadwyn
-from cadwyn.route_generation import VersionedAPIRouter
 from cadwyn_core.structure import VersionChange
 from cadwyn_core.structure.enums import enum
 from cadwyn_core.structure.schemas import schema
@@ -34,12 +33,3 @@ app = Cadwyn(
         Version("2000-01-01"),
     )
 )
-
-router = VersionedAPIRouter()
-
-
-@router.post("/", response_model=ModelWithWeirdFields)
-async def post(body: ModelWithWeirdFields): ...  # pragma: no cover
-
-
-app.generate_and_include_versioned_routers(router)

@@ -202,9 +202,7 @@ class TestVersionChangeWithSideEffects:
     def test__is_applied__api_version_var_is_none__everything_is_applied(
         self,
         versions: VersionBundle,
-        api_version_var: ContextVar[Union[str, None]],
     ):
-        api_version_var.set(None)
         assert DummySubClass2002.is_applied is True
         assert DummySubClass2001.is_applied is True
         assert DummySubClass2000_001.is_applied is True

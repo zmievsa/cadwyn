@@ -1413,7 +1413,6 @@ def test__get_docs__with_unversioned_routes__should_return_all_versioned_doc_url
     assert "http://testserver/redoc?version=unversioned" in resp.text
 
 
-# I wish we could check it properly but it's a dynamic page and I'm not in the mood of adding selenium
 def test__get_docs__specific_version():
     resp = client_without_headers.get("/docs?version=2022-01-01")
     assert resp.status_code == 200
@@ -1511,9 +1510,6 @@ def _client_of(
     )
     app.generate_and_include_versioned_routers(router)
     return TestClient(app, headers=BASIC_HEADERS)
-
-
-# Tests treat warnings as errors, so the tests below also check that Cadwyn doesn't warn unless they expect it
 
 
 @pytest.mark.parametrize("dependency", _DEPENDENCIES_THAT_ADD_BACKGROUND_TASKS)
@@ -2351,7 +2347,6 @@ def test__cadwyn__reassigned_dependency_overrides__should_be_applied_in_all_vers
     app.dependency_overrides[dependency] = lambda: "initial"
 
     with TestClient(app) as client:
-        # Cadwyn generates the versioned routers on the first request
         assert client.get("/versioned", headers={"x-api-version": "2000-01-01"}).json() == "initial"
         app.dependency_overrides = {dependency: lambda: "overridden"}
 
