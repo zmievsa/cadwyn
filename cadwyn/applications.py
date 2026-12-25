@@ -502,10 +502,11 @@ class Cadwyn(FastAPI):
             return self.openapi_tags
         used_tags: set[str | Enum] = set()
         for route, effective_route_context in _iter_routes_with_context(routes):
-            if isinstance(route, routing.APIRoute):
-                route_data = effective_route_context or route
-                if route_data.include_in_schema:
-                    used_tags.update(route_data.tags)
+            if (
+                isinstance(route, routing.APIRoute)
+                and (route_data := effective_route_context or route).include_in_schema
+            ):
+                used_tags.update(route_data.tags)
         return [tag for tag in self.openapi_tags if tag.get("name") in used_tags]
 
     async def swagger_dashboard(self, req: Request) -> Response:

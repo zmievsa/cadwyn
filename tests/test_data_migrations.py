@@ -4849,7 +4849,7 @@ def test__request_body_migration__with_whole_body_param_of_override_and_clashing
         from_dependency: Any = Depends(_get_text),
         body_keys: Any = Depends(_get_body),
     ):
-        return [text.text, from_dependency, body_keys]
+        raise NotImplementedError
 
     clients = create_versioned_clients(version_change())
     clients["2000-01-01"].app.dependency_overrides.update(
@@ -4931,7 +4931,7 @@ def test__request_body_migration__with_required_form_field_of_override_named_lik
 
     @router.post(test_path)
     async def endpoint(text: Annotated[SchemaWithOptionalText, Form()], from_dependency: Any = Depends(_get_text)):
-        return [text.text, from_dependency]
+        raise NotImplementedError
 
     @convert_request_to_next_version_for(SchemaWithOptionalText)
     def migrator(request: RequestInfo):
