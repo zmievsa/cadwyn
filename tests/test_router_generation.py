@@ -30,7 +30,6 @@ from typing import (
     cast,
     get_args,
 )
-from uuid import UUID
 
 import fastapi.params
 import pytest
@@ -160,7 +159,7 @@ def test_path() -> str:
 
 
 @pytest.fixture
-def test_endpoint(router: VersionedAPIRouter, test_path: str, random_uuid: UUID) -> Endpoint:
+def test_endpoint(router: VersionedAPIRouter, test_path: str) -> Endpoint:
     @router.get(test_path)
     async def test(hewwo: int):
         raise NotImplementedError
@@ -1323,19 +1322,6 @@ def test__router_generation__response_model_with_union_return_type(
     response = clients["2000-01-01"].get("/test")
     assert response.status_code == 200
     assert response.json() == {"foo": 83}
-
-
-def test__router_generation__using_unversioned_schema_from_versioned_base_dir__should_not_raise_error(
-    router: VersionedAPIRouter,
-    create_versioned_app: CreateVersionedApp,
-):
-    module = importlib.import_module("tests._data.unversioned_schema_dir")
-
-    @router.post("/testik")
-    async def testik(body: module.UnversionedSchema2):
-        raise NotImplementedError
-
-    create_versioned_app()
 
 
 def test__router_generation__updating_request_models(

@@ -243,22 +243,7 @@ class TestVersionChangeWithSideEffects:
         assert DummySubClass2000_001.is_applied is False
         assert DummySubClass2000_002.is_applied is False
 
-    def test__is_applied__api_version_var_set_and_version_change_class_not_in_versions__should_raise_error(
-        self,
-        dummy_sub_class_without_version: type[VersionChangeWithSideEffects],
-        api_version_var: ContextVar[Union[str, None]],
-    ):
-        api_version_var.set("1999-03-01")
-        with pytest.raises(
-            CadwynError,
-            match=re.escape(
-                "You tried to check whether 'DummySubClassWithoutVersion' "
-                "is active but it was never bound to any version.",
-            ),
-        ):
-            assert dummy_sub_class_without_version.is_applied
-
-    def test__is_applied__api_version_var_unset_and_version_change_class_not_in_versions__should_raise_error(
+    def test__is_applied__unbound_version_change__should_raise_error(
         self,
         dummy_sub_class_without_version: type[VersionChangeWithSideEffects],
     ):
@@ -454,11 +439,6 @@ def test__schema_validator_existed__non_validator_was_passed__should_raise_error
 
 
 def test__schema_validator_existed__non_function_was_passed__should_raise_error():
-    with pytest.raises(CadwynStructureError, match=re.escape("The passed function must be a pydantic validator")):
-        schema(BaseModel).validator(CadwynStructureError).existed
-
-
-def test__function_as_validator__should_raise_error():
     with pytest.raises(CadwynStructureError, match=re.escape("The passed function must be a pydantic validator")):
         schema(BaseModel).validator(CadwynStructureError).existed
 

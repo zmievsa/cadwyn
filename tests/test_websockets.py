@@ -351,14 +351,13 @@ def _websocket_version(client: TestClient, location: str, version: str | None) -
 @pytest.mark.parametrize(
     ("location", "default"), [("custom_header", None), ("custom_header", "2024-01-15"), ("path", None)]
 )
-@pytest.mark.parametrize(
-    "version", [None, "", "bad", "2024-99-01", "2000-01-01", "2024-01-01", "2024-01-15", "2024-02-01", "2025-01-01"]
-)
 def test__versioned_websocket__same_version_inputs_as_http__should_pick_the_same_version(
-    location: Literal["custom_header", "path"], default: str | None, version: str | None
+    location: Literal["custom_header", "path"], default: str | None
 ):
+    versions = [None, "", "bad", "2024-99-01", "2000-01-01", "2024-01-01", "2024-01-15", "2024-02-01", "2025-01-01"]
     with TestClient(_app(location, default=default)) as client:
-        assert _websocket_version(client, location, version) == _http_version(client, location, version)
+        for version in versions:
+            assert _websocket_version(client, location, version) == _http_version(client, location, version), version
 
 
 def test__versioned_websocket__unknown_date_in_path__should_reject_like_http():

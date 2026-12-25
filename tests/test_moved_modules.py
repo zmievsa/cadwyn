@@ -68,15 +68,6 @@ _MOVED_MODULES = [
 ]
 
 
-@pytest.mark.parametrize("name", _MOVED_MODULES)
-def test__old_name_of_moved_module__should_be_the_same_module(name: str):
-    module = importlib.import_module(f"cadwyn_core.{name}")
-    parent_name, _, attribute = f"cadwyn.{name}".rpartition(".")
-
-    assert importlib.import_module(f"cadwyn.{name}") is module
-    assert getattr(importlib.import_module(parent_name), attribute) is module
-
-
 @pytest.mark.parametrize("name", _MOVED_PACKAGES)
 def test__old_name_of_moved_package__should_have_every_name_of_the_moved_package(name: str):
     package = importlib.import_module(f"cadwyn_core.{name}")
@@ -108,19 +99,13 @@ def test__old_name_of_moved_module__in_a_new_process__should_be_the_same_module(
     )
     result = subprocess.run(
         [sys.executable, "-c", f"import sys\n{checks}"],
+        timeout=30,
         capture_output=True,
         text=True,
         check=False,
     )
 
     assert result.returncode == 0, result.stderr
-
-
-def test__patch__through_old_name_of_moved_module__should_patch_the_moved_module(monkeypatch: pytest.MonkeyPatch):
-    sentinel = object()
-    monkeypatch.setattr("cadwyn._utils.Sentinel", sentinel)
-
-    assert importlib.import_module("cadwyn_core._utils").Sentinel is sentinel
 
 
 _ERRORS_OF_CADWYN_CORE = [

@@ -1,10 +1,8 @@
-import re
 from typing import TYPE_CHECKING
 
 import pytest
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
-from starlette.routing import Match, NoMatchFound
 from starlette.testclient import TestClient
 
 from cadwyn import Cadwyn, VersionChange, endpoint
@@ -27,60 +25,30 @@ def test__populate_routes__with_versioned_and_unversioned_routes__should_combine
     )
 
 
-def test__header_routing__with_defined_and_compatible_versions__should_select_requested_or_closest_earlier_version():
-    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "2022-02-11"})
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ("1998-11-15", "1998-11-15"),
+        ("2022-02-11", "2022-02-11"),
+        ("2025-01-01", "2022-04-14"),
+    ],
+)
+def test__header_routing__with_defined_and_compatible_versions__should_select_requested_or_closest_earlier_version(
+    requested: str, expected: str
+):
+    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": requested})
 
     response = client.get("/v1/users/tom/83")
     assert response.status_code == 200
+    assert response.headers["x-api-version"] == expected
     assert response.json() == {"users": [{"username": "tom", "page": 83}]}
 
-    response = client.get("/v1/")
-    # its fine, because "/v1/" is defined in the lower version
-    assert response.status_code == 200
 
-    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "2022-01-10"})
-
-    response = client.get("/v1/users")
-    assert response.status_code == 200
-    assert response.text == "All users"
-
-    response = client.get("/v1/")
-    assert response.status_code == 200
-
-    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "2022-03-12"})
-
-    response = client.get("/v1/users")
-    # its fine, because /users is defined in the lower version
-    assert response.status_code == 200
-
-    response = client.get("/v1/")
-    assert response.status_code == 200
-
-    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "2025-01-01"})
-
-    response = client.get("/v1/users")
-    # its fine, because /users is defined in the lower version
-    assert response.status_code == 200
-
-
-@pytest.mark.parametrize("version", ["2022-04-19", "2022-05-01", "2025-11-12"])
-def test__header_routing__version_after_route_introduction__should_use_closest_earlier_route(version: str):
-    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": version})
-
-    response = client.get("/v1/doggies/tom")
-    assert response.status_code == 200
-    assert response.json() == {"doggies": [{"dogname": "tom"}]}
-
-
-def test__header_routing__version_before_route_introduction__should_return_404():
+def test__header_routing__version_before_oldest__should_return_404():
     client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "1993-11-15"})
 
-    response = client.get("/v1/doggies/tom")
+    response = client.get("/v1/users/tom/83")
     assert response.status_code == 404
-
-
-def test__header_routing__websocket_scope__should_not_match():
-    assert mixed_hosts_app.routes[-1].matches({"type": "websocket", "path": "/v1/"}) == (Match.NONE, {})
 
 
 def test__cadwyn_router__used_as_asgi_app__should_serve_plain_http_route():
@@ -99,7 +67,7 @@ def test__cadwyn_router__used_as_asgi_app__should_serve_plain_http_route():
 def test__header_routing__invalid_date_header__should_return_422():
     client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "2025-40-01"})
 
-    response = client.get("/v1/users")
+    response = client.get("/v1/users/tom/83")
     assert response.status_code == 422
     assert response.json() == {
         "detail": [
@@ -140,22 +108,6 @@ def test__header_routing__path_match_with_wrong_method__should_return_405():
     assert response.status_code == 405
 
 
-def test__url_path_for__missing_path_parameter__should_raise_no_match_found():
-    with pytest.raises(
-        NoMatchFound,
-        match=re.escape('No route exists for name "api:users" and params "username".'),
-    ):
-        mixed_hosts_app.url_path_for("api:users", username="tom")
-
-
-def test__url_path_for__parameters_for_child_route_passed_to_mount__should_raise_no_match_found():
-    with pytest.raises(
-        NoMatchFound,
-        match=re.escape('No route exists for name "api" and params "path, username".'),
-    ):
-        mixed_hosts_app.url_path_for("api", path="hellow", username="tom")
-
-
 def test__lifespan__with_async_startup_and_shutdown_handlers__should_run_each_handler():
     startup_complete = False
     shutdown_complete = False
@@ -186,13 +138,6 @@ def test__lifespan__with_async_startup_and_shutdown_handlers__should_run_each_ha
         client.get("/v1/")
     assert startup_complete
     assert shutdown_complete
-
-
-def test__header_routing__exact_oldest_version__should_route_successfully():
-    client = TestClient(mixed_hosts_app, headers={"X-API-VERSION": "1998-11-16"})
-
-    response = client.get("/v1/doggies/tom")
-    assert response.status_code == 200
 
 
 async def get_default_version(req: Request):

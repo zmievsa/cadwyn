@@ -62,14 +62,10 @@ class EnumWithOneMemberAndMethods(Enum):
         return cls.__members__["world_member"]
 
 
-def test__enum_had__should_copy_docstring_too(create_runtime_schemas: CreateRuntimeSchemas):
+def test__enum_had__empty_enum__should_add_member_and_keep_docstring(create_runtime_schemas: CreateRuntimeSchemas):
     models = create_runtime_schemas(version_change(enum(EmptyEnum).had(b=auto())))
     assert models["2000-01-01"][EmptyEnum].__doc__ == "My docstring"
     assert models["2001-01-01"][EmptyEnum].__doc__ == "My docstring"
-
-
-def test__enum_had__original_enum_is_empty(create_runtime_schemas: CreateRuntimeSchemas):
-    models = create_runtime_schemas(version_change(enum(EmptyEnum).had(b=auto())))
     assert serialize_enum(models["2000-01-01"][EmptyEnum]) == {"b": 1}
 
 

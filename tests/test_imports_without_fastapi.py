@@ -1,9 +1,7 @@
 """Versioning must work without FastAPI and its dependencies, with nothing but Pydantic and what Pydantic requires.
 
-Standalone use isn't available yet (https://github.com/zmievsa/cadwyn/issues/203): the `cadwyn` package still imports
-the FastAPI integration, so these tests skip its `__init__` module and check the modules that standalone use will be
-built from. They run in a process that can't import any installed package besides Cadwyn, Pydantic, and what Pydantic
-requires.
+The standalone wheel is tested separately. Here we also check the old module names without running
+`cadwyn.__init__`, which imports the FastAPI integration.
 """
 
 import ast
@@ -191,32 +189,25 @@ def _run_without_fastapi(code: str) -> subprocess.CompletedProcess[str]:
             ",".join(sorted(_get_import_names_of_pydantic_and_its_requirements())),
             ",".join(sorted(_MODULES_OF_FASTAPI_INTEGRATION)),
         ],
+        timeout=30,
         capture_output=True,
         text=True,
         check=False,
     )
 
 
-@pytest.mark.parametrize(
-    "module_name",
-    [
-        "cadwyn_core",
-        "cadwyn_core._asts",
-        "cadwyn_core._utils",
-        "cadwyn_core.exceptions",
-        "cadwyn._asts",
-        "cadwyn._utils",
-        "cadwyn.exceptions",
-        "cadwyn.schema_generation",
-        "cadwyn.structure",
-        "cadwyn.structure.versions",
-        "cadwyn_core.schema_generation",
-        "cadwyn_core.structure",
-        "cadwyn_core.structure.versions",
-    ],
-)
-def test__import__without_fastapi_and_its_dependencies__should_succeed(module_name: str):
-    result = _run_without_fastapi(f"import {module_name}")
+# Each package imports its submodules at startup. Import the old names in their own fresh process.
+@pytest.mark.parametrize("package", ["cadwyn_core", "cadwyn"])
+def test__import__without_fastapi_and_its_dependencies__should_succeed(package: str):
+    result = _run_without_fastapi(
+        f"""
+        import {package}._asts
+        import {package}._utils
+        import {package}.exceptions
+        import {package}.schema_generation
+        import {package}.structure.versions
+        """
+    )
 
     assert result.returncode == 0, result.stderr
 

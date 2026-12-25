@@ -76,14 +76,9 @@ def test__cadwyn_init__removed_changelog_argument__should_raise_type_error(argum
 
 
 @pytest.mark.parametrize(("argument", "value"), [("changelog_url", None), ("include_changelog_url_in_schema", False)])
-def test__cadwyn_init__removed_changelog_argument_that_turns_it_off__should_warn_and_do_nothing(
-    argument: str, value: Any
-):
+def test__cadwyn_init__removed_changelog_argument_that_turns_it_off__should_warn(argument: str, value: Any):
     with pytest.warns(DeprecationWarning, match=f"`{argument}={value!r}` does nothing"):
-        app = Cadwyn(versions=VersionBundle(Version("2022-11-16")), **{argument: value})
-    # FastAPI 0.162 dropped `**extra` and `app.extra`; before that, unknown arguments ended up there
-    assert argument not in getattr(app, "extra", {})
-    assert "/changelog" not in [cast("APIRoute", route).path for route in app.routes]
+        Cadwyn(versions=VersionBundle(Version("2022-11-16")), **{argument: value})
 
 
 def test__header_routing_fastapi_init__passing_null_to_oauth2__should_not_add_oauth2_redirect_route():
@@ -563,32 +558,6 @@ def test__get_openapi():
 
     resp = client_without_headers.get("/openapi.json?version=2021-01-01")
     assert resp.status_code == 200
-
-
-@pytest.mark.parametrize("version", ["2022-02-02", "2021-01-01", "unversioned"])
-def test__openapi_customizer__none__should_match_output_without_customizer(version: str):
-    def make_app(**kwargs: Any) -> Cadwyn:
-        app = Cadwyn(versions=_two_versions(), **kwargs)
-        router = VersionedAPIRouter()
-
-        @router.get("/items")
-        def get_items() -> list[str]:
-            raise NotImplementedError
-
-        @app.get("/health")
-        def health() -> str:
-            raise NotImplementedError
-
-        app.generate_and_include_versioned_routers(router)
-        return app
-
-    responses = []
-    for app in (make_app(), make_app(openapi_customizer=None)):
-        with TestClient(app, root_path="/proxy") as client:
-            responses.append(client.get("/openapi.json", params={"version": version}))
-    without_customizer, with_none = responses
-    assert without_customizer.status_code == with_none.status_code == 200
-    assert with_none.content == without_customizer.content
 
 
 @pytest.mark.parametrize(("api_version_format", "version"), [("date", "2022-02-02"), ("string", "v2")])

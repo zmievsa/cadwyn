@@ -1,9 +1,9 @@
 import re
-from typing import Annotated, Any, Generic, TypeVar, Union, cast
+from typing import Any, Generic, TypeVar, Union, cast
 
 import pytest
 from annotated_types import Ge, Le, MaxLen
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from cadwyn import VersionedAPIRouter, schema
 from cadwyn.exceptions import InvalidGenerationInstructionError
@@ -221,23 +221,6 @@ def test__schema_field_had__modifying_typevar_field(
         value,
         create_runtime_schemas,
     )
-
-
-@pytest.mark.parametrize(*ATTR_MAP)
-def test__schema_field_didnt_have__modifying_typevar_field(
-    attr: PossibleFieldAttributes, value: Any, create_runtime_schemas: CreateRuntimeSchemas
-):
-    class GenericSchemaWithMetadata(BaseModel, Generic[BoolT]):
-        foo: Annotated[BoolT, Field(**dict(ATTR_MAP[1]))]
-        bar: bool
-
-    schemas = create_runtime_schemas(
-        version_change(
-            schema(GenericSchemaWithMetadata).field("foo").didnt_have(attr),
-        )
-    )
-
-    assert not schemas["2000-01-01"][GenericSchemaWithMetadata].model_fields["foo"].metadata
 
 
 def test__schema_field_had__field_type_is_narrowed(

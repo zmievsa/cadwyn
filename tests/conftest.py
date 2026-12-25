@@ -1,5 +1,4 @@
 import threading
-import uuid
 from collections.abc import Sequence
 from contextvars import ContextVar
 from copy import deepcopy
@@ -228,11 +227,6 @@ def api_version_var():
     api_version_var = ContextVar("api_version_var")
     api_version_var.set(None)
     return api_version_var
-
-
-@pytest.fixture
-def random_uuid():
-    return uuid.uuid4()
 
 
 class CadwynTestClient(TestClient):

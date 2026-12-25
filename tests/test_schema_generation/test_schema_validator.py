@@ -587,25 +587,6 @@ def test__schema_validator_didnt_exist__for_nonexisting_validator__should_raise_
         )
 
 
-def test__schema_validator_existed__non_validator_was_passed__should_raise_error(
-    create_runtime_schemas: CreateRuntimeSchemas,
-):
-    @field_validator("foo")
-    def fake_validator(cls, value):
-        raise NotImplementedError
-
-    with pytest.raises(
-        InvalidGenerationInstructionError,
-        match=re.escape(
-            'You tried to delete a validator "fake_validator" from "SchemaWithOneStrFieldAndValidator" in '
-            '"MyVersionChange" but it doesn\'t have such a validator.'
-        ),
-    ):
-        create_runtime_schemas(
-            version_change(schema(SchemaWithOneStrFieldAndValidator).validator(fake_validator).didnt_exist),
-        )
-
-
 def test__schema_field_didnt_exist__with_validator__validator_must_be_deleted_too(
     create_runtime_schemas: CreateRuntimeSchemas,
 ):

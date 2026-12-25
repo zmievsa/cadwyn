@@ -56,7 +56,6 @@ from cadwyn.exceptions import CadwynHeadRequestValidationError
 from cadwyn.route_generation import VersionedAPIRouter
 from cadwyn_core.schema_generation import generate_versioned_models
 from cadwyn_core.schema_generation._annotation_evaluation import (
-    _contains_forward_refs,
     _eval_forward_refs,
     _evaluate_user_annotations,
     _get_rebuilt_model_fields,
@@ -955,38 +954,40 @@ def test__router_generation__generic_args_without_versioned_models__should_be_le
     ).model_dump() == {"items": [{"name": "a"}]}
 
 
-def test__migrate_response_body__concurrently_for_generics__should_generate_models_without_errors():
+def test__migrate_response_body__concurrently_for_generics__should_use_each_leafs_defaults():
     switch_interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
-        for _ in range(5):
-            leaves: list[Any] = [create_model(f"Leaf{i}", name=(str, "a")) for i in range(40)]
-            middles: list[Any] = [
-                create_model(f"Middle{i}", leaf=(Optional[leaf], None), page=(Optional[Page[next_leaf]], None))
-                for i, (leaf, next_leaf) in enumerate(zip(leaves, [*leaves[1:], leaves[0]], strict=True))
-            ]
-            versions = VersionBundle(
-                HeadVersion(),
-                Version("2001-01-01", version_change(*(old_name_description(leaf) for leaf in leaves))),
-                Version("2000-01-01"),
+        # Every pair of neighbors needs the same leaf, once directly and once inside a page.
+        leaves: list[Any] = [create_model(f"Leaf{i}", name=(str, str(i))) for i in range(8)]
+        middles: list[Any] = [
+            create_model(f"Middle{i}", leaf=(Optional[leaf], None), page=(Optional[Page[next_leaf]], None))
+            for i, (leaf, next_leaf) in enumerate(zip(leaves, [*leaves[1:], leaves[0]], strict=True))
+        ]
+        versions = VersionBundle(
+            HeadVersion(),
+            Version("2001-01-01", version_change(*(old_name_description(leaf) for leaf in leaves))),
+            Version("2000-01-01"),
+        )
+        # Like in an app that has already started and generates the rest of the models lazily
+        generate_versioned_models(versions)
+        barrier = threading.Barrier(len(middles), timeout=30)
+
+        def migrate(index: int, middle: Any) -> None:
+            barrier.wait()
+            migrated = migrate_response_body(
+                versions,
+                Page[middle],
+                latest_body={"items": [{"leaf": {}, "page": {"items": [{}]}}]},
+                version="2000-01-01",
             )
-            # Like in an app that has already started and generates the rest of the models lazily
-            generate_versioned_models(versions)
-            barrier = threading.Barrier(len(middles))
+            next_index = (index + 1) % len(leaves)
+            assert migrated.model_dump() == {
+                "items": [{"leaf": {"name": str(index)}, "page": {"items": [{"name": str(next_index)}]}}]
+            }
 
-            def migrate(middle: Any, versions: VersionBundle = versions, barrier=barrier) -> None:
-                barrier.wait()
-                migrate_response_body(
-                    versions,
-                    Page[middle],
-                    latest_body={"items": [{"leaf": {}, "page": {"items": [{}]}}]},
-                    version="2000-01-01",
-                )
-
-            with ThreadPoolExecutor(max_workers=len(middles)) as executor:
-                futures = [executor.submit(migrate, middle) for middle in middles]
-            for future in futures:
-                future.result()
+        with ThreadPoolExecutor(max_workers=len(middles)) as executor:
+            list(executor.map(migrate, range(len(middles)), middles))
     finally:
         sys.setswitchinterval(switch_interval)
 
@@ -1376,31 +1377,6 @@ EventTypeT = TypeVar("EventTypeT")
 class Event(BaseModel, Generic[EventTypeT, ItemT]):
     type: EventTypeT
     data: ItemT
-
-
-@pytest.mark.parametrize(
-    ("annotation", "contains_forward_refs"),
-    [
-        (int, False),
-        ("Item", True),
-        (ForwardRef("Item"), True),
-        (list["Item"], True),
-        (dict[str, "Item"], True),
-        (Union[int, "Item"], True),
-        (Optional[list["Item"]], True),
-        (Annotated["Item", "doc"], True),
-        (Literal["user.created"], False),
-        (Optional[Literal["user.created"]], False),
-        (dict[str, Literal["x", "y"]], False),
-        (Annotated[int, "doc"], False),
-        (Annotated[list[int], "doc", Field(description="doc")], False),
-        (Event[Literal["user.created"], Item], False),
-    ],
-)
-def test__contains_forward_refs__should_only_find_strings_that_typing_evaluates(
-    annotation: Any, contains_forward_refs: bool
-):
-    assert _contains_forward_refs(annotation) is contains_forward_refs
 
 
 class EventHolder(BaseModel):

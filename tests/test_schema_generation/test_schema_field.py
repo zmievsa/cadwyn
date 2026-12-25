@@ -21,13 +21,11 @@ from typing import (
     NamedTuple,
     TypeVar,
     Union,
-    get_args,
     get_origin,
     get_type_hints,
 )
 
 import pytest
-import typing_extensions
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -63,7 +61,6 @@ from cadwyn.exceptions import (
 )
 from cadwyn_core.schema_generation import SchemaGenerator, generate_versioned_models
 from cadwyn_core.structure import enum, schema
-from cadwyn_core.structure.schemas import PossibleFieldAttributes
 from tests.conftest import (
     CreateRuntimeSchemas,
     CreateVersionedApp,
@@ -3195,8 +3192,6 @@ ANNOTATED_FIELDS_WITH_EVERY_ATTRIBUTE: dict[str, tuple[Any, dict[str, Any]]] = {
     "discriminator": (Union[TaggedCat, TaggedDog], {"discriminator": "kind"}),
     "json_schema_extra": (str, {"json_schema_extra": {"key": "value"}}),
 }
-# Only pydantic v1 had them, and pydantic v2 rejects them in Field()
-FIELD_ATTRIBUTES_OF_PYDANTIC_V1 = {"const", "allow_mutation"}
 # Cadwyn 7.4.0 ignored didnt_have() for all attributes of a Field() in the annotation's metadata. Removing any
 # attribute but the ones that only document the field could make the older versions reject or change the data that
 # they have always accepted or returned, so only these get removed
@@ -3208,13 +3203,6 @@ def _get_field_attribute(field_info: FieldInfo, attr_name: str) -> Any:
     if attr_name in FieldInfo.metadata_lookup:
         return collect_known_metadata(field_info.metadata)[0].get(attr_name)
     return getattr(field_info, attr_name)
-
-
-def test__schema_field_didnt_have__every_attribute_of_field_in_annotated__should_be_in_the_table():
-    assert set(ANNOTATED_FIELDS_WITH_EVERY_ATTRIBUTE) | FIELD_ATTRIBUTES_OF_PYDANTIC_V1 == set(
-        get_args(PossibleFieldAttributes)
-    )
-    assert set(ANNOTATED_FIELDS_WITH_EVERY_ATTRIBUTE) >= ATTRIBUTES_THAT_DIDNT_HAVE_REMOVES_FROM_FIELD_IN_ANNOTATED
 
 
 @pytest.mark.parametrize("attr_name", ANNOTATED_FIELDS_WITH_EVERY_ATTRIBUTE)
@@ -3307,23 +3295,7 @@ def test__schema_field_had_annotated_constrained_field__adding_another_constrain
     assert_models_are_equal(schemas["2000-01-01"][SchemaWithAnnotatedConstraints], ExpectedSchema)
 
 
-def test__schema_field_had_constrained_field__schema_has_special_constraints_constraints_have_been_modified(
-    create_runtime_schemas: CreateRuntimeSchemas,
-):
-    class SchemaWithSpecialConstraints(BaseModel):
-        foo: constr(to_upper=True)  # ty: ignore[invalid-type-form]
-
-    schemas = create_runtime_schemas(
-        version_change(schema(SchemaWithSpecialConstraints).field("foo").had(max_length=8))
-    )
-
-    class ExpectedSchema(BaseModel):
-        foo: constr(to_upper=True) = Field(max_length=8)  # ty: ignore[invalid-type-form]
-
-    assert_models_are_equal(schemas["2000-01-01"][SchemaWithSpecialConstraints], ExpectedSchema)
-
-
-def test__schema_field_had_constrained_field__schema_has_special_constraints_constraints_have_been_modified__pydantic2(
+def test__schema_field_had__adding_max_length__should_keep_uppercase_constraint(
     create_runtime_schemas: CreateRuntimeSchemas,
 ):
     class SchemaWithSpecialConstraints(BaseModel):
@@ -3940,11 +3912,10 @@ class ParentWithDefaultThatChanges(BaseModel):
     value: int = 42
 
 
-@pytest.mark.parametrize("annotated", [typing.Annotated, typing_extensions.Annotated])
 def test__generate_versioned_routers__child_of_annotated_base__should_use_versioned_parent(
-    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, annotated: Any
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
-    class AnnotatedChild(annotated[ParentWithDefaultThatChanges, "marker"]):
+    class AnnotatedChild(Annotated[ParentWithDefaultThatChanges, "marker"]):
         pass
 
     class ExplicitChild(ParentWithDefaultThatChanges):

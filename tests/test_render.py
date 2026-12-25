@@ -137,9 +137,13 @@ def render_container_default(default: Any) -> str:
 
 
 def evaluate_rendered_default(default: Any) -> Any:
+    return default_from_source(render_container_default(default))
+
+
+def default_from_source(source: str) -> Any:
     namespace: dict[str, Any] = dict(globals())
     namespace["datetime"] = sys.modules["datetime"]
-    exec(render_container_default(default), namespace)
+    exec(source, namespace)
     return namespace["ModelWithContainerDefault"].model_fields["value"].default
 
 
@@ -310,10 +314,9 @@ def test__render_model__defaultdict_subclass__should_wrap_constructor_error_with
 
 @pytest.mark.parametrize(("default", "source", "base"), [(MyInt(1), "1", int), (MyStr("x"), "'x'", str)])
 def test__render_model__scalar_subclass__should_render_base_type(default: Any, source: str, base: type):
-    assert render_container_default(default) == (
-        f"class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default={source})"
-    )
-    actual = evaluate_rendered_default(default)
+    rendered = render_container_default(default)
+    assert rendered == (f"class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default={source})")
+    actual = default_from_source(rendered)
     assert actual == default
     assert type(actual) is base
 
@@ -336,8 +339,9 @@ def test__render_model__nonfinite_default__should_emit_executable_float_expressi
     value: float, expression: str, wrap: Any, extract: Any
 ):
     default = wrap(value)
-    assert expression in render_container_default(default)
-    actual = extract(evaluate_rendered_default(default))
+    rendered = render_container_default(default)
+    assert expression in rendered
+    actual = extract(default_from_source(rendered))
     assert type(actual) is float
     assert struct.pack("!d", actual) == struct.pack("!d", value)
 
@@ -365,10 +369,9 @@ def test__render_model__finite_float_default__should_render_its_repr():
 def test__render_model__container_with_qualified_or_custom_items__should_render_reprs_of_items(
     default: Any, expected: str
 ):
-    assert render_container_default(default) == (
-        "class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default=" + expected + ")"
-    )
-    rendered_default = evaluate_rendered_default(default)
+    rendered = render_container_default(default)
+    assert rendered == ("class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default=" + expected + ")")
+    rendered_default = default_from_source(rendered)
     assert type(rendered_default) is type(default)
     assert rendered_default == default
 
@@ -481,10 +484,11 @@ def test__render_model__distinct_items_with_identical_reprs__should_fail_instead
 def test__render_model__nonfinite_complex_default__should_emit_executable_complex_expression(
     value: complex, expression: str
 ):
-    assert render_container_default(value) == (
+    rendered = render_container_default(value)
+    assert rendered == (
         "class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default=" + expression + ")"
     )
-    actual = evaluate_rendered_default(value)
+    actual = default_from_source(rendered)
     assert type(actual) is complex
     assert struct.pack("!dd", actual.real, actual.imag) == struct.pack("!dd", value.real, value.imag)
 
@@ -531,10 +535,9 @@ def test__render_model__namedtuple_with_shared_reference__should_preserve_mutabl
     ],
 )
 def test__render_model__reconstructible_subclass__should_render_its_repr(default: Any, expected: str):
-    assert render_container_default(default) == (
-        "class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default=" + expected + ")"
-    )
-    rendered_default = evaluate_rendered_default(default)
+    rendered = render_container_default(default)
+    assert rendered == ("class ModelWithContainerDefault(BaseModel):\n    value: Any = Field(default=" + expected + ")")
+    rendered_default = default_from_source(rendered)
     assert type(rendered_default) is type(default)
     assert rendered_default == default
 

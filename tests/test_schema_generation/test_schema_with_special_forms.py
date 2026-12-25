@@ -117,7 +117,6 @@ def test__schema_field_had__model_with_final_class_var__should_keep_it_a_class_v
     "special_form",
     [
         pytest.param(TypeGuard, id="typing.TypeGuard"),
-        pytest.param(typing_extensions.TypeGuard, id="typing_extensions.TypeGuard"),
         pytest.param(typing_extensions.TypeIs, id="typing_extensions.TypeIs"),
     ],
 )

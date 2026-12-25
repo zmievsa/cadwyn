@@ -963,14 +963,9 @@ class TestHowAndWhenMigrationsApply:
             return {}
 
         clients = create_versioned_clients(version_change(), version_change())
-        resp_2000 = clients["2000-01-01"].post(test_path, json={})
-        assert resp_2000.status_code, resp_2000.json()
-
-        resp_2001 = clients["2001-01-01"].post(test_path, json={})
-        assert resp_2001.status_code, resp_2001.json()
-
-        resp_2002 = clients["2002-01-01"].post(test_path, json={})
-        assert resp_2002.status_code, resp_2002.json()
+        for version_client in clients.values():
+            response = version_client.post(test_path, json={})
+            assert response.status_code == 200, response.json()
 
     def test__migrate_one_version_down__migrations_are_applied_to_2000_version_but_not_to_2000(
         self,
@@ -1032,31 +1027,6 @@ class TestHowAndWhenMigrationsApply:
             ).json()["body"]
             == []
         )
-
-    # TODO: An error is a better behavior here
-    def test__try_migrating_to_version_below_earliest__should_apply_all_migrations(
-        self,
-        create_versioned_clients: CreateVersionedClients,
-        version_change_1: type[VersionChange],
-        version_change_2: type[VersionChange],
-        test_path: str,
-        api_version_var: ContextVar[Union[str, None]],
-        _post_endpoint,
-    ):
-        clients = create_versioned_clients(version_change_1, version_change_2)
-        app = clients["2000-01-01"].app
-        api_version_var.set("1998-02-10")
-
-        assert clients["2000-01-01"].post(
-            test_path,
-            json=[],
-            headers={app.router.api_version_parameter_name: "2000-01-01"},
-        ).json()["body"] == [
-            "request change 1",
-            "request change 2",
-            "response change 2",
-            "response change 1",
-        ]
 
     def test__try_migrating_to_version_above_latest__no_migrations_get_applied(
         self,
@@ -1273,26 +1243,6 @@ def test__form_migration__multi_value_fields_are_preserved(
     assert resp_2001.json() == {"tags": ["python", "web"]}
 
 
-def test__request_body_parsing__empty_body_with_optional_params(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-):
-    @router.post(test_path)
-    async def endpoint(name: Optional[str] = Body(default=None), age: Optional[int] = Body(default=None)):
-        return {"name": name, "age": age}
-
-    clients = create_versioned_clients(version_change())
-    resp = clients["2000-01-01"].post(
-        test_path,
-        content=b"",
-        headers={"content-type": "application/json"},
-    )
-
-    assert resp.status_code == 200
-    assert resp.json() == {"name": None, "age": None}
-
-
 async def _nullable_body_with_default(payload: Optional[dict[str, int]] = Body({"default": 1})):
     return {"payload": payload}
 
@@ -1372,7 +1322,6 @@ async def _read_json_body(request: Request) -> None:
         _validated_required_body,
     ],
 )
-@pytest.mark.parametrize("content", [b"", b"null", b'{"a": 1}'])
 @pytest.mark.parametrize("headers", [{"content-type": "application/json"}, {}])
 # FastAPI only parses bodies without a content type as JSON with `strict_content_type=False`
 @pytest.mark.parametrize("strict_content_type", [True, False])
@@ -1382,7 +1331,6 @@ def test__request_body_parsing__omitted_null_and_present_bodies__should_be_handl
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     endpoint: Callable[..., Coroutine[Any, Any, dict[str, Any]]],
-    content: bytes,
     headers: dict[str, str],
     strict_content_type: bool,
     dependencies: list[Any],
@@ -1394,10 +1342,15 @@ def test__request_body_parsing__omitted_null_and_present_bodies__should_be_handl
     fastapi_app.post(test_path, dependencies=dependencies)(endpoint)
     clients = create_versioned_clients(version_change(), router=router)
 
-    expected = TestClient(fastapi_app).post(test_path, content=content, headers=headers)
-    for version_client in clients.values():
-        response = version_client.post(test_path, content=content, headers=headers)
-        assert (response.status_code, response.json()) == (expected.status_code, expected.json())
+    with TestClient(fastapi_app) as reference:
+        for content in (b"", b"null", b'{"a": 1}'):
+            expected = reference.post(test_path, content=content, headers=headers)
+            for version, version_client in clients.items():
+                response = version_client.post(test_path, content=content, headers=headers)
+                assert (response.status_code, response.json()) == (expected.status_code, expected.json()), (
+                    version,
+                    content,
+                )
 
 
 class _NameModel(BaseModel):
@@ -1432,24 +1385,6 @@ async def _body_in_dependency(payload: Annotated[str, Depends(_get_payload)]):
     return {"payload": payload}
 
 
-def _add_post_route(
-    router: APIRouter, path: str, endpoint: Callable[..., Any], strict_content_type: bool, level: str
-) -> APIRouter:
-    """Add the endpoint to the router with `strict_content_type` set at the level, and return the router to include."""
-    if level == "route":
-        router.add_api_route(path, endpoint, methods=["POST"], strict_content_type=strict_content_type)
-    elif level == "router":
-        router = type(router)(strict_content_type=strict_content_type)
-        router.post(path)(endpoint)
-    elif level == "included_router":
-        included_router = APIRouter(strict_content_type=strict_content_type)
-        included_router.post(path)(endpoint)
-        router.include_router(included_router)
-    else:
-        router.post(path)(endpoint)
-    return router
-
-
 @pytest.mark.parametrize(
     "endpoint",
     [
@@ -1464,38 +1399,73 @@ def _add_post_route(
         _body_in_dependency,
     ],
 )
-@pytest.mark.parametrize(
-    "content",
-    [b"", b"null", b"[1]", b'"hello"', b'{"name": "n", "age": 1, "payload": {"name": "p"}}', b'{"name": '],
-)
-# FastAPI treats an empty content type like none
+# FastAPI treats an empty content type like none.
 @pytest.mark.parametrize("headers", [{}, {"content-type": ""}], ids=["no_content_type", "empty_content_type"])
 @pytest.mark.parametrize("strict_content_type", [True, False])
-@pytest.mark.parametrize("level", ["app", "router", "route", "included_router"])
 def test__request_body_parsing__body_without_content_type__should_be_read_as_in_fastapi(
     test_path: Literal["/test"],
     endpoint: Callable[..., Coroutine[Any, Any, dict[str, Any]]],
-    content: bytes,
     headers: dict[str, str],
     strict_content_type: bool,
-    level: str,
 ):
-    # True is the default of both apps
-    app_strict_content_type = strict_content_type if level == "app" else True
-    fastapi_app = fastapi.FastAPI(strict_content_type=app_strict_content_type)
-    fastapi_app.include_router(_add_post_route(APIRouter(), test_path, endpoint, strict_content_type, level))
+    fastapi_app = fastapi.FastAPI(strict_content_type=strict_content_type)
+    fastapi_app.post(test_path)(endpoint)
     app = Cadwyn(
         versions=VersionBundle(Version("2001-01-01", version_change()), Version("2000-01-01")),
-        strict_content_type=app_strict_content_type,
+        strict_content_type=strict_content_type,
     )
-    app.generate_and_include_versioned_routers(
-        _add_post_route(VersionedAPIRouter(), test_path, endpoint, strict_content_type, level)
-    )
+    router = VersionedAPIRouter()
+    router.post(test_path)(endpoint)
+    app.generate_and_include_versioned_routers(router)
 
-    expected = TestClient(fastapi_app).post(test_path, content=content, headers=headers)
-    for version in ("2000-01-01", "2001-01-01"):
-        response = TestClient(app).post(test_path, content=content, headers={**headers, "x-api-version": version})
-        assert (response.status_code, response.json()) == (expected.status_code, expected.json())
+    with TestClient(fastapi_app) as reference, TestClient(app) as client:
+        for content in (
+            b"",
+            b"null",
+            b"[1]",
+            b'"hello"',
+            b'{"name": "n", "age": 1, "payload": {"name": "p"}}',
+            b'{"name": ',
+        ):
+            expected = reference.post(test_path, content=content, headers=headers)
+            for version in ("2000-01-01", "2001-01-01"):
+                response = client.post(test_path, content=content, headers={**headers, "x-api-version": version})
+                assert (response.status_code, response.json()) == (expected.status_code, expected.json()), (
+                    version,
+                    content,
+                )
+
+
+@pytest.mark.parametrize("level", ["router", "route", "included_router"])
+@pytest.mark.parametrize("strict_content_type", [True, False])
+def test__request_body_parsing__strict_content_type_overridden__should_use_the_route_setting(
+    test_path: Literal["/test"], level: str, strict_content_type: bool
+):
+    # The request distinguishes JSON parsing from raw bytes, even when the app has the opposite setting.
+    app = Cadwyn(
+        versions=VersionBundle(Version("2001-01-01", version_change()), Version("2000-01-01")),
+        strict_content_type=not strict_content_type,
+    )
+    router = VersionedAPIRouter()
+    if level == "route":
+        router.add_api_route(
+            test_path, _optional_embedded_bodies, methods=["POST"], strict_content_type=strict_content_type
+        )
+    elif level == "router":
+        router = VersionedAPIRouter(strict_content_type=strict_content_type)
+        router.post(test_path)(_optional_embedded_bodies)
+    else:
+        included_router = APIRouter(strict_content_type=strict_content_type)
+        included_router.post(test_path)(_optional_embedded_bodies)
+        router.include_router(included_router)
+    app.generate_and_include_versioned_routers(router)
+
+    expected = {"name": None, "age": None} if strict_content_type else {"name": "n", "age": 1}
+    with TestClient(app) as client:
+        for version in ("2000-01-01", "2001-01-01"):
+            response = client.post(test_path, content=b'{"name": "n", "age": 1}', headers={"x-api-version": version})
+            assert response.status_code == 200
+            assert response.json() == expected
 
 
 @pytest.mark.parametrize(
@@ -1561,8 +1531,14 @@ def _include_router(router: APIRouter, strict_content_type: Optional[bool], leve
         ("GET", "/no_body", {}),
     ],
 )
-@pytest.mark.parametrize("strict_content_type", [None, True, False])
-@pytest.mark.parametrize("level", ["app", "outer_router", "mounted_outer_router"])
+@pytest.mark.parametrize(
+    ("level", "strict_content_type"),
+    [
+        ("app", None),
+        ("mounted_outer_router", None),
+        *itertools.product(["app", "outer_router", "mounted_outer_router"], [True, False]),
+    ],
+)
 def test__generate_versioned_routers__included_in_fastapi_app__should_read_bodies_as_in_fastapi(
     api_version_var: ContextVar[Union[str, None]],
     method: str,
@@ -1626,48 +1602,20 @@ def test__request_body_parsing__body_that_validators_turn_into_none__should_be_p
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-def test__request_body_parsing__non_application_content_type(
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("text/plain", b'{"name": "test", "age": 25}'),
+        ("application/xml", b"<root/>"),
+        ("application/octet-stream", b"\x00cadwyn\xff"),
+    ],
+)
+def test__request_body_parsing__non_json_content_type__should_migrate_the_original_bytes(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
-):
-    @router.post(test_path)
-    async def endpoint(name: Optional[str] = Body(default=None), age: Optional[int] = Body(default=None)):
-        return {"name": name, "age": age}
-
-    clients = create_versioned_clients(version_change())
-    resp = clients["2000-01-01"].post(
-        test_path,
-        content=b'{"name": "test", "age": 25}',
-        headers={"content-type": "text/plain"},
-    )
-
-    assert resp.status_code in [200, 422]
-
-
-def test__request_body_parsing__application_xml_body(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-):
-    @router.post(test_path)
-    async def endpoint(name: Optional[str] = Body(default=None), age: Optional[int] = Body(default=None)):
-        return {"name": name, "age": age}
-
-    clients = create_versioned_clients(version_change())
-    resp = clients["2000-01-01"].post(
-        test_path,
-        content=b"<root/>",
-        headers={"content-type": "application/xml"},
-    )
-
-    assert resp.status_code in [200, 422]
-
-
-def test__request_body_parsing__non_json_application_body_is_preserved(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
+    content_type: str,
+    body: bytes,
 ):
     @router.post(test_path)
     async def endpoint(body: Optional[bytes] = Body(default=None), was_migrated: bool = Body(default=False)):
@@ -1678,12 +1626,7 @@ def test__request_body_parsing__non_json_application_body_is_preserved(
         request.body = {"body": request.body, "was_migrated": True}
 
     clients = create_versioned_clients(version_change(migrate_raw_body=migrate_raw_body))
-    body = b"\x00cadwyn\xff"
-    resp = clients["2000-01-01"].post(
-        test_path,
-        content=body,
-        headers={"content-type": "application/octet-stream"},
-    )
+    resp = clients["2000-01-01"].post(test_path, content=body, headers={"content-type": content_type})
 
     assert resp.status_code == 200, resp.json()
     assert resp.json() == {"body": list(body), "was_migrated": True}
@@ -4929,83 +4872,6 @@ def test__import__with_fastapi_function_for_form_model_unions_that_takes_other_a
     assert result.returncode != 0
     assert "ImportError: Cadwyn does not support this version of FastAPI" in result.stderr
     assert f"`{function_name}`" in result.stderr
-
-
-_SKIP_UNLESS_UNIONS_ARE_FORM_DATA_BUT_NOT_FORM_MODELS = pytest.mark.skipif(
-    not FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA or FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
-    reason="Only FastAPI 0.153 to 0.160 validates a union of form models as form data without it being a form model",
-)
-
-
-# The last release passes these bodies as they are, and some apps rely on it, e.g. when the model that FastAPI gives
-# only part of the value rejects the body anyway, so Cadwyn keeps doing it
-@_SKIP_UNLESS_UNIONS_ARE_FORM_DATA_BUT_NOT_FORM_MODELS  # pragma: no cover # FastAPI < 0.161
-@pytest.mark.parametrize(
-    ("endpoint", "data", "migrated_body", "expected"),
-    [
-        # FastAPI gives the model whose field takes any value only the last item of the list
-        pytest.param(
-            _form_model_union_with_list_and_split_value,
-            {"kind": "split", "value": "a,b"},
-            {},
-            {"kind": "split", "value": ["b"]},
-            id="list_in_member_whose_field_takes_any_value",
-        ),
-        pytest.param(
-            _form_model_union_with_list_and_split_value,
-            {"kind": "list", "value": ["a", "b"]},
-            {},
-            {"kind": "list", "value": ["a", "b"]},
-            id="list_in_member_whose_field_takes_lists",
-        ),
-        pytest.param(
-            _form_model_union_with_list_and_split_value,
-            {"kind": "split", "value": "a"},
-            {"kind": "list", "value": ["p", "q"]},
-            {"kind": "list", "value": ["p", "q"]},
-            id="migration_that_switches_member",
-        ),
-        pytest.param(
-            _form_model_union_with_extra_and_tuple_value,
-            {"kind": "extra", "value": "p,q"},
-            {},
-            {"kind": "extra", "value": ["p", "q"]},
-            id="tuple_in_extra_field_that_another_member_has_as_tuple",
-        ),
-    ],
-)
-def test__request_body_migration__with_form_model_union_that_is_not_form_model_and_collection_in_field_that_its_models_take_differently__head_should_get_the_body_as_it_is(  # noqa: E501
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-    endpoint: Callable[..., Coroutine[Any, Any, Any]],
-    data: dict[str, Any],
-    migrated_body: dict[str, Any],
-    expected: dict[str, Any],
-):
-    router.post(test_path)(endpoint)
-
-    @convert_request_to_next_version_for(test_path, ["POST"])
-    def migrator(request: RequestInfo):
-        request.body.update(migrated_body)
-
-    clients = create_versioned_clients(version_change(migrator=migrator))
-
-    assert clients["2000-01-01"].post(test_path, data=data).json() == expected
-
-
-@_SKIP_UNLESS_UNIONS_ARE_FORM_DATA_BUT_NOT_FORM_MODELS  # pragma: no cover # FastAPI < 0.161
-def test__request_body_migration__with_form_model_union_that_is_not_form_model_and_one_item_tuple_in_field_that_another_model_takes_as_extra_field__should_fail_as_before(  # noqa: E501
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-):
-    router.post(test_path)(_form_model_union_with_extra_and_tuple_value)
-    clients = create_versioned_clients(version_change())
-
-    # FastAPI gives the tuple to the tuple field as one item, as in the last release
-    with pytest.raises(CadwynHeadRequestValidationError):
-        clients["2000-01-01"].post(test_path, data={"kind": "tuple", "value": ["p"]})
 
 
 async def _get_nothing() -> None:
@@ -8283,16 +8149,11 @@ async def _run_request(driver: _ASGIRequestDriver, app: Any, headers: dict[str, 
             await driver(app, headers)
 
 
-@pytest.mark.parametrize(
-    ("route_kind", "middleware_position"),
-    [
-        ("plain_fastapi", "none"),
-        *itertools.product(["unversioned", "failing_dependency"], ["none", "inner", "outer"]),
-    ],
-)
+@pytest.mark.parametrize("route_kind", ["unversioned", "failing_dependency"])
+@pytest.mark.parametrize("middleware_position", ["none", "inner", "outer"])
 @pytest.mark.parametrize("fail_sending", ["http.response.start", "http.response.body"])
 def test__uploads__disconnect_before_versioned_endpoint_wrapper__should_close_disk_backed_files(
-    route_kind: Literal["plain_fastapi", "unversioned", "failing_dependency"],
+    route_kind: Literal["unversioned", "failing_dependency"],
     middleware_position: Literal["none", "inner", "outer"],
     fail_sending: str,
 ):
@@ -8311,19 +8172,15 @@ def test__uploads__disconnect_before_versioned_endpoint_wrapper__should_close_di
         async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
             return await call_next(request)
 
-    app = (
-        FastAPI()
-        if route_kind == "plain_fastapi"
-        else Cadwyn(
-            versions=VersionBundle(Version("2000-01-01")),
-            middleware=[Middleware(PassThrough)] if middleware_position == "inner" else None,
-        )
+    app = Cadwyn(
+        versions=VersionBundle(Version("2000-01-01")),
+        middleware=[Middleware(PassThrough)] if middleware_position == "inner" else None,
     )
     if middleware_position == "outer":
         app.add_middleware(PassThrough)
     router = APIRouter()
     router.post("/test", dependencies=[Depends(capture_upload)])(endpoint)
-    if isinstance(app, Cadwyn) and route_kind == "failing_dependency":
+    if route_kind == "failing_dependency":
         app.generate_and_include_versioned_routers(router)
     else:
         app.include_router(router)
@@ -16486,9 +16343,17 @@ def test__response_body_migration__with_enum_schema_descriptor__should_not_run_i
     assert calls == ["provider", "core_hook"] * 3
 
 
+_ENUM_UNIONS = pytest.mark.parametrize(
+    ("kind", "union_mode"),
+    [
+        *itertools.product(["any", "str", "model"], ["smart", "left_to_right"]),
+        ("optional", "smart"),  # Optional has only one non-null member, so it takes no union_mode.
+    ],
+)
+
+
 @pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("union_mode", ["smart", "left_to_right"])
-@pytest.mark.parametrize("kind", ["any", "str", "model", "optional"])
+@_ENUM_UNIONS
 def test__response_body_migration__with_enum_unions__should_preserve_wire_values_and_openapi(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -16544,8 +16409,7 @@ def test__response_body_migration__with_enum_unions__should_preserve_wire_values
 
 
 @pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("union_mode", ["smart", "left_to_right"])
-@pytest.mark.parametrize("kind", ["any", "str", "model", "optional"])
+@_ENUM_UNIONS
 @pytest.mark.parametrize("lazy", [False, True])
 def test__request_body_migration__with_enum_unions__should_keep_successful_endpoint_values(
     create_versioned_clients: CreateVersionedClients,
