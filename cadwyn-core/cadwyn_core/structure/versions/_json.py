@@ -611,8 +611,14 @@ def _has_json_values_to_encode(
         return data is not None and _has_json_values_to_encode(plan[1], data, is_to_encode, path)
     _is_json_container(kind, data, is_strict=True)
     if kind == "items":
-        children = [(plan[1], item, (*path, index)) for index, item in enumerate(data)]
-    elif kind == "values":
+        # Snapshot the items before checking them, but keep only one path at a time. Check every item even
+        # when an earlier one needs encoding, because a later one can make the whole body unsafe to encode.
+        results = [
+            _has_json_values_to_encode(plan[1], item, is_to_encode, (*path, index))
+            for index, item in enumerate(data.copy())
+        ]
+        return any(results)
+    if kind == "values":
         children = [(plan[1], item, (*path, _get_json_path_key(key))) for key, item in data.items()]
     else:
         children = [(child, data[key], (*path, key)) for key, child in plan[2] if key in data]

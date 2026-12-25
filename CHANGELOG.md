@@ -23,7 +23,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - `migrate_request()`, `migrate_response()`, and `migrate_response_body()` find the migrations to run faster in apps with many version changes. Checking which version large bodies belong to also takes less time.
 
-- Validating large `Json[Any]` values and `Json[dict[str, ...]]` values with ASCII keys takes less time during request migration.
+- Validating large `Json[Any]` values and `Json[dict[str, ...]]` values with ASCII keys takes less time during request migration. Lists of `Json` fields also use less temporary memory.
 
 - The first request with a list of models with many fields and no aliases takes less time because Cadwyn skips checking every field name against every other one.
 
