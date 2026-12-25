@@ -397,6 +397,8 @@ def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise
     client_v2 = TestClient(cadwyn_app)
     assert client_v2.get("/v2/new-name").json() == 83
     assert client_v2.get("/v1/old-name").json() == 83
+    assert client_v2.get("/v1/new-name").status_code == 404
+    assert client_v2.get("/v2/old-name").status_code == 404
 
 
 def test__versioned_router_generation__uses_routes_added_to_included_router_after_inclusion():

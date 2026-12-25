@@ -5,6 +5,12 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.2]
+
+### Fixed
+
+- On FastAPI 0.168.5, routes renamed with `endpoint(...).had(path=...)` could return 404 at the renamed path. Cadwyn now updates the route's compiled path when it renames the route.
+
 ## [9.2.1]
 
 ### Fixed
