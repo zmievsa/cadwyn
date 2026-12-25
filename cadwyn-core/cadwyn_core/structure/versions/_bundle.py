@@ -6,7 +6,6 @@ from collections.abc import (
 from contextvars import ContextVar
 from enum import Enum
 from typing import (
-    TYPE_CHECKING,
     Union,
 )
 
@@ -27,13 +26,9 @@ from ._migration_targets import (
 )
 from ._migrations import (
     _migrate_response,
+    _RouteMethod,
     _VersionedChanges,  # Needed by runtime annotation introspection.
 )
-
-if TYPE_CHECKING:
-    from fastapi.routing import APIRoute
-else:
-    from cadwyn_core._stand_ins import APIRoute  # noqa: TC001 # For runtime annotation introspection
 
 
 class VersionBundle:
@@ -95,23 +90,25 @@ class VersionBundle:
 
     @functools.cached_property
     def versioned_schemas(self) -> dict[IdentifierPythonPath, type[VersionedModel]]:
-        altered_schemas = {
-            get_cls_pythonpath(instruction.schema): instruction.schema
-            for version in self._all_versions
-            for version_change in version.changes
-            for instruction in list(version_change.alter_schema_instructions)
-        }
+        return {get_cls_pythonpath(model): model for model in self._versioned_schemas}
 
-        # Migrations for a union (e.g. `Union[A, B]`) are migrations for its members
-        migrated_schemas = {
-            get_cls_pythonpath(model): model
+    @functools.cached_property
+    def _versioned_schemas(self) -> tuple[type[VersionedModel], ...]:
+        # Names are for display. Distinct models in the same module can have the same name.
+        altered = (
+            instruction.schema
             for version in self._all_versions
-            for version_change in version.changes
-            for schema in list(version_change.alter_request_by_schema_instructions.keys())
+            for change in version.changes
+            for instruction in change.alter_schema_instructions
+        )
+        migrated = (
+            model
+            for version in self._all_versions
+            for change in version.changes
+            for schema in change.alter_request_by_schema_instructions
             for model in _get_models_of_schema(schema)
-        }
-
-        return altered_schemas | migrated_schemas
+        )
+        return tuple(dict.fromkeys((*altered, *migrated)))
 
     @functools.cached_property
     def _all_changes(self) -> tuple[type["VersionChange"], ...]:
@@ -119,12 +116,18 @@ class VersionBundle:
 
     @functools.cached_property
     def versioned_enums(self) -> dict[IdentifierPythonPath, type[Enum]]:
-        return {
-            get_cls_pythonpath(instruction.enum): instruction.enum
-            for version in self._all_versions
-            for version_change in version.changes
-            for instruction in version_change.alter_enum_instructions
-        }
+        return {get_cls_pythonpath(model): model for model in self._versioned_enums}
+
+    @functools.cached_property
+    def _versioned_enums(self) -> tuple[type[Enum], ...]:
+        return tuple(
+            dict.fromkeys(
+                instruction.enum
+                for version in self._all_versions
+                for change in version.changes
+                for instruction in change.alter_enum_instructions
+            )
+        )
 
     @functools.cached_property
     def _has_versioned_plain_enums(self) -> bool:
@@ -133,7 +136,7 @@ class VersionBundle:
         Pydantic looks up the members of `str`, `int`, and `float` enums by their values, so the head accepts
         the members of their copies.
         """
-        return any(not is_enum_looked_up_by_value(enum) for enum in self.versioned_enums.values())
+        return any(not is_enum_looked_up_by_value(enum) for enum in self._versioned_enums)
 
     def _get_closest_lesser_version(self, version: VersionType):
         for defined_version in self.version_values:
@@ -145,7 +148,7 @@ class VersionBundle:
         self,
         response_info: ResponseInfo,
         current_version: VersionType,
-        head_route: "Union[APIRoute, None]",
+        route_method: Union[_RouteMethod, None],
         response_target: "_SchemaMigrationTarget",
         changes: _VersionedChanges,
         get_response_union_member: "Union[Callable[[], Union[type[BaseModel], None]], None]" = None,
@@ -154,7 +157,7 @@ class VersionBundle:
             self,
             response_info,
             current_version,
-            head_route,
+            route_method,
             response_target,
             changes,
             get_response_union_member,

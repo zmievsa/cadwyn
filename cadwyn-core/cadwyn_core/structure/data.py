@@ -127,12 +127,22 @@ class MigratedResponse:
 
 # TODO (https://github.com/zmievsa/cadwyn/issues/111): handle _response.media_type and _response.background
 class ResponseInfo:
-    __slots__ = ("_response", "body")
+    __slots__ = ("_body", "_body_is_assigned", "_response")
 
     def __init__(self, response: "Response", body: Any) -> None:
         super().__init__()
-        self.body = body
+        self._body = body
+        self._body_is_assigned = False
         self._response = response
+
+    @property
+    def body(self) -> Any:
+        return self._body
+
+    @body.setter
+    def body(self, value: Any) -> None:
+        self._body = value
+        self._body_is_assigned = True
 
     @property
     def status_code(self) -> int:

@@ -111,14 +111,14 @@ async def _migrate_request(
         current_version,
         body_target,
         get_body_union_member,
-        head_route,
+        (request.method, route.methods or set()),
         uploads,
         request_changes,
     )
     if has_run_migrations:
         client_json_strings.forget_shared_strings()
 
-    request.scope["headers"] = tuple((key.encode(), value.encode()) for key, value in request_info.headers.items())
+    request.scope["headers"] = list(request_info.headers.raw)
     del request._headers
     # This gives us the ability to tell the user whether cadwyn is running its dependencies or FastAPI
     CURRENT_DEPENDENCY_SOLVER_VAR.set("cadwyn")

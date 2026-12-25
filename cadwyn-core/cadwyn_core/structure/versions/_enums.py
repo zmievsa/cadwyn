@@ -13,7 +13,7 @@ from cadwyn_core._utils import (
     is_enum_looked_up_by_value,
 )
 
-from ._core_schema import _CORE_SCHEMA_DEFINITIONS, _register_core_schema_definitions
+from ._core_schema import _CORE_SCHEMA_DEFINITIONS, _iter_validation_schemas, _register_core_schema_definitions
 
 if TYPE_CHECKING:
     from fastapi._compat import ModelField
@@ -174,30 +174,13 @@ def _has_generator_schema(schema: dict[str, Any], *, in_items: bool = False) -> 
     """Whether the core schema has a generator schema anywhere, or in the items of a generator schema.
 
     Only generator schemas make Pydantic's lazy iterators. Any other value that holds one (e.g. a validator's) has
-    been made by code of users, and we leave iterators of users as they are. We look through every value of every
-    schema, so that we find the generator schemas in schemas that we don't know too.
+    been made by code of users, and we leave iterators of users as they are.
     """
-    stack: list[Any] = [_register_core_schema_definitions(schema)]
-    seen: set[int] = set()
-    while stack:
-        value = stack.pop()
-        if not isinstance(value, dict | list | tuple) or id(value) in seen:
-            continue
-        seen.add(id(value))
-        if isinstance(value, dict):
-            kind = value.get("type")
-            if kind == "generator":
-                # A generator schema without the schema of its items takes what the client has sent
-                if not in_items or ("items_schema" in value and _has_generator_schema(value["items_schema"])):
-                    return True
-                continue
-            if kind == "definition-ref":
-                if value["schema_ref"] not in _CORE_SCHEMA_DEFINITIONS:  # pragma: no cover # Pydantic registers them
-                    return True
-                stack.append(_CORE_SCHEMA_DEFINITIONS[value["schema_ref"]])
-            stack.extend(value.values())
-        else:
-            stack.extend(value)
+    for node in _iter_validation_schemas(_register_core_schema_definitions(schema)):
+        if node.get("type") == "generator" and (
+            not in_items or ("items_schema" in node and _has_generator_schema(node["items_schema"]))
+        ):
+            return True
     return False
 
 

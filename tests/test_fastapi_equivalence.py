@@ -68,8 +68,6 @@ _PATH = "/test"
 # a change must not add an entry to it. When a fix makes a case behave like FastAPI, the test fails until you remove
 # the case's entry.
 _FASTAPI_DEVIATIONS: dict[str, str] = {
-    "json_in_request_body_with_type_field": "Json[...] request fields are decoded twice next to a `type` field (#677)",
-    "json_in_request_body_named_metadata": "Json[...] request fields named `metadata` are decoded twice (#679)",
     "json_string_in_response_model": "Json[...] fields of returned models are decoded twice (#653)",
     "json_object_in_response_model": "Json[...] fields of returned models are decoded twice, which fails (#653)",
     "computed_field_in_response_model_that_forbids_extra": (

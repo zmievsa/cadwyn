@@ -8395,6 +8395,36 @@ def test__uploads__file_close_failure__should_propagate_error_and_keep_context(t
     assert context.get() == "original"
 
 
+def test__uploads__migration_upload_close_fails__should_close_remaining_uploads_and_raise_first_error(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    class FailingUpload(UploadFile):
+        @override
+        async def close(self) -> None:
+            await super().close()
+            raise OSError(self.filename)
+
+    first = FailingUpload(BytesIO(), filename="first")
+    second = FailingUpload(BytesIO(), filename="second")
+    last = UploadFile(BytesIO())
+
+    @router.post("/test")
+    async def endpoint(upload: UploadFile):
+        return upload.filename
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def add_uploads(request: RequestInfo):
+        assert request.form is not None
+        request.form.extend([("extra", first), ("extra", second), ("extra", last)])
+
+    client = create_versioned_clients(version_change(add_uploads=add_uploads))["2000-01-01"]
+    with pytest.raises(OSError, match="first"):
+        client.post("/test", files={"upload": ("test.txt", b"abc")})
+    assert first.file.closed
+    assert second.file.closed
+    assert last.file.closed
+
+
 class _UploadThatNeverCloses(UploadFile):
     @override
     async def close(self) -> None:
@@ -10643,6 +10673,85 @@ def test__response_migration__with_computed_fields__should_return_them_in_every_
             "items": [{"name": "i", "upper": "I"}],
             "count": 1,
         }
+
+
+@pytest.mark.parametrize("name", ["metadata", "default", "expected", "type"])
+def test__request_migration__json_field_named_like_schema_key__should_preserve_strings(name: str):
+    fields: dict[str, Any] = {name: (Json[Any], ...)}
+    model = create_model("Body", **fields)
+    versions = VersionBundle(Version("v1"))
+    result = migrate_request(versions, model, body={name: '"123"'}, version="v1")
+    assert result.body.model_dump() == {name: "123"}
+
+
+def test__request_migration__metadata_field_changes_to_json__should_parse_the_clients_string():
+    class Body(BaseModel):
+        metadata: Json[Any]
+        other: Json[Any] = None
+
+    versions = VersionBundle(*conftest_versions(version_change(schema(Body).field("metadata").had(type=str))))
+    result = migrate_request(versions, Body, body={"metadata": "123"}, version="2000-01-01")
+    assert result.body.metadata == 123
+
+
+@pytest.mark.parametrize("extra", [{"type": "definition-ref"}, {"type": "definition-ref", "schema_ref": []}])
+def test__request_migration__metadata_resembling_reference__should_ignore_metadata(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, extra: dict[str, Any]
+):
+    class Body(BaseModel):
+        value: int = Field(json_schema_extra=extra)
+
+    @router.post("/test")
+    async def endpoint(body: Body):
+        return body.value
+
+    client = create_versioned_clients(version_change())["2000-01-01"]
+    assert client.post("/test", json={"value": 7}).json() == 7
+
+
+def test__request_migration__empty_dumped_key_next_to_required_alias__should_restore_both():
+    class Body(BaseModel):
+        value: int = Field(default=0, serialization_alias="")
+        required: int = Field(serialization_alias="out")
+
+    result = migrate_request(VersionBundle(Version("v1")), Body, body={"value": 7, "required": 8}, version="v1")
+    assert result.body.model_dump() == {"value": 7, "required": 8}
+
+
+class _RecursiveAliasNode(BaseModel):
+    value: int = Field(serialization_alias="out")
+    children: list["_RecursiveAliasNode"] = []
+
+
+def test__request_migration__cycle_in_migrated_alias_data__should_fail_validation():
+    class BoundedNode(dict):
+        visits = 0
+
+        @override
+        def __contains__(self, key: object) -> bool:
+            self.visits += 1
+            assert self.visits < 100, "alias restoration kept following a cycle"
+            return super().__contains__(key)
+
+    @convert_request_to_next_version_for(_RecursiveAliasNode)
+    def add_cycle(request: RequestInfo):
+        request.body = BoundedNode(request.body)
+        request.body["children"] = [request.body]
+
+    versions = VersionBundle(*conftest_versions(version_change(add_cycle=add_cycle)))
+    with pytest.raises(CadwynHeadRequestValidationError, match="recursion_loop"):
+        migrate_request(versions, _RecursiveAliasNode, body={"value": 1}, version="2000-01-01")
+
+
+def test__request_migration__shared_children_with_aliases__should_restore_both():
+    @convert_request_to_next_version_for(_RecursiveAliasNode)
+    def share_child(request: RequestInfo):
+        child = {"out": 2}
+        request.body["children"] = [child, child]
+
+    versions = VersionBundle(*conftest_versions(version_change(share_child=share_child)))
+    result = migrate_request(versions, _RecursiveAliasNode, body={"value": 1}, version="2000-01-01")
+    assert [node.value for node in result.body.children] == [2, 2]
 
 
 class DeepNodeWithValidationAlias(BaseModel):
@@ -13791,6 +13900,230 @@ def test__request_and_response_migrations__for_endpoint_with_modified_status_cod
     assert resp_2001.json() == 83
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test__path_migrations__multi_method_route__should_run_each_matching_migration_once(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, method: str
+):
+    calls: list[str] = []
+
+    @router.api_route("/test", methods=["GET", "POST"])
+    async def endpoint():
+        return []
+
+    @convert_request_to_next_version_for("/test", ["GET", "POST"])
+    def shared(request: RequestInfo):
+        calls.append("shared")
+
+    @convert_request_to_next_version_for("/test", ["GET"])
+    def get_only(request: RequestInfo):
+        calls.append("get")
+
+    @convert_response_to_previous_version_for("/test", ["GET", "POST"])
+    def both(response: ResponseInfo):
+        response.body.append("both")
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def post_only(response: ResponseInfo):
+        response.body.append("post")
+
+    clients = create_versioned_clients(version_change(shared=shared, get_only=get_only, both=both, post_only=post_only))
+    result = clients["2000-01-01"].request(method, "/test")
+    assert (calls, result.json()) == {
+        "GET": (["shared", "get"], ["both"]),
+        "POST": (["shared"], ["both", "post"]),
+    }[method]
+
+
+def test__path_migrations__across_generations_after_failed_startup__should_apply_once(router: VersionedAPIRouter):
+    @router.get("/test")
+    async def endpoint():
+        return []
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def add(response: ResponseInfo):
+        response.body.append("one")
+
+    @convert_response_to_previous_version_for("/missing", ["GET"])
+    def other(response: ResponseInfo):
+        response.body.append("other")
+
+    versions = VersionBundle(*conftest_versions(version_change(add=add, other=other)))
+    # Retrying after a generation failure can reuse the addresses of discarded routes.
+    for _ in range(10):
+        with pytest.raises(RouteByPathConverterDoesNotApplyToAnythingError):
+            generate_versioned_routers(router, versions)
+        gc.collect(0)
+
+    router.get("/missing")(endpoint)
+    routes = generate_versioned_routers(router, versions).endpoints["2000-01-01"]
+    version_client = client(routes, "2000-01-01", versions.api_version_var)
+    assert version_client.get("/test").json() == ["one"]
+    assert version_client.get("/missing").json() == ["other"]
+
+
+def test__path_migrations__after_method_rename__should_use_method_of_the_migrations_version(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.api_route("/test", methods=["GET", "PATCH"])
+    async def endpoint():
+        return []
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def as_get(response: ResponseInfo):
+        response.body.append("get")
+
+    @convert_response_to_previous_version_for("/test", ["PATCH"])
+    def as_patch(response: ResponseInfo):
+        response.body.append("patch")
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def as_post(response: ResponseInfo):
+        response.body.append("post")
+
+    clients = create_versioned_clients(
+        version_change(as_post=as_post),
+        version_change(
+            cadwyn_endpoint("/test", ["GET", "PATCH"]).had(methods=["POST", "PATCH"]),
+            as_get=as_get,
+            as_patch=as_patch,
+        ),
+    )
+    assert clients["2000-01-01"].post("/test").json() == ["get", "post"]
+    assert clients["2000-01-01"].patch("/test").json() == ["patch"]
+
+
+def test__schema_migrations__same_schema_twice__should_run_each_declaration_once():
+    class Item(BaseModel):
+        amount: int
+
+    @convert_request_to_next_version_for(Item, Item)
+    def increment(request: RequestInfo):
+        request.body["amount"] += 1
+
+    @convert_response_to_previous_version_for(Item, Item)
+    def decrement(response: ResponseInfo):
+        response.body["amount"] -= 1
+
+    versions = VersionBundle(*conftest_versions(version_change(increment=increment, decrement=decrement)))
+    request = migrate_request(versions, Item, body={"amount": 10}, version="2000-01-01")
+    response = migrate_response(versions, Item, body={"amount": 10}, version="2000-01-01")
+    assert (request.body.amount, response.body.amount) == (11, 9)
+
+
+def test__is_applied__nonlexical_versions__should_follow_bundle_order():
+    class NewBehavior(VersionChangeWithSideEffects):
+        description = "New in v10"
+        instructions_to_migrate_to_previous_version = ()
+
+    class Item(BaseModel):
+        active: bool = True
+
+    @convert_request_to_next_version_for(Item)
+    def set_active(request: RequestInfo):
+        request.body["active"] = NewBehavior.is_applied
+
+    versions = VersionBundle(Version("v10", NewBehavior, version_change(set_active=set_active)), Version("v9"))
+    router = VersionedAPIRouter()
+
+    @router.post("/test")
+    async def endpoint(body: Item):
+        return NewBehavior.is_applied
+
+    app = Cadwyn(versions=versions, api_version_format="string")
+    app.generate_and_include_versioned_routers(router)
+    client = TestClient(app)
+    results = [client.post("/test", json={}, headers={"x-api-version": v}).json() for v in versions.version_values]
+    assert (results, migrate_request(versions, Item, body={}, version="v9").body.active) == ([True, False], False)
+
+
+def test__request_headers__repeated_latin1_values__should_match_fastapi(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint(x_label: Annotated[list[str], Header()]):
+        return x_label
+
+    plain = FastAPI()
+    plain.include_router(router)
+    app = create_versioned_app(version_change())
+
+    async def get_labels(target: FastAPI):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=target), base_url="http://test") as client:
+            response = await client.get(
+                "/test", headers=[(b"x-api-version", b"2000-01-01"), (b"x-label", b"caf\xe9"), (b"x-label", b"two")]
+            )
+            return response.json()
+
+    assert asyncio.run(get_labels(app)) == asyncio.run(get_labels(plain)) == ["café", "two"]
+
+
+@pytest.mark.parametrize("replacement", [None, "abc"])
+def test__response_migrations__json_with_charset__should_encode_replacement_as_json(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, replacement: Union[str, None]
+):
+    @router.get("/test")
+    async def endpoint():
+        return JSONResponse({"old": 1}, media_type="application/json; charset=utf-8")
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def replace(response: ResponseInfo):
+        response.body = replacement
+
+    result = create_versioned_clients(version_change(replace=replace))["2000-01-01"].get("/test")
+    assert result.content == json.dumps(replacement).encode()
+    assert int(result.headers["content-length"]) == len(result.content)
+
+
+def test__response_migrations__assigning_null_to_empty_json_response__should_send_null_only_when_assigned(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        return Response(media_type="application/json")
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def set_null(response: ResponseInfo):
+        response.body = None
+
+    clients = create_versioned_clients(version_change(set_null=set_null))
+    assert clients["2001-01-01"].get("/test").content == b""
+    result = clients["2000-01-01"].get("/test")
+    assert result.content == b"null"
+    assert result.headers["content-length"] == "4"
+
+
+def test__response_migrations__replacing_binary_body__should_update_bytes_and_length(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        return Response(b"\xff", media_type="application/octet-stream")
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def replace(response: ResponseInfo):
+        response.body += b"\x80"
+
+    result = create_versioned_clients(version_change(replace=replace))["2000-01-01"].get("/test")
+    assert result.content == b"\xff\x80"
+    assert result.headers["content-length"] == "2"
+
+
+def test__response_migrations__clearing_text__should_return_an_empty_body(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        return PlainTextResponse("old")
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def clear(response: ResponseInfo):
+        response.body = None
+
+    result = create_versioned_clients(version_change(clear=clear))["2000-01-01"].get("/test")
+    assert result.content == b""
+    assert result.headers["content-length"] == "0"
+
+
 def test__response_migrations__with_manual_string_json_response_and_migration(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -13889,6 +14222,10 @@ def test__json_response__with_migration_in_older_version_only__newer_versions_sh
         assert response.headers["content-length"] == str(len(expected_content))
 
 
+class _ResponseWithBOM(Response):
+    charset = "utf-8-sig"
+
+
 # One endpoint for every way of returning a response whose body Cadwyn decodes for migrations and encodes back
 _RESPONSE_KINDS = [
     pytest.param(lambda: Response(b'{"a": 1}', media_type="application/json"), id="plain_json"),
@@ -13903,6 +14240,11 @@ _RESPONSE_KINDS = [
     ),
     pytest.param(lambda: Response(b"not json", media_type="application/json"), id="plain_invalid_json"),
     pytest.param(lambda: Response(media_type="application/json"), id="plain_empty"),
+    pytest.param(lambda: Response(b"\xff"), id="binary"),
+    pytest.param(lambda: Response(memoryview(b"abc")), id="memoryview"),
+    pytest.param(
+        lambda: JSONResponse("abc", media_type="application/json; charset=utf-8"), id="json_string_with_charset"
+    ),
     pytest.param(lambda: PlainTextResponse("id,name\n1,A\n"), id="plain_text"),
     pytest.param(lambda: JSONResponse({"a": 1}), id="json_response"),
     pytest.param(lambda: JSONResponse("abc"), id="json_response_string"),
@@ -13910,7 +14252,9 @@ _RESPONSE_KINDS = [
 ]
 
 
-@pytest.mark.parametrize("endpoint", _RESPONSE_KINDS)
+@pytest.mark.parametrize(
+    "endpoint", [*_RESPONSE_KINDS, pytest.param(lambda: _ResponseWithBOM(b"abc"), id="no_bom_in_original")]
+)
 def test__response_migrations__with_migration_that_leaves_response_as_is__should_return_what_fastapi_returns(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14851,6 +15195,13 @@ def _get_versions_for_version_checks() -> VersionBundle:
     "get_body",
     [
         pytest.param(
+            lambda models: {"item": models["2000-01-01"][_PageForVersionChecks[int]](items=[1])},
+            id="specialized_generic",
+        ),
+        pytest.param(
+            lambda models: {"item": {models["2000-01-01"][_FrozenAmountForVersionChecks](amount=1): 1}}, id="dict_key"
+        ),
+        pytest.param(
             lambda models: _EnvelopeForVersionChecks(item=models["2000-01-01"][_AmountForVersionChecks](amount=1)),
             id="object_of_older_version_in_head_object",
         ),
@@ -14902,6 +15253,7 @@ def test__migrate_response__with_objects_of_older_versions_inside_the_body__shou
             ),
             id="head_object_in_constructed_object_of_version",
         ),
+        pytest.param(lambda _models: {"item": {_FrozenAmountForVersionChecks(amount=1): 1}}, id="dict_key"),
         pytest.param(
             lambda _models: collections.OrderedDict(item=_AmountForVersionChecks(amount=100)),
             id="head_object_in_subclass_of_dict",
@@ -14920,6 +15272,22 @@ def test__migrate_request__with_head_objects_inside_the_body__should_raise_cadwy
             body=get_body(generate_versioned_models(versions)),
             version="2000-01-01",
         )
+
+
+def test__migrate_request__generated_specialization__should_accept_its_own_version():
+    versions = _get_versions_for_version_checks()
+    page = generate_versioned_models(versions)["2000-01-01"][_PageForVersionChecks[int]](items=[1])
+    result = migrate_request(versions, _PageForVersionChecks, body=page, version="2000-01-01")
+    assert result.body.items == [100]
+
+
+def test__migrate_response__generated_specialization__should_accept_its_own_version():
+    versions = _get_versions_for_version_checks()
+    page = generate_versioned_models(versions)["2000-01-01"][_PageForVersionChecks[int]](items=[1])
+    result = migrate_response(
+        versions, _PageForVersionChecks, body=page, from_version="2000-01-01", version="2000-01-01"
+    )
+    assert result.body.items == [1]
 
 
 def test__migrate_request__with_parametrization_of_generic_of_its_version__should_migrate_it():

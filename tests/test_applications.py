@@ -414,6 +414,45 @@ def test__versioned_include_router__late_route_uses_dependency_overrides():
     assert response.json() == "new"
 
 
+def test__default_version__explicit_request_in_same_task__should_skip_unversioned_routes():
+    app = Cadwyn(versions=VersionBundle(Version("2000-01-01")), api_version_default_value="2000-01-01")
+
+    @app.get("/unversioned")
+    async def unversioned():
+        return "unversioned"
+
+    async def dispatch():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/unversioned")).json() == "unversioned"
+            response = await client.get("/unversioned", headers={"x-api-version": "2000-01-01"})
+            assert response.status_code == 404
+
+    asyncio.run(dispatch())
+
+
+def test__default_version__child_has_explicit_version__should_skip_its_unversioned_routes():
+    parent = Cadwyn(versions=VersionBundle(Version("2000-01-01")), api_version_default_value="2000-01-01")
+    child = Cadwyn(versions=VersionBundle(Version("2000-01-01")), api_version_parameter_name="child-version")
+
+    @child.get("/test")
+    async def unversioned():
+        return "unversioned"
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def versioned():
+        return "versioned"
+
+    child.generate_and_include_versioned_routers(router)
+    parent.mount("/child", child)
+    with TestClient(parent) as client:
+        assert client.get("/child/test", headers={"child-version": "2000-01-01"}).json() == "versioned"
+        response = client.get("/child/test")
+        assert response.json() == "unversioned"
+        assert response.headers["x-api-version"] == "2000-01-01"
+
+
 def test__default_version__unversioned_included_route_added_late_still_has_priority():
     app = Cadwyn(
         versions=VersionBundle(HeadVersion(), Version("2022-11-16")),

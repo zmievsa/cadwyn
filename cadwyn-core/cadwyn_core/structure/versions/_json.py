@@ -321,7 +321,7 @@ def _normalize_core_schema(value: Any, refs: dict[str, int]) -> Any:
             if key in ("ref", "schema_ref") and isinstance(item, str)
             else _normalize_core_schema(item, refs)
             for key, item in value.items()
-            if key != "metadata"
+            if key != "metadata" or not isinstance(value.get("type"), str)
         }
     # Containers stay hashable, so that they can be the keys of dicts (e.g. of defaults), and keep their types
     if isinstance(value, (list, tuple)):

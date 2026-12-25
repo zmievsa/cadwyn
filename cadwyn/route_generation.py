@@ -1,4 +1,3 @@
-import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy, deepcopy
@@ -50,6 +49,7 @@ from cadwyn_core.structure.endpoints import (
 from cadwyn_core.structure.versions import VersionChange
 from cadwyn_core.structure.versions._common import _DELETED_ROUTE_TAG
 from cadwyn_core.structure.versions._migration_targets import _get_request_body_target, _get_schema_migration_target
+from cadwyn_core.structure.versions._migrations import _PathMigrations
 
 if TYPE_CHECKING:
     from fastapi.dependencies.models import Dependant
@@ -375,7 +375,7 @@ class _EndpointTransformer(Generic[_R, _WR]):
             ]:
                 for by_path_converter in by_path_converters:
                     self._attach_routes_by_path_converter(
-                        head_router, path_to_route_methods_mapping, version_change, by_path_converter
+                        router, head_router, path_to_route_methods_mapping, version_change, by_path_converter
                     )
 
             for by_schema_converters in version_change.alter_request_by_schema_instructions.values():
@@ -410,23 +410,14 @@ class _EndpointTransformer(Generic[_R, _WR]):
 
     def _attach_routes_by_path_converter(
         self,
+        router: APIRouter,
         head_router: APIRouter,
         path_to_route_methods_mapping: dict[_RoutePath, dict[_RouteMethod, set[_RouteId]]],
         version_change: type[VersionChange],
         by_path_converter: Union[_AlterResponseByPathInstruction, _AlterRequestByPathInstruction],
     ):
-        missing_methods = set()
-        for method in by_path_converter.methods:
-            if method in path_to_route_methods_mapping[by_path_converter.path]:
-                for route_index in path_to_route_methods_mapping[by_path_converter.path][method]:
-                    route = head_router.routes[route_index]
-                    if isinstance(by_path_converter, _AlterResponseByPathInstruction):
-                        version_change._route_to_response_migration_mapping[id(route)].append(by_path_converter)
-                    else:
-                        version_change._route_to_request_migration_mapping[id(route)].append(by_path_converter)
-            else:
-                missing_methods.add(method)
-
+        routes_by_method = path_to_route_methods_mapping[by_path_converter.path]
+        missing_methods = by_path_converter.methods - routes_by_method.keys()
         if missing_methods:
             raise RouteByPathConverterDoesNotApplyToAnythingError(
                 f"{by_path_converter.repr_name} "
@@ -437,6 +428,18 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 "all path variables and have a name that was used in the version that this "
                 "VersionChange resides in)"
             )
+
+        # One APIRoute can serve multiple methods. Attach each declaration only once.
+        for index in {index for method in by_path_converter.methods for index in routes_by_method[method]}:
+            route = cast("APIRoute", router.routes[index])
+            mappings: dict[type[VersionChange], _PathMigrations] = vars(head_router.routes[index]).setdefault(
+                "_cadwyn_path_migrations", {}
+            )
+            paths = mappings.setdefault(version_change, _PathMigrations(_route_methods(route)))
+            if isinstance(by_path_converter, _AlterResponseByPathInstruction):
+                paths.responses.append(by_path_converter)
+            else:
+                paths.requests.append(by_path_converter)
 
     def _extract_all_routes_identifiers_for_route_to_converter_matching(
         self, router: APIRouter, head_router: APIRouter
@@ -646,18 +649,13 @@ def _apply_endpoint_had_instruction(
                     " and can be removed.",
                 )
             if attr_name == "path":
-                if isinstance(original_route, APIWebSocketRoute):
-                    original_path_params = set(original_route.param_convertors)
-                    new_path_params = set(compile_path(attr)[2])
-                    if api_version_location == "path":
-                        parameter_name = api_version_parameter_name.replace("-", "_")
-                        original_path_params.discard(parameter_name)
-                        new_path_params.discard(parameter_name)
-                else:
-                    original_path_params = {p.alias for p in original_route.dependant.path_params}
-                    new_path_params = set(re.findall(r"{(.*?)}", attr))
-                    if api_version_location == "path":
-                        new_path_params.discard(api_version_parameter_name)
+                original_path_params = set(original_route.param_convertors)
+                path_regex, path_format, param_convertors = compile_path(attr)
+                new_path_params = set(param_convertors)
+                if api_version_location == "path":
+                    parameter_name = api_version_parameter_name.replace("-", "_")
+                    original_path_params.discard(parameter_name)
+                    new_path_params.discard(parameter_name)
                 if new_path_params != original_path_params:
                     raise RouterPathParamsModifiedError(
                         f'When altering the path of "{list(_route_methods(original_route))} {original_route.path}" '
@@ -668,12 +666,11 @@ def _apply_endpoint_had_instruction(
                         "not a breaking change. If you really need to change the path params, you should create a "
                         "new route with the new path params and delete the old one.",
                     )
+                # FastAPI 0.168.5+ matches and documents included routes by these.
+                original_route.path_regex = path_regex
+                original_route.path_format = path_format
+                original_route.param_convertors = param_convertors
             setattr(original_route, attr_name, attr)
-            if attr_name == "path":
-                # FastAPI 0.168.5+ matches and documents included routes by these instead of compiling the path again
-                original_route.path_regex, original_route.path_format, original_route.param_convertors = compile_path(
-                    attr
-                )
 
 
 def _get_routes(

@@ -370,7 +370,40 @@ def test__endpoint_had_another_path_variable(
         )
 
 
-def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise():
+def test__endpoint_had__typed_path_param_used_by_dependency__should_keep_the_param(
+    router: VersionedAPIRouter, create_versioned_clients: CreateVersionedClients
+):
+    def get_id(item_id: int):
+        return item_id
+
+    @router.get("/new/{item_id:int}")
+    async def get_item(value: Annotated[int, Depends(get_id)]):
+        return value
+
+    clients = create_versioned_clients(
+        version_change(endpoint("/new/{item_id:int}", ["GET"]).had(path="/old/{item_id:int}"))
+    )
+    assert clients["2000-01-01"].get("/old/7").json() == 7
+    assert clients["2000-01-01"].get("/old/not-an-int").status_code == 404
+
+
+def test__endpoint_had__removing_dependency_path_param__should_raise_at_startup(
+    router: VersionedAPIRouter, create_versioned_app: CreateVersionedApp
+):
+    def get_id(item_id: int):
+        return item_id
+
+    @router.get("/new/{item_id}")
+    async def get_item(value: Annotated[int, Depends(get_id)]):
+        return value
+
+    assert client(router).get("/new/7").json() == 7
+    with pytest.raises(RouterPathParamsModifiedError):
+        create_versioned_app(version_change(endpoint("/new/{item_id}", ["GET"]).had(path="/old")))
+
+
+@pytest.mark.parametrize("parameter", ["api_version", "api-version"])
+def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise(parameter: str):
     app_router = VersionedAPIRouter(prefix="/{api_version}")
     sub_router = VersionedAPIRouter()
 
@@ -388,7 +421,7 @@ def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise
     cadwyn_app = Cadwyn(
         versions=versions,
         api_version_location="path",
-        api_version_parameter_name="api_version",
+        api_version_parameter_name=parameter,
         api_version_format="string",
     )
     cadwyn_app.generate_and_include_versioned_routers(app_router)

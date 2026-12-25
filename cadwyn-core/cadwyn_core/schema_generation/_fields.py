@@ -318,11 +318,16 @@ def _wrap_validator(
     func: "DecoratedType[object]",
     is_pydantic_v1_style_validator: Any,
     decorator_info: _decorators.DecoratorInfo,
+    *,
+    model: Union[type[BaseModel], None] = None,
 ):
-    # This is only for pydantic v1 style validators
-    func = fully_unwrap_decorator(func, is_pydantic_v1_style_validator)
+    # Only v1 validators need their compatibility shim removed. A partial carries user arguments.
+    if is_pydantic_v1_style_validator:
+        func = fully_unwrap_decorator(func, is_pydantic_v1_style_validator)
+    else:
+        func = _decorators.unwrap_wrapped_function(func, unwrap_partial=False)
     is_classmethod = False
-    if inspect.ismethod(func):
+    if inspect.ismethod(func) and (model is None or func.__self__ is model):
         is_classmethod = True
         func = func.__func__
     kwargs = dataclasses.asdict(decorator_info)

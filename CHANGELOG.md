@@ -37,6 +37,24 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ### Fixed
 
+- Each path migration runs once for the matching HTTP method, including on routes with several methods. Retrying route generation no longer carries over migrations from discarded routes. Listing a schema twice in one migration also runs it only once.
+
+- Explicit versions no longer inherit the default routing of a previous request or a parent app. A mounted app serving an unversioned request no longer breaks the parent’s version header. `VersionChangeWithSideEffects.is_applied` follows the declared order of versions such as `v10` and `v9`.
+
+- Path renames recognize typed parameters, parameters used by dependencies, and version parameters with hyphens in their configured names. Removing a dependency's path parameter now fails at startup.
+
+- Request migrations preserve repeated headers and Latin-1 bytes. Fields named `metadata`, `default`, `expected`, or `type` no longer cause `Json` values to change type ([#677](https://github.com/zmievsa/cadwyn/issues/677), [#679](https://github.com/zmievsa/cadwyn/issues/679)). Schema-like data in field metadata no longer breaks requests.
+
+- When restoring validation aliases, Cadwyn respects an empty serialization alias and lets Pydantic reject cyclic data created by a migration.
+
+- Binary responses and memory views survive response migrations. JSON strings stay quoted when the content type includes a charset. Assigning `None` to the body of a returned `Response` replaces it with JSON null for `application/json` and clears it for other media types.
+
+- Generated models preserve partial validator arguments and class methods bound to another class. Models and enums with the same short name in a module can have independent instructions.
+
+- `migrate_request()` and `migrate_response()` recognize generated generic specializations from their own version and check the versions of model objects used as dictionary keys.
+
+- Cadwyn attempts to close all uploaded files even when a close fails, then raises the first error.
+
 - With FastAPI 0.168.5, routes whose path was changed with `endpoint(...).had(path=...)` were served and documented at their HEAD path in older versions. They're now at the path from the version change again.
 
 - Cadwyn no longer keeps an app alive for the rest of the process if a request body model of the app has a lazy field, such as `Iterable[int]`, and its endpoint refers to the app. This is a case that the fix of [#706](https://github.com/zmievsa/cadwyn/issues/706) left out.

@@ -207,7 +207,9 @@ def _wrap_pydantic_model(
         if decorator_wrapper.cls_var_name not in model.__dict__:
             continue
 
-        wrapped_validator = _wrap_validator(decorator_wrapper.func, decorator_wrapper.shim, decorator_wrapper.info)
+        wrapped_validator = _wrap_validator(
+            decorator_wrapper.func, decorator_wrapper.shim, decorator_wrapper.info, model=model
+        )
         validators[decorator_wrapper.cls_var_name] = wrapped_validator
 
     annotations = _get_model_annotations(model, redefined_fields=redefined_fields)
@@ -424,7 +426,13 @@ class _PydanticModelWrapper(Generic[_T_PYDANTIC_MODEL]):
         for name, validator in self.validators.items():
             if validator.is_deleted:
                 continue
-            func = classmethod(validator.func) if validator.is_classmethod else validator.func
+            if validator.is_classmethod:
+                func = classmethod(validator.func)
+            elif inspect.ismethod(validator.func):
+                # Keep the binding to the external class when Pydantic reads the descriptor.
+                func = staticmethod(validator.func)
+            else:
+                func = validator.func
             if isinstance(validator, _PerFieldValidatorWrapper):
                 per_field_validators[name] = validator.decorator(*validator.fields, **validator.kwargs)(func)
             else:

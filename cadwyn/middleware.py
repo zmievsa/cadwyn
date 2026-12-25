@@ -204,19 +204,25 @@ class VersionPickingMiddleware(BaseHTTPMiddleware):
         # we use this header for routing so the user will simply get a 404 if the header is invalid.
         api_version = self._api_version_manager.get(request)
 
-        if api_version is None:
+        use_default = api_version is None
+        if use_default:
             if isinstance(self.api_version_default_value, str | None):
                 api_version = self.api_version_default_value
             else:
                 api_version = await self.api_version_default_value(request)
-            DEFAULT_API_VERSION_VAR.set(api_version)
 
         self.api_version_var.set(api_version)
-        response = await call_next(request)
+        token = DEFAULT_API_VERSION_VAR.set(api_version if use_default else None)
+        try:
+            response = await call_next(request)
+        finally:
+            DEFAULT_API_VERSION_VAR.reset(token)
 
         if api_version is not None:
             # We return it because we will be returning the **matched** version, not the requested one.
             # In date-based versioning with waterfalling, it makes sense.
-            response.headers[self.api_version_parameter_name] = request.scope.get("cadwyn.api_version", api_version)
+            # A mounted app handling an unversioned request may have reset the shared scope entry to None.
+            matched = request.scope.get("cadwyn.api_version")
+            response.headers[self.api_version_parameter_name] = api_version if matched is None else matched
 
         return response

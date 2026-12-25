@@ -220,17 +220,25 @@ class _UploadsToClose:
     async def close(self) -> None:
         # Background tasks and streams have finished by now, so nothing reads the uploads anymore. If FastAPI closes
         # its uploads after us, closing them again does nothing
+        first_error = None
         for upload in self._uploads.values():
             if getattr(upload.file, "closed", False):
                 continue
-            with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True) as scope:
-                await upload.close()
+            try:
+                with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True) as scope:
+                    await upload.close()
+            except Exception as exc:  # noqa: BLE001 # Finish cleanup before propagating the first failure.
+                if first_error is None:
+                    first_error = exc
+                continue
             if scope.cancelled_caught:
                 _logger.warning(
                     "Cadwyn couldn't close the upload %r within %s seconds after the request, so it may stay open",
                     upload.filename,
                     _UPLOAD_CLOSE_TIMEOUT_SECONDS,
                 )
+        if first_error is not None:
+            raise first_error
 
 
 def _get_uploads_to_close(request: FastapiRequest) -> _UploadsToClose:

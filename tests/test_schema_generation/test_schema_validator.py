@@ -222,6 +222,30 @@ def test__validator_didnt_exist__assigned_helper_named_like_another_validator__s
         schemas["2001-01-01"][Model](a=-1, b=0)
 
 
+def test__generated_validators__external_classmethod_and_partials__should_keep_bindings(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    class Normalizer:
+        @classmethod
+        def normalize(cls, value: str):
+            return f"{value}:{cls.__name__}"
+
+    def suffix(value: str, *, ending: str = "!"):
+        return value + ending
+
+    class Input(BaseModel):
+        x: str
+        y: str
+        z: str
+        normalize = field_validator("x")(staticmethod(Normalizer.normalize))
+        check_y = field_validator("y")(partial(suffix, ending="?"))
+        check_z = field_validator("z")(staticmethod(partial(suffix, ending=".")))
+
+    expected = Input(x="x", y="y", z="z").model_dump()
+    for generator in create_runtime_schemas(version_change()).values():
+        assert generator[Input](x="x", y="y", z="z").model_dump() == expected
+
+
 @pytest.mark.parametrize("wrapper", ["partial", "wraps"])
 def test__validator_didnt_exist__wrapper_of_another_validators_function__should_remove_only_the_wrapper(
     create_runtime_schemas: CreateRuntimeSchemas, wrapper: str

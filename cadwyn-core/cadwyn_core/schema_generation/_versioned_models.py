@@ -173,7 +173,7 @@ def migrate_request(
             version,
             body_target,
             _no_union_member,
-            head_route=None,
+            route_method=None,
             uploads=None,
             changes=_get_changes_that_can_migrate_request(versions, body_target, head_route=None),
             to_version=to_version,
@@ -333,7 +333,7 @@ def _run_response_migrations(
         versions,
         response_info,
         current_version=version,
-        head_route=None,
+        route_method=None,
         response_target=response_target,
         changes=_get_changes_that_can_migrate_response(versions, response_target, head_route=None),
         from_version=from_version,
@@ -390,7 +390,8 @@ def _is_of_version(cls: type[BaseModel], generator: Union[SchemaGenerator, None]
     A model of a version is its copy of a model, or the model itself if the version shares it with HEAD, or
     a subclass or a parametrization of one of them.
     """
-    origin = cls.__pydantic_generic_metadata__["origin"] or cls
+    # generator[Page[int]] has its own marker, whereas generator[Page][int] inherits one from its origin.
+    origin = cls if "__cadwyn_original_model__" in vars(cls) else cls.__pydantic_generic_metadata__["origin"] or cls
     head_model = getattr(origin, "__cadwyn_original_model__", None)
     if generator is None:
         return head_model is None
@@ -433,6 +434,7 @@ def _iter_model_objects(data: Any) -> "collections.abc.Iterator[BaseModel]":
             if value.__pydantic_extra__:
                 stack.extend(dict.values(value.__pydantic_extra__))
         elif isinstance(value, dict):
+            stack.extend(dict.keys(value))
             stack.extend(dict.values(value))
         elif isinstance(value, list):
             stack.extend(list.__iter__(value))
@@ -549,8 +551,8 @@ def _get_models_with_instructions(version: "Union[Version, HeadVersion]") -> "fr
 
 def _create_model_bundle(versions: "VersionBundle"):
     return _ModelBundle(
-        enums={enum: _EnumWrapper(enum) for enum in versions.versioned_enums.values()},
-        schemas={schema: _wrap_pydantic_model(schema) for schema in versions.versioned_schemas.values()},
+        enums={enum: _EnumWrapper(enum) for enum in versions._versioned_enums},
+        schemas={schema: _wrap_pydantic_model(schema) for schema in versions._versioned_schemas},
         models_with_config_instructions=frozenset(
             instruction.schema
             for version in versions._all_versions

@@ -33,6 +33,7 @@ from ._core_schema import (
     _CORE_SCHEMA_DEFINITIONS,
     _CORE_SCHEMA_ERRORS,
     _do_compiled_aliases_match,
+    _get_dumped_key,
     _get_model_inner_core_schema,
     _get_validation_paths,
     _get_validation_settings,
@@ -149,12 +150,12 @@ def _dumps_like(cls: type, model: type[BaseModel]) -> bool:
     # The keys that the fields of the model are dumped to or validated from
     model_keys: set[Union[str, int]] = {cf.alias or name for name, cf in model.model_computed_fields.items()}
     for name, field in model.model_fields.items():
-        model_keys.add(field.serialization_alias or name)
+        model_keys.add(_get_dumped_key(name, field))
         model_keys.update(path[0] for path in _get_validation_paths(model, name, field))
     for name, field in cls.model_fields.items():
         model_field = model.model_fields.get(name)
         if model_field is None:
-            if (field.serialization_alias or name) in model_keys:
+            if _get_dumped_key(name, field) in model_keys:
                 return False
         elif not _is_field_dumped_like(cls, field, model, model_field, name):
             return False
@@ -335,6 +336,7 @@ def _restore_data(spec: _RestorerSpec, data: Any) -> Any:
     # Each frame is [spec, data, children to restore, restored copy of data or None, key of the child being restored,
     # whether the head validates the data of the frame]. It doesn't validate what's under a dumped key.
     stack: list[list[Any]] = [[spec, data, _iter_children_to_restore(spec, data), None, None, True]]
+    active = {(id(spec), id(data))}
     while True:
         frame = stack[-1]
         child = next(frame[2], None)
@@ -344,6 +346,11 @@ def _restore_data(spec: _RestorerSpec, data: Any) -> Any:
                 frame[0][0] != "model" or _is_nested_key_validated(_get_restore_plan(frame[0][1]), key, frame[1])
             )
             if _get_spec_height(child_spec) is None:
+                pair = (id(child_spec), id(child_data))
+                if pair in active:
+                    # Leave the back edge to Pydantic's recursion guard.
+                    continue
+                active.add(pair)
                 frame[4] = key
                 stack.append(
                     [
@@ -360,6 +367,7 @@ def _restore_data(spec: _RestorerSpec, data: Any) -> Any:
                 _set_restored_child(frame, key, child_data, restored_child)
             continue
         stack.pop()
+        active.remove((id(frame[0]), id(frame[1])))
         restored_data = _finish_restoring(frame)
         if not stack:
             return restored_data
@@ -614,7 +622,7 @@ def _get_other_validation_keys(
 ) -> dict[str, frozenset[Union[str, int]]]:
     other_validation_keys: dict[str, frozenset[Union[str, int]]] = {}
     for name, field in model.model_fields.items():
-        dumped_key = field.serialization_alias or name
+        dumped_key = _get_dumped_key(name, field)
         if dumped_key in nested_keys:
             keys = frozenset(path[0] for path in _get_validation_paths(model, name, field) if path[0] != dumped_key)
             if keys:
@@ -640,7 +648,7 @@ def _get_failing_keys(model: type[BaseModel], renames: tuple["_Rename", ...]) ->
     # We go by the field infos even for fields that the core schemas of their types give defaults to: such a field
     # wouldn't fail without its value, but it would silently get its default instead of the client's value
     required_dumped_keys = {
-        field.serialization_alias or name for name, field in model.model_fields.items() if field.is_required()
+        _get_dumped_key(name, field) for name, field in model.model_fields.items() if field.is_required()
     }
     return frozenset(dumped_key for dumped_key, *_ in renames if dumped_key in required_dumped_keys)
 
@@ -736,7 +744,7 @@ def _get_rename_candidates(model: type[BaseModel]) -> tuple[str, ...]:
         name
         for name, field in model.model_fields.items()
         for paths in [_get_validation_paths(model, name, field)]
-        if [field.serialization_alias or name] not in paths and any(len(path) == 1 for path in paths)
+        if [_get_dumped_key(name, field)] not in paths and any(len(path) == 1 for path in paths)
     )
 
 
@@ -765,7 +773,7 @@ def _get_renames_and_traversable_fields(
     ):
         return (), ()
     fields = {
-        name: (field.serialization_alias or name, _get_validation_paths(model, name, field))
+        name: (_get_dumped_key(name, field), _get_validation_paths(model, name, field))
         for name, field in model.model_fields.items()
     }
     dumped_key_owners: dict[str, set[object]] = defaultdict(set)

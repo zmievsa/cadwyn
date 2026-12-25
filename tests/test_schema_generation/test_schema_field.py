@@ -73,6 +73,51 @@ _T = TypeVar("_T")
 _U = TypeVar("_U")
 
 
+def test__model_generation__same_short_names__should_apply_instructions_to_each_class(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    class A:
+        class Item(BaseModel):
+            value: int
+
+        class Color(Enum):
+            red = 1
+
+    class B:
+        class Item(BaseModel):
+            value: int
+
+        class Color(Enum):
+            blue = 2
+
+    versions = create_runtime_schemas(
+        version_change(
+            schema(A.Item).field("value").had(name="a"),
+            schema(B.Item).field("value").had(name="b"),
+            enum(A.Color).had(green=3),
+            enum(B.Color).had(orange=4),
+        )
+    )
+    old = versions["2000-01-01"]
+    assert set(old[A.Item].model_fields) == {"a"}
+    assert set(old[B.Item].model_fields) == {"b"}
+    assert set(old[A.Color].__members__) == {"red", "green"}
+    assert set(old[B.Color].__members__) == {"blue", "orange"}
+
+
+def test__version_bundle__nested_classes__should_keep_their_display_paths():
+    class Item(BaseModel):
+        value: int
+
+    class Color(Enum):
+        red = 1
+
+    change = version_change(schema(Item).field("value").had(name="old"), enum(Color).had(blue=2))
+    versions = VersionBundle(Version("v2", change), Version("v1"))
+    assert versions.versioned_schemas == {f"{__name__}.Item": Item}
+    assert versions.versioned_enums == {f"{__name__}.Color": Color}
+
+
 class MyEnum(Enum):
     foo = auto()
     baz = auto()

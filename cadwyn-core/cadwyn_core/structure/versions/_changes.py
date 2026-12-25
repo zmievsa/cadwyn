@@ -37,7 +37,6 @@ from cadwyn_core.structure.schemas import AlterSchemaSubInstruction, SchemaHadIn
 
 if TYPE_CHECKING:
     from ._bundle import VersionBundle
-from ._common import _RouteId
 
 # ty requires staticmethod's type arguments, but runtime isinstance() requires the bare class.
 if TYPE_CHECKING:
@@ -81,8 +80,6 @@ class VersionChange:
     alter_response_by_schema_instructions: ClassVar[dict[type, list[_AlterResponseBySchemaInstruction]]] = Sentinel
     alter_response_by_path_instructions: ClassVar[dict[str, list[_AlterResponseByPathInstruction]]] = Sentinel
     _bound_version_bundle: "Union[VersionBundle, None]"
-    _route_to_request_migration_mapping: ClassVar[dict[_RouteId, list[_AlterRequestByPathInstruction]]] = Sentinel
-    _route_to_response_migration_mapping: ClassVar[dict[_RouteId, list[_AlterResponseByPathInstruction]]] = Sentinel
 
     def __init_subclass__(cls, _abstract: bool = False) -> None:
         super().__init_subclass__()
@@ -96,19 +93,17 @@ class VersionChange:
         cls._extract_body_instructions_into_correct_containers()
         cls._check_no_subclassing()
         cls._bound_version_bundle = None
-        cls._route_to_request_migration_mapping = defaultdict(list)
-        cls._route_to_response_migration_mapping = defaultdict(list)
 
     @classmethod
     def _extract_body_instructions_into_correct_containers(cls) -> None:
         for instruction in cls.__dict__.values():
             if isinstance(instruction, _AlterRequestBySchemaInstruction):
-                for schema in instruction.schemas:
+                for schema in dict.fromkeys(instruction.schemas):
                     cls.alter_request_by_schema_instructions[schema].append(instruction)
             elif isinstance(instruction, _AlterRequestByPathInstruction):
                 cls.alter_request_by_path_instructions[instruction.path].append(instruction)
             elif isinstance(instruction, _AlterResponseBySchemaInstruction):
-                for schema in instruction.schemas:
+                for schema in dict.fromkeys(instruction.schemas):
                     cls.alter_response_by_schema_instructions[schema].append(instruction)
             elif isinstance(instruction, _AlterResponseByPathInstruction):
                 cls.alter_response_by_path_instructions[instruction.path].append(instruction)
@@ -211,7 +206,12 @@ class VersionChangeWithSideEffects(VersionChange, _abstract=True):
         api_version = cls._bound_version_bundle.api_version_var.get()
         if api_version is None:
             return True
-        return cls._bound_version_bundle._version_changes_to_version_mapping[cls] <= api_version
+        bundle = cls._bound_version_bundle
+        introduced = bundle._version_changes_to_version_mapping[cls]
+        if api_version in bundle._version_values_set:
+            return bundle.version_values.index(introduced) >= bundle.version_values.index(api_version)
+        # A caller can set a date between declared versions.
+        return introduced <= api_version
 
 
 class Version:

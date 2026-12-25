@@ -8,6 +8,7 @@ from collections.abc import (
     Callable,  # Needed by runtime annotation introspection.
     Iterable,  # Needed by runtime annotation introspection.
 )
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +23,8 @@ from cadwyn_core.structure.common import VersionType
 from cadwyn_core.structure.data import (
     RequestInfo,
     ResponseInfo,
+    _AlterRequestByPathInstruction,
+    _AlterResponseByPathInstruction,
     _BaseAlterResponseInstruction,
 )
 
@@ -41,8 +44,34 @@ else:
     from cadwyn_core._stand_ins import APIRoute  # noqa: TC001 # For runtime annotation introspection
 
 
+# The request method and all the methods the route serves in the client's version.
+_RouteMethod: TypeAlias = tuple[str, set[str]]
+
+
+@dataclass(slots=True)
+class _PathMigrations:
+    # The methods in the version where the migrations were declared, before any further renames.
+    methods: set[str]
+    requests: list[_AlterRequestByPathInstruction] = field(default_factory=list)
+    responses: list[_AlterResponseByPathInstruction] = field(default_factory=list)
+
+    def matches(self, route_method: _RouteMethod, instruction_methods: set[str]) -> bool:
+        method, client_methods = route_method
+        if method in self.methods:
+            return method in instruction_methods
+        # had(methods=...) may have renamed a method while keeping others on the same route.
+        # If the older version only added methods, keep the previous route-wide behavior for them.
+        replaced = self.methods - client_methods
+        return not replaced or not replaced.isdisjoint(instruction_methods)
+
+
+def _path_migrations(route: "Union[APIRoute, None]") -> dict[type[VersionChange], _PathMigrations]:
+    # Each generation owns its HEAD routes. Storing their ids on VersionChange would outlive the routes.
+    return getattr(route, "_cadwyn_path_migrations", {})
+
+
 # Version changes with the positions of their versions in `VersionBundle.versions`
-_VersionedChanges: TypeAlias = tuple[tuple[int, type[VersionChange]], ...]
+_VersionedChanges: TypeAlias = tuple[tuple[int, type[VersionChange], Union[_PathMigrations, None]], ...]
 
 
 def _get_changes_that_can_migrate_request(
@@ -54,12 +83,13 @@ def _get_changes_that_can_migrate_request(
     depends on the request, so we keep the changes that have one for any member.
     """
     schemas = (*body_target.keys, *body_target.union_members)
+    paths = _path_migrations(head_route)
     return tuple(
-        (index, version_change)
+        (index, version_change, paths.get(version_change))
         for index, version in reversed(tuple(enumerate(versions.versions)))
         for version_change in version.changes
         if not version_change.alter_request_by_schema_instructions.keys().isdisjoint(schemas)
-        or (head_route is not None and id(head_route) in version_change._route_to_request_migration_mapping)
+        or (version_change in paths and paths[version_change].requests)
     )
 
 
@@ -68,12 +98,13 @@ def _get_changes_that_can_migrate_response(
 ) -> _VersionedChanges:
     """Do what `_get_changes_that_can_migrate_request` does for response migrations, but the newest change is first"""
     schemas = (*response_target.keys, *response_target.union_members)
+    paths = _path_migrations(head_route)
     return tuple(
-        (index, version_change)
+        (index, version_change, paths.get(version_change))
         for index, version in enumerate(versions.versions)
         for version_change in version.changes
         if not version_change.alter_response_by_schema_instructions.keys().isdisjoint(schemas)
-        or (head_route is not None and id(head_route) in version_change._route_to_response_migration_mapping)
+        or (version_change in paths and paths[version_change].responses)
     )
 
 
@@ -113,7 +144,7 @@ def _run_request_migrations(
     current_version: VersionType,
     body_target: "_SchemaMigrationTarget",
     get_body_union_member: "Callable[[], Union[type[BaseModel], None]]",
-    head_route: "Union[APIRoute, None]",
+    route_method: Union[_RouteMethod, None],
     uploads: "Union[_Uploads, None]",
     changes: _VersionedChanges,
     to_version: Union[VersionType, None] = None,
@@ -128,7 +159,7 @@ def _run_request_migrations(
     if start == end:
         return False
     has_run_migrations = False
-    for index, version_change in changes:
+    for index, version_change, paths in changes:
         if not start <= index < end:
             continue
         for instruction in _get_schema_migrations(
@@ -136,10 +167,11 @@ def _run_request_migrations(
         ):
             _run_request_migration(instruction, request_info, uploads)
             has_run_migrations = True
-        if head_route is not None and id(head_route) in version_change._route_to_request_migration_mapping:
-            for instruction in version_change._route_to_request_migration_mapping[id(head_route)]:
-                _run_request_migration(instruction, request_info, uploads)
-                has_run_migrations = True
+        if paths is not None and route_method is not None:
+            for instruction in paths.requests:
+                if paths.matches(route_method, instruction.methods):
+                    _run_request_migration(instruction, request_info, uploads)
+                    has_run_migrations = True
     return has_run_migrations
 
 
@@ -147,7 +179,7 @@ def _migrate_response(
     versions: "VersionBundle",
     response_info: ResponseInfo,
     current_version: VersionType,
-    head_route: "Union[APIRoute, None]",
+    route_method: Union[_RouteMethod, None],
     response_target: "_SchemaMigrationTarget",
     changes: _VersionedChanges,
     get_response_union_member: "Union[Callable[[], Union[type[BaseModel], None]], None]" = None,
@@ -159,12 +191,11 @@ def _migrate_response(
     """
     if get_response_union_member is None:
         get_response_union_member = _no_union_member
-    head_route_id = id(head_route)
     start = 0 if from_version is None else versions.version_values.index(from_version)
     end = versions.version_values.index(current_version)
     if start == end:
         return response_info
-    for index, version_change in changes:
+    for index, version_change, paths in changes:
         if not start <= index < end:
             continue
         migrations_to_apply: list[_BaseAlterResponseInstruction] = list(
@@ -176,8 +207,10 @@ def _migrate_response(
             )
         )
 
-        if head_route_id in version_change._route_to_response_migration_mapping:
-            migrations_to_apply.extend(version_change._route_to_response_migration_mapping[head_route_id])
+        if paths is not None and route_method is not None:
+            migrations_to_apply.extend(
+                migration for migration in paths.responses if paths.matches(route_method, migration.methods)
+            )
 
         for migration in migrations_to_apply:
             # Once a migration turns the response into an error, the older migrations that are written for its

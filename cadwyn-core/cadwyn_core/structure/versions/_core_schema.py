@@ -38,22 +38,29 @@ def _has_core_schema_of_types(schema: dict[str, Any], types: frozenset[str]) -> 
 
     It's found without recursion.
     """
+    return any(node.get("type") in types for node in _iter_validation_schemas(schema))
+
+
+def _iter_validation_schemas(schema: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Walk schema positions only. Field names, discriminator values, defaults and metadata are user data."""
     stack: list[Any] = [schema]
     seen: set[int] = set()
     while stack:
         node = stack.pop()
-        if isinstance(node, (dict, list, tuple)) and id(node) not in seen:
-            seen.add(id(node))
-            if not isinstance(node, dict):
-                stack.extend(node)
-            elif node.get("type") in types:
-                return True
-            elif node.get("type") == "definition-ref" and node.get("schema_ref") in _CORE_SCHEMA_DEFINITIONS:
-                stack.append(_CORE_SCHEMA_DEFINITIONS[node["schema_ref"]])
-            else:
-                # Defaults, literal values, and metadata are data, not schemas
-                stack.extend(value for key, value in node.items() if key not in ("default", "expected", "metadata"))
-    return False
+        if not isinstance(node, dict | list | tuple) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if not isinstance(node, dict):
+            stack.extend(node)
+            continue
+        yield node
+        if node.get("type") == "definition-ref" and node["schema_ref"] in _CORE_SCHEMA_DEFINITIONS:
+            stack.append(_CORE_SCHEMA_DEFINITIONS[node["schema_ref"]])
+        for key, child in node.items():
+            if key in ("fields", "choices") and isinstance(child, dict):
+                stack.extend(child.values())
+            elif key in ("schema", "fields", "choices", "steps", "definitions") or key.endswith("_schema"):
+                stack.append(child)
 
 
 def _get_unchanging_model_core_schema(model: type[BaseModel]) -> Union[dict[str, Any], None]:
