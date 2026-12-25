@@ -96,14 +96,6 @@ In Cadwyn, you use the HEAD version. This attribute allows you to describe how y
 
 This approach of *maintaining the present and describing the past* may seem counterintuitive at first, but after one or two attempts at versioning you will see how much sense it makes.
 
-Suppose you need to know what your code looked like two weeks ago. You would use `git checkout` or `git reset` to jump to an older commit because Git stores the latest version of your code (referred to as HEAD) and the diffs between it and each previous version as a chain of changes. Cadwyn works the same way: Cadwyn stores only the HEAD version and regenerates previous versions on demand using diffs.
-
-<details>
-  <summary>Note for curious readers</summary>
-
-  Git doesn't actually work this way internally. The description above is closer to how SVN works. It is just a simple metaphor to explain a concept.
-</details>
-
 ### Data migrations
 
 Consider a scenario where you rename the `creation_date` field to `created_at`. You have updated your schemas, but clients using previous versions of the API will continue to send requests containing `creation_date` instead of `created_at`. How do you handle this? Well, in Cadwyn your business logic never receives requests from the previous versions. Instead, it receives only the requests of the HEAD version. So whenever you define a version change that renames a field, you also need to specify how to convert the request body from the previous version to the new one. For example:

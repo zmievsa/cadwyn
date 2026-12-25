@@ -927,10 +927,6 @@ Versions 3.x.x are still supported in terms of bug and security fixes but all th
 
 - Error message for changing path params of an endpoint in an incompatible manner which listed methods instead of path params
 
-### Changed
-
-- Deprecated `cadwyn generate-code-for-versioned-packages` and added `cadwyn codegen` instead. It doesn't require `template_package` argument anymore and does not have the `ignore_coverage_for_latest_aliases` argument as we plan to remove this feature in the future. So it only requires `version_bundle`.
-
 ## [3.7.0]
 
 ### Changed
@@ -969,8 +965,6 @@ Versions 3.x.x are still supported in terms of bug and security fixes but all th
 
 - Add `cadwyn.VersionBundle.migrate_response_body` that allows us to migrate response bodies outside of routing and FastAPI
 - `latest_schemas_package` argument to `cadwyn.VersionBundle` to support the migration above
-
-### Removed
 
 ### Changed
 
@@ -1097,10 +1091,6 @@ Versions 3.x.x are still supported in terms of bug and security fixes but all th
 ### Fixed
 
 - If a user returned a FastAPI/Starlette `Response` with an empty body, we still tried to serialize it which caused an invalid response body
-
-## [Unreleased]
-
-## [8.1.0]
 
 ## [3.0.0]
 

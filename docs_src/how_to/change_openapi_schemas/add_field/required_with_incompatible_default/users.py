@@ -15,7 +15,6 @@ class UserCreateRequest(BaseUser):
 
 class UserResource(BaseUser):
     id: uuid.UUID
-    phone: str | None = None
 
 
 database_parody: dict[uuid.UUID, UserResource] = {}

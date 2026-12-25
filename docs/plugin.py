@@ -8,10 +8,6 @@ PROJECT_ROOT = DOCS_DIR.parent
 
 def on_pre_build(config: Config) -> None:
     """Before the build starts"""
-    add_changelog()
-
-
-def add_changelog() -> None:
     changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     new_file = DOCS_DIR / "home" / "CHANGELOG.md"
 

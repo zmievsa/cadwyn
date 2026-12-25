@@ -144,26 +144,18 @@ skip_empty = true
 exclude_lines = [
     "pragma: no cover",
     "assert_never\\(",
-    "if self.debug:",
-    "if settings.DEBUG",
-    "raise AssertionError",
     "raise NotImplementedError",
     "if False:",
-    "assert_never",
     "if 0:",
-    "class .*\\bProtocol\\):",
     "if __name__ == .__main__.:",
     "if TYPE_CHECKING:",
-    "@(abc\\.)?abstractmethod",
     "@(typing\\.)?overload",
-    "__rich_repr__",
     "__repr__",
     "def .+: \\.\\.\\.",
 ]
 omit = [
     "./docs/plugin.py",
     "./site/plugin.py",
-    "scripts/*.py",
     # Modules that tests write to their temporary directories
     "*/pytest-of-*/*",
 ]

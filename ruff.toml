@@ -1,7 +1,6 @@
 target-version = "py311"
 line-length = 120
 extend-exclude = [
-    "scripts/*.py",
     "**/*.md", # Ruff 0.16 formats Markdown by default; Markdown remains owned by the documentation toolchain
 ]
 
@@ -56,9 +55,6 @@ select = [
     "FIX001",  # Line contains FIXME
     "FIX003",  # Line contains XXX
     "FIX004",  # Line contains HACK
-    "G010",    # Logging statement uses warn instead of warning
-    "G201",    # Logging .exception(...) should be used instead of .error(..., exc_info=True)
-    "G202",    # Logging statement has redundant exc_info
     "INP",     # flake8-no-pep420
     "PIE",     # flake8-pie
     "T20",     # flake8-print
@@ -84,7 +80,7 @@ select = [
     "PERF",    # Perflint
     "RUF",     # ruff-specific rules
     "DTZ",     # flake8-datetimez
-    "FURB",    # Refurb # TODO: Try integrating this one back but ignore some of the rules
+    "FURB",    # Refurb
     "FURB131", # Prefer clear over deleting a full slice
     "FURB142", # Avoid repeated set method calls in a loop
     "FURB145", # Prefer the copy method over slicing
@@ -153,8 +149,6 @@ ignore = [
     "E111",   # Checks for indentation with a non-multiple of 4 spaces
     "E114",   # Checks for indentation of comments with a non-multiple of 4 spaces
     "E117",   # Checks for over-indented code
-    "A",      # flake8-builtins
-    "EM",     # flake8-errmsg
     "D100",   # Missing docstring in public module
     "D101",   # Missing docstring in public class
     "D102",   # Missing docstring in public method
@@ -180,8 +174,6 @@ ignore = [
     # Framework-specific
 
     "PL",  # pylint
-    "TD",  # flake8-todos
-    "DOC", # pydocstyle
 
     ### The other rules ###
     "D203",   # 1 blank line required before class docstring

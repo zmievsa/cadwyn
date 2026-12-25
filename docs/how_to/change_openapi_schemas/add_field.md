@@ -43,21 +43,20 @@ Let's say that we want to add a required field `phone` to our users. However, ol
 
 So we will make `phone` nullable in HEAD, then make it required in `latest`, and then make it nullable again in older versions, thus making it possible to convert all of our requests to HEAD.
 
-1. Add `phone` field of type `str | None` with a `default=None` to `users.BaseUser`
-2. Add `phone` field of type `str | None` with a `default=None` to `users.UserResource` because all users created with older versions of our API won't have phone numbers.
-3. Add the following migration to `versions.v2001_01_01` which will make sure that `phone` is not nullable in 2001_01_01:
+1. Add `phone` field of type `str | None` with a `default=None` to `users.BaseUser` (which `users.UserResource` inherits, because all users created with older versions of our API won't have phone numbers).
+2. Add the following migration to `versions.v2001_01_01` which will make sure that `phone` is not nullable in 2001_01_01:
 
     ```python
     {!> ./docs_src/how_to/change_openapi_schemas/add_field/required_with_incompatible_default/versions/v2001_01_01.py [ln:2-14] !}
     ```
 
-4. Add the following version change to `versions.v2001_01_01` (right under the version change above) which will make sure that `phone` is nullable in 2000_01_01:
+3. Add the following version change to `versions.v2001_01_01` (right under the version change above) which will make sure that `phone` is nullable in 2000_01_01:
 
     ```python
     {!> ./docs_src/how_to/change_openapi_schemas/add_field/required_with_incompatible_default/versions/v2001_01_01.py [ln:17-26] !}
     ```
 
-5. Add both migrations into our VersionBundle:
+4. Add both migrations into our VersionBundle:
 
     ```python
     {!> ./docs_src/how_to/change_openapi_schemas/add_field/required_with_incompatible_default/versions/__init__.py !}

@@ -38,15 +38,7 @@ Now your users will have their API integration broken. To prevent that, introduc
 
 Stripe has come up [with a solution](https://stripe.com/blog/api-versioning): to have one HEAD app version whose responses get migrated to older versions and to describe changes between these versions using migrations. This approach allows Stripe to keep versions for **years** without dropping them. Obviously, each breaking change still hurts and each version still makes the system more complex and expensive, but their approach gives you a chance to minimize this complexity. Additionally, it allows you to backport features and bugfixes to older versions. However, you will also be backporting bugs, which is a sad consequence of eliminating duplication.
 
-Assume you need to know what your code looked like two weeks ago. You may use `git checkout` or `git reset` with an older commit because `git` stores the latest version of your code (which is also called HEAD) and the differences between it and each previous version as a chain of changes. This is exactly how Stripe's approach works. They store the latest version and use the diffs to regenerate the older versions.
-
 Cadwyn is built upon this approach, so let's continue with the tutorial and combine the two versions that were created using versioning.
-
-<details>
-  <summary>Note to curious readers</summary>
-
-  Git doesn't actually work this way internally. The description above is closer to how SVN works. It's a simplistic metaphor to explain a concept.
-</details>
 
 ## Step 2: Describing how to revert the breaking change
 
