@@ -646,9 +646,10 @@ def _apply_endpoint_had_instruction(
                     " and can be removed.",
                 )
             if attr_name == "path":
+                path_parts = compile_path(attr)
                 if isinstance(original_route, APIWebSocketRoute):
                     original_path_params = set(original_route.param_convertors)
-                    new_path_params = set(compile_path(attr)[2])
+                    new_path_params = set(path_parts[2])
                     if api_version_location == "path":
                         parameter_name = api_version_parameter_name.replace("-", "_")
                         original_path_params.discard(parameter_name)
@@ -668,6 +669,9 @@ def _apply_endpoint_had_instruction(
                         "not a breaking change. If you really need to change the path params, you should create a "
                         "new route with the new path params and delete the old one.",
                     )
+                if isinstance(original_route, APIRoute):
+                    # FastAPI 0.168.5+ reuses the compiled path when including a route without a prefix.
+                    original_route.path_regex, original_route.path_format, original_route.param_convertors = path_parts
             setattr(original_route, attr_name, attr)
 
 
