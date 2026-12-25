@@ -298,6 +298,7 @@ def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -
             return None
         fields: list[tuple[str, str, _InputPlan]] = []
         keys_of_fields: dict[str, frozenset[Union[str, int]]] = {}
+        needs_key_check = False
         for name, field in model.model_fields.items():
             paths = _get_validation_paths(model, name, field)
             dumped_key = field.serialization_alias or name
@@ -309,11 +310,15 @@ def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -
             else:
                 return None
             keys_of_fields[name] = frozenset(path[0] for path in paths)
+            # Plain field names are already unique. Only compare each key with every other field if a field
+            # can read or write a different key, or if a name has custom equality.
+            if type(name) is not str or key is not name or any(path[0] is not name for path in paths):
+                needs_key_check = True
             plan = _get_input_plan(field_schemas[name]["schema"], head_field_schemas[name]["schema"])
             fields.append((name, key, plan))
     except _CORE_SCHEMA_ERRORS:  # pragma: no cover # FastAPI and Pydantic don't build such schemas
         return None
-    if any(
+    if needs_key_check and any(
         key in other_keys
         for name, key, _ in fields
         for other_name, other_keys in keys_of_fields.items()

@@ -23,6 +23,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - `migrate_request()`, `migrate_response()`, and `migrate_response_body()` find the migrations to run faster in apps with many version changes. Checking which version large bodies belong to also takes less time.
 
+- The first request with a list of models with many fields and no aliases takes less time because Cadwyn skips checking every field name against every other one.
+
 - `import cadwyn` no longer imports `pydantic_settings`. `cadwyn.schema_generation` no longer has the name `BaseSettings`, which it had by accident; import it from `pydantic_settings` instead.
 
 - The test suite builds fewer apps for request parsing checks and starts fewer Python processes for import checks.
