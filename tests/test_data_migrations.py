@@ -11240,6 +11240,11 @@ async def _raw_json_any_body_endpoint(body: Annotated[Json[Any], Body()]):
         ),
         pytest.param(_raw_json_body_endpoint, {"json": '{"a": 1}'}, id="raw_body"),
         pytest.param(
+            _raw_json_body_endpoint,
+            {"json": json.dumps({"\n": [1, True, None], "\\n": 2, "\x00": 3, "\\u0000": 4})},
+            id="distinct_escaped_keys",
+        ),
+        pytest.param(
             _json_models_body_endpoint,
             {
                 "json": {
@@ -12587,6 +12592,7 @@ _self_referencing_list.append(_self_referencing_list)
         ),
         # Walking it must not hang
         pytest.param(Any, "[]", _self_referencing_list, id="self_referencing_value"),
+        pytest.param(Any, "[]", [float("-nan")], id="negative_nan_in_any"),
         # JSON can't have lone surrogates, so encoding fails
         pytest.param(Any, "[]", ["\ud800"], id="lone_surrogate"),
         pytest.param(dict[str, int], '{"a": 1}', {"\ud800": 1}, id="key_with_lone_surrogate"),

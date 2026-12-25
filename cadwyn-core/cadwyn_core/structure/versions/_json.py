@@ -765,6 +765,8 @@ def _is_json_value(value: Any) -> bool:
             if id(item) in seen:
                 return False
             seen.add(id(item))
+        elif item is None or (t := type(item)) is str or t is int or t is bool or (t is float and not _is_nan(item)):
+            continue
         if type(item) is dict:
             if any(type(key) is not str for key in item):
                 return False
@@ -797,6 +799,13 @@ def _are_json_keys(keys_check: _JsonValuesPlan, value: dict[Any, Any]) -> bool:
     # Keys that the schema doesn't type must be strings, which stay the keys that they are
     if keys_check[0] == "any":
         return all(type(key) is str for key in value)
+    # A typed mapping has a single key type. Distinct ASCII strings always have distinct JSON encodings.
+    if (
+        keys_check[0] == "leaf"
+        and next(iter(keys_check[1])) is str
+        and all(type(key) is str and key.isascii() for key in value)
+    ):
+        return True
     if not all(_passes_json_value_check(keys_check, key) for key in value):
         return False
     try:
