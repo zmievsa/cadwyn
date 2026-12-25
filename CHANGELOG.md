@@ -17,6 +17,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - Cadwyn passes on a `JSONResponse` with an object or an array as it is if no migrations can run for it, instead of decoding and encoding its body, which took most of the time for large bodies. If the content has keys that are the same in JSON, such as `{1: "a", "1": "b"}`, clients now get both keys, as with FastAPI, instead of only the last one.
 
+- Responses that are dicts or lists of dicts take less time to prepare for migrations, and apps with many routes and versions start slightly faster.
+
 - `import cadwyn` no longer imports `pydantic_settings`. `cadwyn.schema_generation` no longer has the name `BaseSettings`, which it had by accident; import it from `pydantic_settings` instead.
 
 - The test suite builds fewer apps for request parsing checks and starts fewer Python processes for import checks.
@@ -26,6 +28,10 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 - For contributors, `make check` runs up to two tox environments at once. Use `make check TOX_PARALLEL=auto` for the previous behavior. The Makefile uses the project's prek and tox, so `make install` no longer installs global tools. The checks install fewer dependencies and start fewer Python processes.
 
 ### Fixed
+
+- With FastAPI 0.168.5, routes whose path was changed with `endpoint(...).had(path=...)` were served and documented at their HEAD path in older versions. They're now at the path from the version change again.
+
+- Cadwyn no longer keeps an app alive for the rest of the process if a request body model of the app has a lazy field, such as `Iterable[int]`, and its endpoint refers to the app. This is a case that the fix of [#706](https://github.com/zmievsa/cadwyn/issues/706) left out.
 
 - The tutorial check now creates its example outside the uv workspace even when the system's temporary directory is inside the checkout.
 

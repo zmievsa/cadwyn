@@ -370,6 +370,11 @@ class _AnnotationTransformer:
         self, annotation: Any, *, callable_kind: _CallableKind = _CallableKind.OTHER
     ) -> Any:
         """callable_kind tells how FastAPI uses the annotation if it is a callable"""
+        # Most of what we get are the plain values of field and param attributes. We compare types with `is` because
+        # classes of users can have metaclasses that break `==` and `hash()`
+        value_type = type(annotation)
+        if annotation is None or value_type is str or value_type is int or value_type is bool or value_type is float:
+            return annotation
         if self._expands_type_aliases and self._record_expanded_type_alias(annotation):
             return annotation
         if isinstance(annotation, GenericAliasUnionArgs):

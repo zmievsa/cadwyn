@@ -669,6 +669,11 @@ def _apply_endpoint_had_instruction(
                         "new route with the new path params and delete the old one.",
                     )
             setattr(original_route, attr_name, attr)
+            if attr_name == "path":
+                # FastAPI 0.168.5+ matches and documents included routes by these instead of compiling the path again
+                original_route.path_regex, original_route.path_format, original_route.param_convertors = compile_path(
+                    attr
+                )
 
 
 def _get_routes(

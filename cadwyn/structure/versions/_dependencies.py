@@ -111,14 +111,15 @@ def _has_several_body_readers(head_dependant: Dependant, head_route: APIRoute) -
     """
     if _get_dependency_overrides(head_route):
         return True
-    cached = _HAS_SEVERAL_BODY_READERS.get(id(head_dependant))
-    if cached is not None and cached[0] is head_dependant:
-        return cached[1]
+    # A module-level cache would keep the dependant, and through its endpoint maybe the app, alive (#706)
+    cached: Union[bool, None] = getattr(head_route, _HAS_SEVERAL_BODY_READERS_ATTR, None)
+    if cached is not None:
+        return cached
     readers = sum(
         len(dependant.body_params) for dependant in _iter_dependants_that_fastapi_solves(head_dependant, head_route)
     )
-    _HAS_SEVERAL_BODY_READERS[id(head_dependant)] = head_dependant, readers > 1
+    setattr(head_route, _HAS_SEVERAL_BODY_READERS_ATTR, readers > 1)
     return readers > 1
 
 
-_HAS_SEVERAL_BODY_READERS: dict[int, tuple[Dependant, bool]] = {}
+_HAS_SEVERAL_BODY_READERS_ATTR = "_cadwyn_has_several_body_readers"

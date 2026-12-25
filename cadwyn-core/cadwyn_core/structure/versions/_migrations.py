@@ -201,8 +201,12 @@ def _prepare_response_content(
             exclude_none=exclude_none,
         )
     elif isinstance(res, list):
+        # Skipping the call for plain values makes this much faster for large responses. We compare types with `is`
+        # because classes of users can have metaclasses that break `==` and `hash()`
         return [
-            _prepare_response_content(
+            item
+            if item is None or (t := type(item)) is str or t is int or t is float or t is bool
+            else _prepare_response_content(
                 item,
                 exclude_unset=exclude_unset,
                 exclude_defaults=exclude_defaults,
@@ -212,7 +216,9 @@ def _prepare_response_content(
         ]
     elif isinstance(res, dict):
         return {
-            k: _prepare_response_content(
+            k: v
+            if v is None or (t := type(v)) is str or t is int or t is float or t is bool
+            else _prepare_response_content(
                 v,
                 exclude_unset=exclude_unset,
                 exclude_defaults=exclude_defaults,

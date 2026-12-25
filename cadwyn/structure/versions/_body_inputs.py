@@ -218,9 +218,7 @@ def _unwrap_input_schema(
         return schema, visiting
 
 
-def _to_input_by_plan(data: Any, plan: _InputPlan) -> Any:
-    if plan is None:
-        return data
+def _to_input_by_plan(data: Any, plan: tuple[Any, ...]) -> Any:
     kind = plan[0]
     if kind == "union":
         # We only walk into the member that the data surely belongs to
@@ -254,7 +252,7 @@ def _model_to_input(model: BaseModel, plan: _ModelInputPlan) -> Any:
         return model
     fields_set = model.model_fields_set
     data = {
-        key: _to_input_by_plan(getattr(model, name), field_plan)
+        key: getattr(model, name) if field_plan is None else _to_input_by_plan(getattr(model, name), field_plan)
         for name, key, field_plan in plan.fields
         if name in fields_set
     }

@@ -17,6 +17,7 @@ from fastapi import Request as FastapiRequest
 from fastapi import Response as FastapiResponse
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute
+from starlette._utils import is_async_callable
 from typing_extensions import ParamSpec, TypeVar
 
 from cadwyn_core._utils import Sentinel
@@ -83,6 +84,8 @@ def _versioned(
         return _get_changes_that_can_migrate_response(versions, response_target, head_route)
 
     def wrapper(endpoint: "Endpoint[_P, _R]") -> "Callable[..., Coroutine[Any, Any, _R]]":
+        is_async = is_async_callable(endpoint)
+
         @functools.wraps(endpoint)
         async def decorator(*args: Any, **kwargs: Any) -> _R:
             request_param: FastapiRequest = kwargs[request_param_name]
@@ -127,6 +130,7 @@ def _versioned(
                     response_param_name,
                     kwargs,
                     response_param,
+                    is_async=is_async,
                     response_target=response_target,
                     get_response_changes=get_response_changes,
                 )

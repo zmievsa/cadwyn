@@ -13790,6 +13790,34 @@ def _raise_not_found() -> Response:
     raise HTTPException(status_code=404, detail="Not found")
 
 
+def test__response__with_models_and_plain_values_in_containers__should_return_what_fastapi_returns(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+):
+    class Item(BaseModel):
+        value: int
+        comment: Optional[str] = None
+
+    class Response(BaseModel):
+        items: list[Item]
+        values: list[Any]
+
+    async def endpoint():
+        return {
+            "items": [Item(value=1), {"value": 2}, Item(value=3, comment="a")],
+            "values": [None, "text", 1, 1.5, True, IntEnum("Number", ["one"])(1), [{"a": None, "item": Item(value=4)}]],
+        }
+
+    fastapi_app = FastAPI()
+    for target in (router, fastapi_app):
+        target.get("/test", response_model=Response, response_model_exclude_unset=True)(endpoint)
+    expected = TestClient(fastapi_app).get("/test")
+    assert expected.status_code == 200
+
+    for versioned_client in create_versioned_clients(version_change()).values():
+        assert versioned_client.get("/test").content == expected.content
+
+
 class IndentedJSONResponse(JSONResponse):
     @override
     def render(self, content: Any) -> bytes:
@@ -15701,7 +15729,6 @@ def test__request_body_migration__with_other_lazy_body_reader__should_give_both_
 def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_let_app_be_garbage_collected(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
-    router: VersionedAPIRouter,
 ):
     class Payload(BaseModel):
         values: Iterable[PlainEnum]
@@ -15709,12 +15736,17 @@ def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_le
     def dependency(body: dict = Body()):
         next(iter(body["values"]))
 
-    @router.post(test_path, dependencies=[Depends(dependency)])
-    async def endpoint(body: Payload):
-        return next(iter(body.values)) is PlainEnum.a
-
     def serve_and_drop() -> "weakref.ref[Cadwyn]":
-        clients = create_versioned_clients(version_change(enum(PlainEnum).didnt_have("b")))
+        router = VersionedAPIRouter()
+        apps_that_endpoint_refers_to: list[Cadwyn] = []
+
+        @router.post(test_path, dependencies=[Depends(dependency)])
+        async def endpoint(body: Payload):
+            assert apps_that_endpoint_refers_to
+            return next(iter(body.values)) is PlainEnum.a
+
+        clients = create_versioned_clients(version_change(enum(PlainEnum).didnt_have("b")), router=router)
+        apps_that_endpoint_refers_to.append(next(iter(clients.values())).app)
         for version_client in clients.values():
             assert version_client.post(test_path, json={"values": ["a", "a"]}).json() is True
         return weakref.ref(next(iter(clients.values())).app)

@@ -20,7 +20,6 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
-from starlette._utils import is_async_callable
 
 from cadwyn_core.exceptions import CadwynError
 from cadwyn_core.structure.common import Endpoint, VersionType
@@ -68,6 +67,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     kwargs: dict[str, Any],
     fastapi_response_dependency: FastapiResponse,
     *,
+    is_async: bool,
     response_target: "_SchemaMigrationTarget",
     get_response_changes: "Callable[[], _VersionedChanges]",
 ) -> Any:
@@ -75,7 +75,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     if response_param_name == _CADWYN_RESPONSE_PARAM_NAME:
         kwargs.pop(response_param_name)
     try:
-        if is_async_callable(func_to_get_response_from):
+        if is_async:
             response_or_response_body: Union[FastapiResponse, object] = await func_to_get_response_from(**kwargs)
         else:
             response_or_response_body: Union[FastapiResponse, object] = await run_in_threadpool(
