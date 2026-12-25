@@ -7,7 +7,7 @@
 * Run `make` to see the available developer commands
 
 1. Install [uv](https://docs.astral.sh/uv/)
-2. Run `make install` to install the project and standalone developer tools
+2. Run `make install` to install the project and developer tools
 3. Run `make hooks` to install the [prek](https://prek.j178.dev/) git hooks
 4. Run `make check` to verify that the local CI-equivalent checks pass
 
@@ -17,8 +17,8 @@ Cadwyn's versioning without FastAPI. They form a uv workspace, so `make install`
 installs both from the repository.
 
 `make install` uses uv to create the project environment with every development
-and optional dependency. It also installs prek and tox with the `tox-uv` plugin
-as standalone tools so repeated checks start quickly.
+and optional dependency, including prek, tox, and the `tox-uv` plugin. The Makefile
+runs these tools with `uv run`, so you don't need to install them globally.
 
 Skip `make hooks` if you already manage hooks with Git's `core.hooksPath`
 setting. You can still run every hook manually with `make lint`.
@@ -58,11 +58,29 @@ would be better covered through a public interface.
 Keep tests atomic. Separate distinct positive and negative scenarios, and use
 parametrization when the same behavior needs to be checked with several inputs.
 
-`make check` runs the local CI-equivalent suite with tox's default automatic
-parallelism. It runs the supported Python test matrix, tutorial tests, the tests
-of `cadwyn-core` installed on its own (`tox -e standalone`), coverage, prek
+While editing, pass the paths you're working on to pytest, ty, and prek.
+For example, to check the moved modules, run the following commands.
+
+```sh
+uv run pytest tests/test_moved_modules.py
+uv run ty check tests/test_moved_modules.py
+uv run prek run --files tests/test_moved_modules.py
+```
+
+Passing a file path or node ID to pytest avoids collecting the whole suite.
+Using `-k` alone still collects every test before filtering them.
+If several people or agents share a machine, run focused checks in each worktree
+and run the full suite once on the combined changes.
+
+`make check` runs up to two tox environments at a time. Use
+`make check TOX_PARALLEL=1` to run them one at a time or
+`make check TOX_PARALLEL=auto` to let tox choose based on the CPU count.
+It runs the supported Python test matrix, tutorial tests, the tests
+of `cadwyn-core` installed on its own (`uv run tox -e standalone`), coverage, prek
 linting, documentation build, link validation, and package build checks.
-Each supported Python test environment runs ty before its tests.
+Each supported Python test environment runs ty before its tests. Tox sets
+`RAYON_NUM_THREADS` to two by default. Set it in your shell to change how
+many threads ty uses.
 
 The link validation in `make check` covers only relative links to files and
 links to headings, so it needs no network access and passes or fails the same
@@ -71,11 +89,7 @@ at random. Run `make links` to check every link, including the links to
 external sites. The Documentation workflow checks them too: on pull requests
 in the lines that changed, and on `main` in every file.
 
-If `prek`, `tox`, or the `tox-uv` plugin is missing, the Makefile will stop
-early and print the matching `uv tool install ...` command to install it.
-
-Use `make lint` to run only the prek hooks. For a focused test run, use
-`uv run pytest` followed by the test path and any pytest options.
+Use `make lint` to run the prek hooks on all files.
 
 Name tests using the `what`, `when`, `expected` convention:
 

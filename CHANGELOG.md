@@ -5,6 +5,14 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- For contributors, `make check` runs up to two tox environments at once. Use `make check TOX_PARALLEL=auto` for the previous behavior. The Makefile uses the project's prek and tox, so `make install` no longer installs global tools. The checks install fewer dependencies and start fewer Python processes.
+
+### Fixed
+
+- The tutorial check now creates its example outside the uv workspace even when the system's temporary directory is inside the checkout.
+
 ## [9.2.1]
 
 ### Fixed

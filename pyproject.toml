@@ -66,36 +66,44 @@ standard = ["fastapi[standard]>=0.168.0", "typer>=0.7.0"]
 
 [dependency-groups]
 dev = [
-    "python-multipart >=0.0.6",
+    { include-group = "test" },
+    { include-group = "docs" },
+    { include-group = "lint" },
     "better-devtools ~=0.13.3",
+    "pdbpp>=0.10.3",
     "pytest-sugar ~=1.0.0",
-    # tests
+    "tox>=4.56.1",
+    "tox-uv>=1.35.2",
+]
+test = [
+    { include-group = "coverage" },
+    "python-multipart >=0.0.6",
     "svcs ~=24.1.0",
     "httpx >=0.26.0",
     "pytest-fixture-classes >=1.0.3",
     "pytest==9.0.3",
     "pytest-cov >=4.0.0",
+    "pytest-xdist>=3.8.0",
     "dirty-equals >=0.6.0",
     "uvicorn ~=0.23.0",
-    # type checking
+    "inline-snapshot>=0.20.7",
+    "pydantic-settings>=2.8.1",
+    "sqlalchemy>=2.0",
+    "sqlmodel>=0.0.24",
+    "fastapi-pagination>=0.15.15",
     "ty>=0.0.102",
-    # docs
+    # ty checks docs/plugin.py too
+    "mkdocs >=1.5.2",
+]
+coverage = ["coverage"]
+lint = ["prek>=0.4.7"]
+docs = [
     "mkdocs >=1.5.2",
     "mkdocs-material >=9.3.1",
     "mkdocs-simple-hooks >=0.1.5",
     "mdx-include ~=1.4.2",
     "mike >=2.1.2, <3",
-    "pdbpp>=0.10.3",
     "markdown-include-variants>=0.0.4",
-    "inline-snapshot>=0.20.7",
-    "pydantic-settings>=2.8.1",
-    "tox>=4.56.1",
-    "tox-uv>=1.35.2",
-    "prek>=0.4.7",
-    "pytest-xdist>=3.8.0",
-    "sqlalchemy>=2.0",
-    "sqlmodel>=0.0.24",
-    "fastapi-pagination>=0.15.15",
 ]
 
 [tool.uv]

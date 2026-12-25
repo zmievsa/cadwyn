@@ -98,18 +98,16 @@ def test__old_name_of_moved_package__should_keep_its_public_names():
 
 
 @pytest.mark.parametrize("first_package", ["cadwyn", "cadwyn_core"])
-@pytest.mark.parametrize("name", _MOVED_MODULES)
-def test__old_name_of_moved_module__in_a_new_process__should_be_the_same_module(name: str, first_package: str):
+def test__old_name_of_moved_module__in_a_new_process__should_be_the_same_module(first_package: str):
+    # Both packages import all their moved modules at startup. Only the package order needs a fresh interpreter.
     second_package = "cadwyn_core" if first_package == "cadwyn" else "cadwyn"
+    checks = "\n".join(
+        f"import {first_package}.{name}, {second_package}.{name}\n"
+        f"assert sys.modules['cadwyn.{name}'] is cadwyn.{name} is cadwyn_core.{name}, '{name}'"
+        for name in _MOVED_MODULES
+    )
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                f"import {first_package}.{name}, {second_package}.{name}, sys; "
-                f"assert sys.modules['cadwyn.{name}'] is cadwyn.{name} is cadwyn_core.{name}"
-            ),
-        ],
+        [sys.executable, "-c", f"import sys\n{checks}"],
         capture_output=True,
         text=True,
         check=False,

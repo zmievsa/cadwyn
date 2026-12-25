@@ -21,7 +21,6 @@ runs:
         version: ${{ inputs.uv-version }}
         enable-cache: true
         cache-dependency-glob: "uv.lock"
-    - run: |
-        uv sync --frozen --all-extras --dev
-        uv pip install --system tox tox-uv
+    # tox syncs each test environment itself. The docs publisher uses uv run.
+    - run: uv pip install --system tox tox-uv
       shell: bash

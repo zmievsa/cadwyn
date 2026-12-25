@@ -12,6 +12,7 @@ import importlib.util
 import subprocess
 import sys
 import textwrap
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ import cadwyn
 import cadwyn_core
 
 
+@cache
 def _get_import_names_of_pydantic_and_its_requirements() -> set[str]:
     distributions = {"pydantic"}
     to_visit = ["pydantic"]

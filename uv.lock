@@ -132,8 +132,12 @@ standard = [
 ]
 
 [package.dev-dependencies]
+coverage = [
+    { name = "coverage" },
+]
 dev = [
     { name = "better-devtools" },
+    { name = "coverage" },
     { name = "dirty-equals" },
     { name = "fastapi-pagination" },
     { name = "httpx" },
@@ -161,6 +165,36 @@ dev = [
     { name = "ty" },
     { name = "uvicorn" },
 ]
+docs = [
+    { name = "markdown-include-variants" },
+    { name = "mdx-include" },
+    { name = "mike" },
+    { name = "mkdocs" },
+    { name = "mkdocs-material" },
+    { name = "mkdocs-simple-hooks" },
+]
+lint = [
+    { name = "prek" },
+]
+test = [
+    { name = "coverage" },
+    { name = "dirty-equals" },
+    { name = "fastapi-pagination" },
+    { name = "httpx" },
+    { name = "inline-snapshot" },
+    { name = "mkdocs" },
+    { name = "pydantic-settings" },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "pytest-fixture-classes" },
+    { name = "pytest-xdist" },
+    { name = "python-multipart" },
+    { name = "sqlalchemy" },
+    { name = "sqlmodel" },
+    { name = "svcs" },
+    { name = "ty" },
+    { name = "uvicorn" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -177,8 +211,10 @@ requires-dist = [
 provides-extras = ["standard"]
 
 [package.metadata.requires-dev]
+coverage = [{ name = "coverage" }]
 dev = [
     { name = "better-devtools", specifier = "~=0.13.3" },
+    { name = "coverage" },
     { name = "dirty-equals", specifier = ">=0.6.0" },
     { name = "fastapi-pagination", specifier = ">=0.15.15" },
     { name = "httpx", specifier = ">=0.26.0" },
@@ -203,6 +239,34 @@ dev = [
     { name = "svcs", specifier = "~=24.1.0" },
     { name = "tox", specifier = ">=4.56.1" },
     { name = "tox-uv", specifier = ">=1.35.2" },
+    { name = "ty", specifier = ">=0.0.102" },
+    { name = "uvicorn", specifier = "~=0.23.0" },
+]
+docs = [
+    { name = "markdown-include-variants", specifier = ">=0.0.4" },
+    { name = "mdx-include", specifier = "~=1.4.2" },
+    { name = "mike", specifier = ">=2.1.2,<3" },
+    { name = "mkdocs", specifier = ">=1.5.2" },
+    { name = "mkdocs-material", specifier = ">=9.3.1" },
+    { name = "mkdocs-simple-hooks", specifier = ">=0.1.5" },
+]
+lint = [{ name = "prek", specifier = ">=0.4.7" }]
+test = [
+    { name = "coverage" },
+    { name = "dirty-equals", specifier = ">=0.6.0" },
+    { name = "fastapi-pagination", specifier = ">=0.15.15" },
+    { name = "httpx", specifier = ">=0.26.0" },
+    { name = "inline-snapshot", specifier = ">=0.20.7" },
+    { name = "mkdocs", specifier = ">=1.5.2" },
+    { name = "pydantic-settings", specifier = ">=2.8.1" },
+    { name = "pytest", specifier = "==9.0.3" },
+    { name = "pytest-cov", specifier = ">=4.0.0" },
+    { name = "pytest-fixture-classes", specifier = ">=1.0.3" },
+    { name = "pytest-xdist", specifier = ">=3.8.0" },
+    { name = "python-multipart", specifier = ">=0.0.6" },
+    { name = "sqlalchemy", specifier = ">=2.0" },
+    { name = "sqlmodel", specifier = ">=0.0.24" },
+    { name = "svcs", specifier = "~=24.1.0" },
     { name = "ty", specifier = ">=0.0.102" },
     { name = "uvicorn", specifier = "~=0.23.0" },
 ]
