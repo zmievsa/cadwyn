@@ -101,9 +101,6 @@ from tests._data.sqlalchemy_models import ImperativelyMappedModel, MappedChild, 
 from tests._data.unversioned_schema_dir import UnversionedSchema2
 from tests._data.unversioned_schema_dir.unversioned_schemas import UnversionedSchema1
 from tests._data.unversioned_schemas import UnversionedSchema3
-from tests._resources.utils import (
-    FASTAPI_VALIDATES_DEFAULTS_OF_OMITTED_PARAMS,
-)
 from tests.conftest import (
     CadwynTestClient,
     CreateVersionedApp,
@@ -3359,20 +3356,7 @@ def test__router_generation__enum_member_dependency_default__fails_without_membe
 
     assert clients["2002-01-01"].get("/test").json() == "a"
     response = clients["2001-01-01"].get("/test")
-    # This version's enum has no such member, so the default fails only where FastAPI validates it
-    rejected_default = {
-        "detail": [
-            {
-                "type": "is_instance_of",
-                "loc": ["query", "value"],
-                "msg": "Input should be an instance of StrEnum",
-                "input": StrEnum.a.value,
-                "ctx": {"class": "StrEnum"},
-            }
-        ]
-    }
-    expected = (422, rejected_default) if FASTAPI_VALIDATES_DEFAULTS_OF_OMITTED_PARAMS else (200, "a")
-    assert (response.status_code, response.json()) == expected
+    assert (response.status_code, response.json()) == (200, "a")
     assert clients["2000-01-01"].get("/test").json() == "a"
 
 

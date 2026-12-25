@@ -128,17 +128,6 @@ from cadwyn_core.structure.data import RequestInfo, ResponseInfo
 from cadwyn_core.structure.endpoints import endpoint as cadwyn_endpoint
 from cadwyn_core.structure.schemas import schema
 from cadwyn_core.structure.versions import Version, VersionBundle
-from tests._resources.utils import (
-    FASTAPI_DISTINGUISHES_NULL_BODIES,
-    FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES,
-    FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES,
-    FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
-    FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS,
-    FASTAPI_TAKES_FIRST_ALIAS_OF_FORM_FIELDS_WITH_VALUE,
-    FASTAPI_VALIDATES_FORM_FIELDS_OF_OVERRIDES,
-    FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
-)
 from tests.conftest import (
     CadwynTestClient,
     CreateVersionedApp,
@@ -1570,9 +1559,6 @@ def test__generate_versioned_routers__included_in_fastapi_app__should_read_bodie
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.151
-    not FASTAPI_DISTINGUISHES_NULL_BODIES, reason="Before FastAPI 0.151.0, a body that is None is an omitted one"
-)
 @pytest.mark.parametrize(
     ("endpoint", "content", "headers"),
     [
@@ -3004,9 +2990,7 @@ def test__request_body_migration__with_optional_form_model__head_should_get_the_
     clients = create_versioned_clients(version_change())
 
     for version_client in clients.values():
-        assert version_client.post(test_path, data={"v": "1"}).json() == (
-            1 if FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS else None
-        )
+        assert version_client.post(test_path, data={"v": "1"}).json() == 1
 
 
 async def _optional_form_model(body: Annotated[Optional[InnerSchemaWithValidationAlias], Form()] = None):
@@ -3110,9 +3094,6 @@ def test__request_body_migration__with_optional_form_model_and_dependency_overri
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, migrations get the form of the request"
-)
 def test__request_body_migration__with_optional_form_model_that_the_form_does_not_supply__migration_should_get_none(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -3210,9 +3191,6 @@ def _add_non_nullable_form_model_that_validates_to_none_endpoint(  # pragma: no 
         raise NotImplementedError
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, Cadwyn takes the same path as before"
-)
 @pytest.mark.parametrize(
     ("add_endpoint", "data"),
     [
@@ -3262,9 +3240,6 @@ class _FormModelThatValidatesEmptyFormsAsNone(RootModel[Optional[dict[str, str]]
         return None if value == {} else value
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.151
-    not FASTAPI_DISTINGUISHES_NULL_BODIES, reason="Before FastAPI 0.151.0, a body that is None is an omitted one"
-)
 def test__request_body_migration__with_supplied_form_model_that_dumps_to_none__head_should_get_it_as_in_fastapi(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -3360,11 +3335,6 @@ async def _optional_form_model_aliased_as_dependency_named_body_endpoint(  # pra
     body: None = Depends(_none_dependency),
 ):
     return [None if payload is None else payload.value, body]
-
-
-_NEEDS_OPTIONAL_FORM_MODELS = pytest.mark.skipif(
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI embeds `Optional` form models"
-)
 
 
 @pytest.mark.parametrize(
@@ -3467,7 +3437,6 @@ _NEEDS_OPTIONAL_FORM_MODELS = pytest.mark.skipif(
             {"data": {"v": "1"}},
             [1, None],
             id="optional_form_model_aliased_as_dependency",
-            marks=_NEEDS_OPTIONAL_FORM_MODELS,
         ),
         pytest.param(
             _optional_form_model_aliased_as_dependency_named_body_endpoint,
@@ -3475,7 +3444,6 @@ _NEEDS_OPTIONAL_FORM_MODELS = pytest.mark.skipif(
             {},
             [None, None],
             id="missing_optional_form_model_aliased_as_dependency",
-            marks=_NEEDS_OPTIONAL_FORM_MODELS,
         ),
     ],
 )
@@ -3603,20 +3571,7 @@ def test__request_body_migration__with_form_model_and_form_field_of_dependency_o
 
     for version_client in clients.values():
         response = version_client.post(test_path, data={"v": "1"})
-        assert response.json() == (
-            [1, 1]
-            if FASTAPI_VALIDATES_FORM_FIELDS_OF_OVERRIDES
-            else {
-                "detail": [
-                    {
-                        "type": "int_type",
-                        "loc": ["body"],
-                        "msg": "Input should be a valid integer",
-                        "input": {"v": "1"},
-                    }
-                ]
-            }
-        )
+        assert response.json() == [1, 1]
 
 
 class SchemaWithText(BaseModel):
@@ -3653,12 +3608,10 @@ def test__request_body_migration__with_form_field_of_dependency_override_named_l
     clients = create_versioned_clients(version_change(migrator=migrator))
     clients["2000-01-01"].app.dependency_overrides[_get_text] = _get_text_from_form_field
 
-    error = {"type": "string_type", "loc": ["body"], "msg": "Input should be a valid string", "input": {"text": "sent"}}
-    assert {version: client.post(test_path, data={"text": "sent"}).json() for version, client in clients.items()} == (
-        {"2000-01-01": ["migrated", "migrated"], "2001-01-01": ["sent", "sent"]}
-        if FASTAPI_VALIDATES_FORM_FIELDS_OF_OVERRIDES
-        else {"2000-01-01": {"detail": [error]}, "2001-01-01": {"detail": [error]}}
-    )
+    assert {version: client.post(test_path, data={"text": "sent"}).json() for version, client in clients.items()} == {
+        "2000-01-01": ["migrated", "migrated"],
+        "2001-01-01": ["sent", "sent"],
+    }
 
 
 async def _get_text_from_embedded_body(text: str = Body(embed=True)) -> str:
@@ -3681,12 +3634,10 @@ def test__request_body_migration__with_embedded_body_param_of_override_named_lik
     clients = create_versioned_clients(version_change(migrator=migrator))
     clients["2000-01-01"].app.dependency_overrides[_get_text] = _get_text_from_embedded_body
 
-    error = {"type": "string_type", "loc": ["body"], "msg": "Input should be a valid string", "input": {"text": "sent"}}
-    assert {version: client.post(test_path, data={"text": "sent"}).json() for version, client in clients.items()} == (
-        {"2000-01-01": ["migrated", "migrated"], "2001-01-01": ["sent", "sent"]}
-        if FASTAPI_VALIDATES_FORM_FIELDS_OF_OVERRIDES
-        else {"2000-01-01": {"detail": [error]}, "2001-01-01": {"detail": [error]}}
-    )
+    assert {version: client.post(test_path, data={"text": "sent"}).json() for version, client in clients.items()} == {
+        "2000-01-01": ["migrated", "migrated"],
+        "2001-01-01": ["sent", "sent"],
+    }
 
 
 class OtherSchemaWithText(BaseModel):
@@ -3699,10 +3650,6 @@ async def _get_text_from_form_model_union(
     return text.model_dump()
 
 
-@pytest.mark.skipif(
-    FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS and not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
-    reason="On FastAPI 0.158.2 to 0.160, a union of form models isn't a form model, so it can't get the dict body",
-)
 def test__request_body_migration__with_form_model_union_of_override_named_like_form_model__head_should_get_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -3744,17 +3691,6 @@ async def _optional_form_model_with_file(  # pragma: no cover # FastAPI >= 0.158
     body: Annotated[Optional[_FormModelWithFile], Form()] = None,
 ):
     return None if body is None else [body.value, body.file is None]
-
-
-_SKIP_IF_FORM_MODEL_UNIONS_ARE_NOT_FORM_MODELS = pytest.mark.skipif(
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
-
-# Since FastAPI 0.153.0, FastAPI validates the members of a union of form models from the body as if it were form data
-_SKIP_IF_FORM_MODEL_UNIONS_ARE_NOT_VALIDATED_AS_FORM_DATA = pytest.mark.skipif(
-    not FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
-    reason="Before FastAPI 0.153.0, FastAPI doesn't take the form data of a union of form models",
-)
 
 
 class SchemaWithCollections(BaseModel):
@@ -3974,9 +3910,6 @@ def test__request_body_migration__with_form_model_union__head_should_get_it_as_i
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize("data", [None, {"unrelated": "1"}], ids=["without_form_data", "with_unrelated_form_data"])
 @pytest.mark.parametrize(
     ("endpoint", "migrated_body"),
@@ -3989,7 +3922,6 @@ def test__request_body_migration__with_form_model_union__head_should_get_it_as_i
             _optional_form_model_union,
             {"other_text": "2"},
             id="union",
-            marks=_SKIP_IF_FORM_MODEL_UNIONS_ARE_NOT_FORM_MODELS,
         ),
     ],
 )
@@ -4019,17 +3951,12 @@ def test__request_body_migration__with_optional_form_model_that_the_form_does_no
     assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     ("endpoint", "alias"),
     [
         pytest.param(_optional_form_model, "body", id="form_model"),
         pytest.param(_optional_form_model_shared_by_dependency, "body", id="form_model_shared_by_dependency"),
-        pytest.param(
-            _optional_form_model_union, "text", id="union", marks=_SKIP_IF_FORM_MODEL_UNIONS_ARE_NOT_FORM_MODELS
-        ),
+        pytest.param(_optional_form_model_union, "text", id="union"),
     ],
 )
 def test__request_body_migration__with_optional_form_model_that_the_form_does_not_supply__head_should_get_the_body_that_migration_has_embedded_under_its_alias(  # noqa: E501
@@ -4075,9 +4002,6 @@ async def _get_other_optional_form_model_with_required_field_in_override(  # pra
     return None if other is None else other.number
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     "override",
     [
@@ -4126,9 +4050,6 @@ async def _get_optional_form_model_union_in_other_order_in_override(  # pragma: 
     return None if text is None else text.model_dump()
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 def test__request_body_migration__with_optional_form_model_union_that_the_form_does_not_supply_and_override_with_union_in_other_order__head_should_get_the_body_set_by_migration(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4159,9 +4080,6 @@ async def _get_other_optional_form_model_under_same_alias_in_override(  # pragma
 
 
 # In these cases, Cadwyn can't tell where the head would look the body up, so it passes the body as the last release did
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     ("override", "migrated_body", "expected"),
     [
@@ -4209,9 +4127,6 @@ async def _read_whole_body_in_override(  # pragma: no cover # FastAPI >= 0.158.2
     request.state.payload = payload
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 def test__request_body_migration__with_optional_form_model_that_the_form_does_not_supply_and_override_of_head_only_dependency_that_reads_whole_body__override_should_get_the_body_as_it_is(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4250,9 +4165,6 @@ class _FormModelThatAllowsExtraFields(BaseModel):
 
 
 # The model would take the field of the override as an extra field, which FastAPI doesn't do for a form before 0.160.0
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     "model", [_FormModelThatForbidsExtraFields, _FormModelThatAllowsExtraFields], ids=["forbids", "allows"]
 )
@@ -4318,9 +4230,6 @@ async def _optional_form_model_union_with_root_model(  # pragma: no cover # Fast
 
 
 # FastAPI would validate the models of the union from a changed body, so Cadwyn passes the body as the last release did
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 @pytest.mark.parametrize(
     ("endpoint", "migrated_body"),
     [
@@ -4367,9 +4276,6 @@ class _DictWithOwnLookup(dict[str, Any]):
 
 
 # Cadwyn can't tell what the lookups of such a dict return, so it passes the body as the last release did
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 def test__request_body_migration__with_optional_form_model_that_the_form_does_not_supply_and_dict_subclass_with_own_lookup_set_by_migration__head_should_get_the_body_as_it_is(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4423,9 +4329,6 @@ async def _optional_form_model_from_attributes(  # pragma: no cover # FastAPI >=
     return None if body is None else body.value
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     ("endpoint", "value"),
     [
@@ -4465,9 +4368,6 @@ async def _optional_form_model_with_renamed_field(  # pragma: no cover # FastAPI
     return None if body is None else body.value
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     ("endpoint", "migrated_body"),
     [
@@ -4501,9 +4401,6 @@ def test__request_body_migration__with_optional_form_model_that_the_form_does_no
 
 
 # The body may have the value of the param under its alias, so Cadwyn passes it as it is, as the last release did
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 def test__request_body_migration__with_optional_form_model_union_that_the_form_does_not_supply_and_body_with_field_named_like_its_alias__should_raise_error(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4521,9 +4418,6 @@ def test__request_body_migration__with_optional_form_model_union_that_the_form_d
         clients["2000-01-01"].post(test_path)
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     ("model", "migrated_body"),
     [
@@ -4608,10 +4502,6 @@ async def _form_model_union_with_alias_path(
     return body.model_dump()  # pragma: no cover # FastAPI >= 0.153
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.153
-    not FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
-    reason="Before FastAPI 0.153.0, FastAPI doesn't take the form data of a union of form models",
-)
 @pytest.mark.parametrize(
     ("endpoint", "data", "migrated_body", "expected"),
     [
@@ -4678,10 +4568,6 @@ async def _form_model_union_with_alias_path(
             {"a": [None]},
             {"b": ["x", "y"], "a": [None]},
             id="list_of_null_in_field_whose_second_alias_is_alias_of_field_that_takes_repeated_values",
-            marks=pytest.mark.skipif(
-                not FASTAPI_TAKES_FIRST_ALIAS_OF_FORM_FIELDS_WITH_VALUE,
-                reason="Before FastAPI 0.157.0, FastAPI gives `a` the value of `b` too, which `b` rejects",
-            ),
         ),
         pytest.param(
             _form_model_union_with_alias_path,
@@ -4712,10 +4598,6 @@ def test__request_body_migration__with_form_model_union_and_collection_set_by_mi
     assert clients["2000-01-01"].post(test_path, data=data).json() == expected
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
-    reason="Before FastAPI 0.161.0, Cadwyn passes these bodies as the last release does",
-)
 @pytest.mark.parametrize(
     ("endpoint", "data", "migrated_body", "message"),
     [
@@ -4804,10 +4686,6 @@ async def _form_model_union_with_counted_aliases(
     return body.model_dump()  # pragma: no cover # FastAPI >= 0.153
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.153
-    not FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
-    reason="Before FastAPI 0.153.0, FastAPI doesn't take the form data of a union of form models",
-)
 def test__request_body_migration__with_form_model_union_with_many_collection_fields__should_look_their_aliases_up_as_often_as_fastapi(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4838,10 +4716,6 @@ def test__request_body_migration__with_form_model_union_with_many_collection_fie
 
 
 # FastAPI could change these functions in a minor release, which would break unions of form models on every request
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.153
-    not FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
-    reason="Before FastAPI 0.153.0, Cadwyn doesn't use the functions that validate unions of form models as form data",
-)
 @pytest.mark.parametrize(
     ("function_name", "changed_signature"),
     [
@@ -4890,9 +4764,6 @@ async def _get_split_value_in_override(  # pragma: no cover # FastAPI >= 0.161
     pass
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 def test__request_body_migration__with_form_model_union_and_list_in_field_that_takes_single_value_and_override_with_form_model__should_raise_error(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4926,10 +4797,6 @@ class SchemaWithTextDumpedAsString(BaseModel):
         return self.text  # pragma: no cover # FastAPI >= 0.158.2
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_scalar_form_model_and_form_field_of_override_named_like_it__head_should_get_both(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4950,10 +4817,6 @@ def test__request_body_migration__with_scalar_form_model_and_form_field_of_overr
     }
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_migrated_scalar_form_model_and_override_form_field_named_like_it__should_raise(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4981,10 +4844,6 @@ async def _get_body() -> Any:
     raise NotImplementedError
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_whole_body_param_of_override_and_clashing_body_param__should_raise_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5025,10 +4884,6 @@ class SchemaWithDefaultText(BaseModel):
     other: str
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 @pytest.mark.parametrize(
     ("form_model", "form_field_default", "expected"),
     [
@@ -5059,10 +4914,6 @@ def test__request_body_migration__with_form_field_of_override_named_like_unset_f
         assert version_client.post(test_path, data={"other": "sent"}).json() == expected
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_form_field_of_override_with_alias_choices_of_unset_field__should_get_next_one(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5082,10 +4933,6 @@ def test__request_body_migration__with_form_field_of_override_with_alias_choices
         assert version_client.post(test_path, data={"other": "sent"}).json() == [None, "sent"]
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_required_form_field_of_override_named_like_removed_field__should_raise_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5111,10 +4958,6 @@ def test__request_body_migration__with_required_form_field_of_override_named_lik
     assert [error["loc"] for error in exc_info.value.errors] == [("body", "text")]
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_form_field_of_override_sent_outside_of_form_model__head_should_get_both(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5139,10 +4982,6 @@ class SchemaWithBody(BaseModel):
     b: str
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
-    reason="Before FastAPI 0.161.0, a union of form models isn't a form model",
-)
 def test__request_body_migration__with_form_field_of_override_that_matched_union_member_lacks__head_should_get_both(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5173,10 +5012,6 @@ class SchemaWithOptionalBody(BaseModel):
     body: Optional[str] = None
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_form_field_of_override_that_older_form_model_lacks__head_should_get_both(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5200,10 +5035,6 @@ def test__request_body_migration__with_form_field_of_override_that_older_form_mo
     }
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_alias_choices_of_override_form_field_and_removed_field__should_get_next_one(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5230,10 +5061,6 @@ def test__request_body_migration__with_alias_choices_of_override_form_field_and_
     assert clients["2000-01-01"].post(test_path, data=data).json() == [None, "from form"]
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
-    reason="Before FastAPI 0.161.0, a union of form models isn't a form model",
-)
 def test__request_body_migration__with_form_model_union_and_form_field_of_override_named_like_it__head_should_get_both(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5292,10 +5119,6 @@ async def _form_model_next_to_overridden_text_dependency(
     return [body.v, from_dependency]  # pragma: no cover # FastAPI >= 0.158
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 @pytest.mark.parametrize(
     ("endpoint", "override", "data", "files"),
     [
@@ -5380,10 +5203,6 @@ def test__request_body_migration__with_form_model_and_form_field_of_override__he
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_form_field_of_override_outside_of_form_model_and_migration__head_should_get_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5407,10 +5226,6 @@ async def _get_text_from_form_model(text: Annotated[SchemaWithText, Form()]) -> 
     return text.text  # pragma: no cover
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_form_model_of_dependency_and_form_field_of_override_named_like_it__should_raise(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5438,10 +5253,6 @@ class SchemaWithValueAddedLater(BaseModel):
     extra: Optional[str] = None
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 @pytest.mark.parametrize("migrated_body", [None, {}], ids=["without_migration", "with_migration_without_its_fields"])
 def test__request_body_migration__with_omitted_optional_form_model_that_the_form_supplies_in_head__should_raise(
     create_versioned_clients: CreateVersionedClients,
@@ -5485,10 +5296,6 @@ async def _get_value_from_form_field_or_upload(
     return value.decode()  # pragma: no cover # FastAPI >= 0.158
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_override_upload_after_alias_of_form_model__should_not_read_the_upload(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5518,10 +5325,6 @@ class _OptionalFormModelWithExtraFields(BaseModel):
     v: Optional[str] = None
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_optional_form_model_with_extra_fields_and_override_form_field__as_in_fastapi(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5584,10 +5387,6 @@ async def _required_form_model_next_to_overridden_text_dependency(
     return [body.v, from_dependency]  # pragma: no cover # FastAPI >= 0.158
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 @pytest.mark.parametrize(
     ("endpoint", "override", "data"),
     [
@@ -5645,10 +5444,6 @@ def test__request_body_migration__with_form_model_and_form_params_of_override__h
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_other_form_model_of_override_and_migration__head_should_get_migrated_fields(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5670,10 +5465,6 @@ def test__request_body_migration__with_other_form_model_of_override_and_migratio
     } == {"2000-01-01": ["value", ["migrated", "migrated"]], "2001-01-01": ["value", ["sent", "sent"]]}
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so form fields can't look values up in it",
-)
 def test__request_body_migration__with_migrated_form_model_that_took_alias_of_form_field__should_raise_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5698,9 +5489,6 @@ async def _extract_form_body_with_other_args(body_fields: Any) -> Any:  # pragma
     yield None
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS, reason="Before FastAPI 0.158.2, Cadwyn doesn't use these functions"
-)
 @pytest.mark.parametrize(
     ("name", "function"),
     [
@@ -5723,10 +5511,6 @@ async def _get_whole_body(payload: dict[str, Any] = Body()) -> list[str]:
     return sorted(payload)  # pragma: no cover
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
-    reason="Before FastAPI 0.158.2, Cadwyn passes the dump on as it is, so no param looks values up in it",
-)
 def test__request_body_migration__with_form_model_and_whole_body_param_of_override__should_raise_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -5758,9 +5542,6 @@ async def _form_model_union_with_list_and_split_value_next_to_overridden_text_de
     raise NotImplementedError
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 @pytest.mark.parametrize(
     "data",
     [
@@ -5792,9 +5573,6 @@ def test__request_body_migration__with_form_model_union_with_collections_and_ove
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 @pytest.mark.parametrize(
     ("endpoint", "override", "data", "message"),
     [
@@ -5833,9 +5611,6 @@ def test__request_body_migration__with_form_model_union_and_override_form_param_
             version_client.post(test_path, data=data)
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.161
-    not FASTAPI_SUPPORTS_FORM_MODEL_UNIONS, reason="Before FastAPI 0.161.0, a union of form models isn't a form model"
-)
 def test__request_body_migration__with_form_model_and_override_form_model_union_that_gets_migrated_list__should_raise(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -7059,13 +6834,13 @@ async def _bytes_in_endpoint_and_dependency_endpoint(
         pytest.param(
             _uncached_bytes_dependency_endpoint,
             {"files": {"data": b"first"}},
-            ["first", "first" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ""],
+            ["first", "first"],
             id="uncached",
         ),
         pytest.param(
             _bytes_in_endpoint_and_dependency_endpoint,
             {"files": {"data": b"first"}},
-            ["first" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else "", "first"],
+            ["first", "first"],
             id="in_endpoint_and_dependency",
         ),
     ],
@@ -7148,7 +6923,7 @@ async def _read_upload_as_bytes_in_old_version(upload: bytes = File()) -> None:
 
 @pytest.mark.parametrize(
     ("annotation", "expected_in_old_version"),
-    [(bytes, "first"), (UploadFile, "first" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else "")],
+    [(bytes, "first"), (UploadFile, "first")],
 )
 def test__request_body_migration__with_bytes_read_by_old_version_dependency__head_should_get_them_only_as_bytes(
     create_versioned_clients: CreateVersionedClients,
@@ -7196,11 +6971,11 @@ def test__request_body_migration__with_bytes_alias_shared_by_dependency_and_endp
     # The dependency reads the last file first, so the endpoint gets it empty before FastAPI 0.157.0, as in FastAPI
     assert clients["2000-01-01"].post(test_path, files=files).json() == [
         "NEW",
-        ["A", "B", "NEW" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ""],
+        ["A", "B", "NEW"],
     ]
     assert clients["2001-01-01"].post(test_path, files=files).json() == [
         "B",
-        ["A", "B" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ""],
+        ["A", "B"],
     ]
 
 
@@ -7409,10 +7184,6 @@ class _EqualDependency:
 
 
 _shared_dependency = _EqualDependency()
-# Before 0.157.0 the bytes reader consumes the file. From 0.167.0 the extra uncached call moves it to the end.
-_CONTENTS_AFTER_UNCACHED_COPY = (
-    "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES and not FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES else ""
-)
 
 
 @pytest.mark.parametrize(
@@ -7429,14 +7200,14 @@ _CONTENTS_AFTER_UNCACHED_COPY = (
             Depends(_prepare_upload_in_second_run),
             Depends(_prepare_upload_in_second_run, use_cache=False),
             {},
-            _CONTENTS_AFTER_UNCACHED_COPY,
+            "",
             id="uncached_copy",
         ),
         pytest.param(
             Depends(_shared_dependency, use_cache=False),
             Depends(_EqualDependency(), use_cache=False),
             {},
-            _CONTENTS_AFTER_UNCACHED_COPY,
+            "",
             id="equal_callable",
         ),
     ],
@@ -7519,7 +7290,7 @@ _SCOPED_PREPARATION = Security(_cached_preparation, scopes=["s"])
         pytest.param(
             [Depends(_prepare_upload_in_second_run)] * 2,
             [Depends(_prepare_upload_in_second_run, use_cache=False)] * 2,
-            "" if FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES else "or",
+            "",
             id="route_dependencies",
         ),
         pytest.param(
@@ -7785,13 +7556,9 @@ def _reuse_upload_as_attachment(request: RequestInfo):
 @pytest.mark.parametrize(
     ("migration", "expected"),
     [
-        # Before FastAPI 0.157.0, FastAPI leaves the file empty after reading it as `bytes` for the versioned route
-        (_move_upload_to_attachment, ["converted", "legacy" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ""]),
-        (
-            _shadow_upload_and_reuse_it_as_attachment,
-            ["converted", "legacy" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ""],
-        ),
-        (_reuse_upload_as_attachment, ["legacy", "legacy"] if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ["", ""]),
+        (_move_upload_to_attachment, ["converted", "legacy"]),
+        (_shadow_upload_and_reuse_it_as_attachment, ["converted", "legacy"]),
+        (_reuse_upload_as_attachment, ["legacy", "legacy"]),
     ],
 )
 def test__form_migration__with_bytes_upload_moved_to_another_field__should_stay_as_before(
@@ -7835,9 +7602,7 @@ def test__form_migration__with_bytes_upload_stream_shared_with_another_upload__s
     files = [("attachment", b"old"), ("upload", b"legacy")]
 
     # Before FastAPI 0.157.0, FastAPI leaves the file empty after reading it as `bytes` for the versioned route
-    assert clients["2000-01-01"].post(test_path, files=files).json() == (
-        ["legacy", "legacy"] if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else ["", ""]
-    )
+    assert clients["2000-01-01"].post(test_path, files=files).json() == ["legacy", "legacy"]
 
 
 def test__form_migration__with_bytes_upload_closed_by_migration__should_stay_as_before(
@@ -8605,7 +8370,6 @@ def test__request_by_schema_migration__with_union_body__should_run_only_for_the_
     assert clients["2001-01-01"].post(test_path, json=payload).json() == payload
 
 
-@_SKIP_IF_FORM_MODEL_UNIONS_ARE_NOT_FORM_MODELS
 @pytest.mark.parametrize("kind", ["first", "second"])
 def test__request_by_schema_migration__with_form_union_body__should_run_only_for_the_member_that_the_form_matches(
     create_versioned_clients: CreateVersionedClients,
@@ -17820,9 +17584,6 @@ def test__request_body_migration__with_object_that_pydantic_doesnt_make_set_by_m
     assert clients["2000-01-01"].post(test_path, json={"kind": "a"}).json() is True
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     "override",
     [_get_extra_from_form_field, _get_other_form_model_and_extra_from_form],
@@ -17871,9 +17632,6 @@ async def _get_other_form_model_with_alias_choices_and_extras(
     return other.model_dump()  # pragma: no cover # FastAPI >= 0.158.2
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS, reason="Before FastAPI 0.158.2, form models aren't looked up by alias"
-)
 @pytest.mark.parametrize("migrate", [False, True], ids=["without_migration", "with_migration"])
 @pytest.mark.parametrize(
     "data",
@@ -17919,9 +17677,6 @@ async def _get_fallback_and_other_form_model_with_alias_choices_and_extras(
     return [other.model_dump(), fallback]  # pragma: no cover # FastAPI >= 0.158.2
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS, reason="Before FastAPI 0.158.2, form models aren't looked up by alias"
-)
 def test__request_body_migration__with_unvisited_alias_also_declared_as_form_field__head_should_keep_it_as_extra(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -17943,9 +17698,6 @@ def test__request_body_migration__with_unvisited_alias_also_declared_as_form_fie
     assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize("migrated_body", ["migrated", ["migrated"]])
 def test__request_body_migration__with_omitted_form_model_and_body_that_isnt_dict__should_name_param_in_error(
     create_versioned_clients: CreateVersionedClients,
@@ -17978,9 +17730,6 @@ async def _get_any_list_from_form_model(other: Annotated[_OverrideFormModelWithA
     return other.extra  # pragma: no cover # FastAPI >= 0.158
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     "override", [_get_any_list_from_form_field, _get_any_list_from_form_model], ids=["form_field", "form_model"]
 )
@@ -18017,9 +17766,6 @@ def test__request_body_migration__with_omitted_form_model_and_migrated_collectio
     assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
-)
 @pytest.mark.parametrize(
     ("override", "param_description"),
     [
@@ -18064,9 +17810,6 @@ async def _get_other_form_model_with_alias_choices_and_forbidden_extras(
     return other.model_dump()  # pragma: no cover # FastAPI >= 0.158.2
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
-    not FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS, reason="Before FastAPI 0.158.2, form models aren't looked up by alias"
-)
 def test__request_body_migration__with_unvisited_alias_added_by_migration_and_forbidden_extras__head_should_reject_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
