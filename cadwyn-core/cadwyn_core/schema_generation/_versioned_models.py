@@ -422,6 +422,8 @@ def _iter_model_objects(data: Any) -> "collections.abc.Iterator[BaseModel]":
     seen: set[int] = set()
     while stack:
         value = stack.pop()
+        if value is None or (t := type(value)) is str or t is int or t is float or t is bool:
+            continue
         if id(value) in seen:
             continue
         seen.add(id(value))

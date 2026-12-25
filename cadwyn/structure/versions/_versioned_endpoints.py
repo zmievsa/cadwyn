@@ -28,6 +28,7 @@ from cadwyn_core.structure.versions._migration_targets import (
     _get_request_body_target,
     _get_schema_migration_target,
     _has_union_member_migrations,
+    _SchemaMigrationTarget,
 )
 from cadwyn_core.structure.versions._migrations import (
     _get_changes_that_can_migrate_request,
@@ -64,24 +65,21 @@ def _versioned(
     request_target = _get_request_body_target(head_body_field, head_route)
     response_target = _get_schema_migration_target(head_route.response_model)
     # Routes whose union members have no migrations don't need to tell which member a body or a response is
-    if not _has_union_member_migrations(
+    if request_target.union_members and not _has_union_member_migrations(
         request_target, (change.alter_request_by_schema_instructions for change in versions._all_changes)
     ):
         request_target = request_target._replace(union_members=())
-    if not _has_union_member_migrations(
+    if response_target.union_members and not _has_union_member_migrations(
         response_target, (change.alter_response_by_schema_instructions for change in versions._all_changes)
     ):
         response_target = response_target._replace(union_members=())
 
-    # We find them on the first request to the route, because finding them for every route of every version would slow
-    # down the startup of apps with many version changes
-    @functools.cache
-    def get_request_changes() -> _VersionedChanges:
-        return _get_changes_that_can_migrate_request(versions, request_target, head_route)
-
-    @functools.cache
-    def get_response_changes() -> _VersionedChanges:
-        return _get_changes_that_can_migrate_response(versions, response_target, head_route)
+    get_request_changes = _lazy_version_changes(
+        _get_changes_that_can_migrate_request, versions, request_target, head_route
+    )
+    get_response_changes = _lazy_version_changes(
+        _get_changes_that_can_migrate_response, versions, response_target, head_route
+    )
 
     def wrapper(endpoint: "Endpoint[_P, _R]") -> "Callable[..., Coroutine[Any, Any, _R]]":
         is_async = is_async_callable(endpoint)
@@ -164,3 +162,26 @@ def _versioned(
         return decorator
 
     return wrapper
+
+
+def _lazy_version_changes(
+    lookup: "Callable[[VersionBundle, _SchemaMigrationTarget, Union[APIRoute, None]], _VersionedChanges]",
+    versions: "VersionBundle",
+    target: _SchemaMigrationTarget,
+    head_route: APIRoute,
+) -> "Callable[[], _VersionedChanges]":
+    """Find the migrations on first use, so startup doesn't scan every change for every route of every version.
+
+    Each lookup has only one result. Keeping it in the closure saves two cache dictionaries and wrappers per route
+    per version.
+    """
+    cached: Union[_VersionedChanges, None] = None
+
+    def get_changes() -> _VersionedChanges:
+        nonlocal cached
+        changes = cached
+        if changes is None:
+            changes = cached = lookup(versions, target, head_route)
+        return changes
+
+    return get_changes
