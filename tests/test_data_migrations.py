@@ -11328,6 +11328,28 @@ def test__request_body_migration__with_json_fields__should_be_the_same_as_in_fas
         assert (response.status_code, response.json()) == (expected.status_code, expected.json())
 
 
+def test__migrate_request__with_int_subclass_whose_type_compares_equal_to_int__should_keep_json_value():
+    class IntMeta(type):
+        @override
+        def __eq__(cls, other: object) -> bool:
+            return cls is other or other is int
+
+    class Number(int, metaclass=IntMeta):
+        pass
+
+    class Payload(BaseModel):
+        data: Json[Any]
+
+    @convert_request_to_next_version_for(Payload)
+    def migration(request: RequestInfo):
+        request.body["data"] = [Number(42)]
+
+    versions = VersionBundle(*conftest_versions(version_change(migration=migration)))
+    migrated = migrate_request(versions, Payload, body={"data": "[]"}, version="2000-01-01")
+
+    assert migrated.body.data == [42]
+
+
 def test__request_body_migration__with_json_field__should_solve_the_head_once(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
