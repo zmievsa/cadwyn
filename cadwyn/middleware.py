@@ -203,6 +203,8 @@ class VersionPickingMiddleware(BaseHTTPMiddleware):
         # we use this header for routing so the user will simply get a 404 if the header is invalid.
         api_version = self._api_version_manager.get(request)
 
+        # The context can come from an earlier request that got the default version, e.g. a pipelined one in uvicorn
+        DEFAULT_API_VERSION_VAR.set(None)
         if api_version is None:
             if isinstance(self.api_version_default_value, str | None):
                 api_version = self.api_version_default_value

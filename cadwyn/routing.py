@@ -149,7 +149,9 @@ class _RootCadwynAPIRouter(APIRouter):
         scope.setdefault("router", self)
         version = self.api_version_var.get(None)
         version_token = self.api_version_var.set(version)
-        default_token = DEFAULT_API_VERSION_VAR.set(DEFAULT_API_VERSION_VAR.get(None))
+        # Unlike the version, which the app's own ASGI middleware can preselect, only Cadwyn sets this. So a value here
+        # comes from an earlier request whose context the socket has inherited
+        default_token = DEFAULT_API_VERSION_VAR.set(None)
         try:
             if version is None:
                 # These sockets were already reachable before WebSocket version picking existed,

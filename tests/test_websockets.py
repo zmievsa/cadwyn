@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from typing import Annotated, Literal
 
 import anyio
+import httpx
 import pytest
 from fastapi import Depends, Request, WebSocket
 from fastapi.testclient import TestClient
@@ -242,6 +243,34 @@ def test__unversioned_websocket__empty_preselected_version__should_connect_and_p
     with TestClient(preselect) as client, client.websocket_connect("/plain") as websocket:
         assert websocket.receive_json() == {"version": "", "scope": ""}
     assert after == [""]
+
+
+def test__versioned_websocket__preselected_version_after_http_request_with_default__should_not_use_unversioned_routes():
+    versions = VersionBundle(Version("2024-02-01"), Version("2024-01-01"))
+    app = Cadwyn(versions=versions, api_version_default_value="2024-01-01")
+    router = VersionedAPIRouter()
+
+    @router.websocket("/ws")
+    async def versioned(websocket: WebSocket):
+        await websocket.accept()
+        await websocket.send_json("versioned")
+
+    @app.websocket("/ws")
+    async def unversioned(websocket: WebSocket):  # pragma: no cover # It must not get the connection
+        await websocket.accept()
+        await websocket.send_json("unversioned")
+
+    app.generate_and_include_versioned_routers(router)
+
+    async def preselect(scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "websocket":
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+                await client.get("/")
+            versions.api_version_var.set("2024-02-01")
+        await app(scope, receive, send)
+
+    with TestClient(preselect) as client, client.websocket_connect("/ws") as websocket:
+        assert websocket.receive_json() == "versioned"
 
 
 @pytest.mark.parametrize("preselected", [None, "2024-01-15"])
