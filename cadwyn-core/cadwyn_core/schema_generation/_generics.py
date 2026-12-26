@@ -23,7 +23,6 @@ from ._annotation_evaluation import (
     _eval_forward_refs,
     _get_extra_fields_annotation,
     _get_typevar_fallbacks,
-    _is_type_position_in_generic,
 )
 
 if TYPE_CHECKING:
@@ -101,17 +100,10 @@ def _get_typevar_uses(
                 if alias_key not in visited_aliases:
                     visited_aliases[alias_key] = alias
                     pending.append((_get_type_alias_value(alias), owner, alias_ignored, is_extra))
-            # The args of a type alias replace its parameters in its value
-            pending.extend(
-                reversed(
-                    [
-                        (arg, owner, ignored, is_extra)
-                        for index, arg in enumerate(args)
-                        if alias is origin
-                        or (_is_type_position_in_generic(origin, index) and origin is not collections.abc.Callable)
-                    ]
-                )
-            )
+            # The args of a type alias replace its parameters in its value. Pydantic only checks that the value of
+            # `Callable[[T], T]` can be called. Any other generic, such as a dataclass, can validate with its args
+            if origin is not collections.abc.Callable:
+                pending.extend((arg, owner, ignored, is_extra) for arg in reversed(args))
     return found
 
 
