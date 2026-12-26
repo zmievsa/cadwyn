@@ -62,6 +62,7 @@ class VersionBundle:
             version_change: version.value for version in self.versions for version_change in version.changes
         }
         self._version_values_set: set[str] = set()
+        version_changes: set[type[VersionChange]] = set()
         for version in self.versions:
             if version.value not in self._version_values_set:
                 self._version_values_set.add(version.value)
@@ -71,12 +72,12 @@ class VersionBundle:
                     f"{VersionBundle.__name__}: '{version.value}'.",
                 )
             for version_change in version.changes:
-                if version_change._bound_version_bundle is not None:
+                if version_change._bound_version_bundle is not None or version_change in version_changes:
                     raise CadwynStructureError(
                         f"You tried to bind version change '{version_change.__name__}' to two different versions. "
                         "It is prohibited.",
                     )
-                version_change._bound_version_bundle = self
+                version_changes.add(version_change)
         if not self.versions:
             raise CadwynStructureError("You must define at least one non-head version in a VersionBundle.")
 
@@ -86,6 +87,9 @@ class VersionBundle:
                 "Version changes are defined to migrate to/from a previous version so you "
                 "cannot define one for the very first version.",
             )
+        # Only a valid bundle can bind its changes. Otherwise, no other bundle could use them after an error
+        for version_change in version_changes:
+            version_change._bound_version_bundle = self
 
     def __iter__(self) -> Iterator[Version]:
         yield from self.versions
