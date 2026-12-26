@@ -273,6 +273,27 @@ class TestVersionChangeWithSideEffects:
 
 
 class TestVersionBundle:
+    @pytest.mark.parametrize("invalid", ["duplicate_version", "changes_in_first_version", "change_in_two_versions"])
+    def test__init__after_invalid_bundle_with_the_same_changes__should_bind_them(self, invalid: str):
+        class DummyChange(VersionChangeWithSideEffects):
+            description = "dummy description"
+            instructions_to_migrate_to_previous_version = ()
+
+        newer = Version("2001-01-01", DummyChange)
+        invalid_versions = {
+            "duplicate_version": (newer, Version("2001-01-01")),
+            "changes_in_first_version": (newer,),
+            "change_in_two_versions": (newer, Version("2000-06-01", DummyChange), Version("2000-01-01")),
+        }
+        with pytest.raises(CadwynStructureError):
+            VersionBundle(*invalid_versions[invalid])
+        with pytest.raises(CadwynError, match="was never bound to any version"):
+            assert DummyChange.is_applied
+
+        versions = VersionBundle(newer, Version("2000-01-01"))
+        versions.api_version_var.set("2000-01-01")
+        assert DummyChange.is_applied is False
+
     def test__init__incorrectly_sorted_versions(self, api_version_var: ContextVar[Union[str, None]]):
         with pytest.raises(
             CadwynStructureError,
