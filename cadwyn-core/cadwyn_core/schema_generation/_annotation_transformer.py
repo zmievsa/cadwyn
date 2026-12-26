@@ -543,7 +543,8 @@ class _AnnotationTransformer:
             copied = factory(param.__name__, **{kind: versioned_values[0]}, **variance)
         copied.__module__ = param.__module__
         with contextlib.suppress(TypeError):
-            generator.typevar_copies[key] = copied
+            # Another thread could have copied it meanwhile
+            copied = generator.typevar_copies.setdefault(key, copied)
         return copied
 
     def _change_version_of_typevar_values(self, values: tuple[Any, ...]) -> tuple[Any, ...]:
