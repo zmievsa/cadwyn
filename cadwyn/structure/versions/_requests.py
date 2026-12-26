@@ -18,7 +18,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.datastructures import FormData
 
-from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY, CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn_core.exceptions import (
     CadwynHeadRequestValidationError,
 )
@@ -109,6 +109,7 @@ async def _migrate_request(
     request.scope["headers"] = tuple((key.encode(), value.encode()) for key, value in request_info.headers.items())
     del request._headers
     # This gives us the ability to tell the user whether cadwyn is running its dependencies or FastAPI
+    request.scope[CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY] = "cadwyn"
     CURRENT_DEPENDENCY_SOLVER_VAR.set("cadwyn")
 
     form_model_lookup = _FormModelLookup(head_dependant)
