@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import html
 import inspect
 import logging
 import re
@@ -1386,6 +1387,19 @@ def test__get_docs__with_root_path__should_link_to_reachable_versioned_docs(
     versioned_docs = client.get(f"{app_url}{docs_url}?version=2022-11-16")
     assert versioned_docs.status_code == 200
     assert f"{server_root_path}{mount_path}/openapi.json?version=2022-11-16" in versioned_docs.text
+
+
+@pytest.mark.parametrize("docs_url", ["/docs", "/redoc"])
+def test__get_docs__with_url_syntax_in_versions__links_should_lead_to_docs_of_versions(docs_url: str):
+    versions = {"2.0+build", "1.5&beta", "1.0#1"}
+    app = Cadwyn(versions=VersionBundle(*map(Version, versions)), api_version_format="string")
+    client = TestClient(app)
+
+    links = re.findall(r'<a href="([^"]*)"', client.get(docs_url).text)
+    docs = [client.get(html.unescape(link)).text for link in links]
+    openapi_urls = [url for page in docs for url in re.findall(r"/openapi\.json\?version=[^\"']*", page)]
+
+    assert {client.get(url).json()["info"]["version"] for url in openapi_urls} == versions
 
 
 def test__mount__static_files__should_serve_file(tmp_path):
