@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import http
 import json
@@ -18,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette._utils import is_async_callable
+from typing_extensions import override
 
 from cadwyn_core.exceptions import CadwynError
 from cadwyn_core.structure.common import Endpoint
@@ -49,6 +51,129 @@ def _rescue_response(response_field: ModelField, head_response_model: object, co
     of its value.
     """
     return _keep_restored_dumps_of_head_models(_rescue_body(response_field, data), data, head_response_model, content)
+
+
+_NOT_DECODED = object()
+
+
+class _ReturnedResponseInfo(ResponseInfo):
+    """The `ResponseInfo` of a `Response` object that the endpoint has returned.
+
+    It decodes the body when a migration asks for it, so without one, the body reaches the client as it is, even if
+    it can't be decoded.
+    """
+
+    __slots__ = ("_body", "_decoded_body", "_is_json")
+
+    def __init__(self, response: FastapiResponse) -> None:
+        self._body: Any = _NOT_DECODED
+        self._decoded_body: Any = _NOT_DECODED
+        # Only a body that we have decoded as JSON can be encoded back as JSON. The others stay text or bytes
+        self._is_json = False
+        self._response = response
+
+    @property
+    @override
+    def body(self) -> Any:
+        if self._decoded_body is _NOT_DECODED:
+            self._body = self._decoded_body = self._decode()
+        return self._body
+
+    @body.setter
+    @override
+    def body(self, value: Any) -> None:
+        if self._decoded_body is _NOT_DECODED:
+            self._decoded_body = self._decode()
+        self._body = value
+
+    def _decode(self) -> Any:
+        # TODO (https://github.com/zmievsa/cadwyn/issues/125): Add support for migrating `StreamingResponse`
+        # TODO (https://github.com/zmievsa/cadwyn/issues/126): Add support for migrating `FileResponse`
+        # Starlette breaks Liskov Substitution principle and doesn't define `body` for them
+        body = getattr(self._response, "body", None)
+        if not body or isinstance(self._response, StreamingResponse | FileResponse):
+            return None
+        if isinstance(body, memoryview):
+            body = bytes(body)
+        if isinstance(self._response, JSONResponse) and isinstance(body, str | bytes):
+            # A subclass can render something else, e.g. compressed JSON
+            with contextlib.suppress(ValueError):
+                decoded_body = json.loads(body)
+                self._is_json = True
+                return decoded_body
+        if isinstance(body, bytes):  # pragma: no branch # I don't see a good use case for other types yet
+            # E.g. an image, or a charset that isn't an encoding of text
+            with contextlib.suppress(UnicodeError, LookupError):
+                return body.decode(self._response.charset)
+        return body
+
+    def _is_body_unchanged(self) -> bool:
+        """Return whether the response still has the body that the endpoint has given it"""
+        body = getattr(self._response, "body", None)
+        if not isinstance(body, bytes | memoryview):
+            # We encode the others, such as the string that a subclass of `Response` renders
+            return False
+        if self._decoded_body is _NOT_DECODED:
+            return True
+        if not self._is_json or isinstance(self._body, bytes):
+            return type(self._body) is type(self._decoded_body) and self._body == self._decoded_body
+        if type(self._response).render is JSONResponse.render and not isinstance(self._body, str):
+            # `_encode_body` gives the same bytes, so we don't have to find out
+            return False
+        # Migrations usually change the JSON in place. A subclass can write it differently, e.g. with indentation
+        return json.dumps(self._body) == json.dumps(json.loads(bytes(body)))
+
+    def _is_sent_as_text(self) -> bool:
+        """Return whether clients get a JSON string without its quotes because of the content type of the response"""
+        return (
+            isinstance(self._response, JSONResponse)
+            and self.headers.get("content-type") != "application/json"
+            and isinstance(self.body, str)
+            and self._is_json
+        )
+
+    def _update_response(self) -> None:
+        """Give the response the body that the migrations have left"""
+        if self._is_sent_as_text() or not self._is_body_unchanged():
+            _set_body(self, is_json=self._is_json)
+        elif self._response.body:
+            _update_content_length(self)
+
+
+def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
+    # a webserver (uvicorn for instance) calculates the body at the endpoint level.
+    # if an endpoint returns no "body", its content-length will be set to 0
+    # json.dumps(None) results into "null", and content-length should be 4,
+    # but it was already calculated to 0 which causes
+    # `RuntimeError: Response content longer than Content-Length` or
+    # `Too much data for declared Content-Length`, based on the protocol
+    # which is why we skip the None case.
+
+    # We skip cases without "body" attribute because of StreamingResponse and FileResponse
+    # that do not have it. We don't support it too.
+    body, response = response_info.body, response_info._response
+    if body is None or not hasattr(response, "body"):
+        return
+    if isinstance(body, bytes):
+        response.body = body
+    elif isinstance(body, str) and (not is_json or response.headers.get("content-type") != "application/json"):
+        response.body = body.encode(response.charset)
+    else:
+        response.body = json.dumps(
+            body,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=None,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    _update_content_length(response_info)
+
+
+def _update_content_length(response_info: ResponseInfo) -> None:
+    if response_info.headers.get("content-length") is not None:
+        # It makes sense to re-calculate content length because the previously calculated one
+        # might slightly differ. If it differs -- uvicorn will break.
+        response_info.headers["content-length"] = str(len(response_info._response.body))
 
 
 async def _convert_endpoint_response_to_version(  # noqa: C901
@@ -87,38 +212,16 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     if api_version is None:
         return response_or_response_body
 
-    # Whether Cadwyn decoded the body of the returned response as JSON. Only such a body can be encoded back as JSON,
-    # so the body of any other response that stays text reaches the client as the bytes that the endpoint returned.
-    body_is_json = False
     if isinstance(response_or_response_body, FastapiResponse):
-        # TODO (https://github.com/zmievsa/cadwyn/issues/125): Add support for migrating `StreamingResponse`
-        # TODO (https://github.com/zmievsa/cadwyn/issues/126): Add support for migrating `FileResponse`
-        # Starlette breaks Liskov Substitution principle and
-        # doesn't define `body` for `StreamingResponse` and `FileResponse`
-        if isinstance(response_or_response_body, StreamingResponse | FileResponse):
-            body = None
-        elif response_or_response_body.body:
-            if (isinstance(response_or_response_body, JSONResponse) or raised_exception is not None) and isinstance(
-                response_or_response_body.body, str | bytes
-            ):
-                body = json.loads(response_or_response_body.body)
-                body_is_json = True
-            elif isinstance(response_or_response_body.body, bytes):
-                body = response_or_response_body.body.decode(response_or_response_body.charset)
-            else:  # pragma: no cover # I don't see a good use case here yet
-                body = response_or_response_body.body
+        if raised_exception is not None:
+            response_info = ResponseInfo(response_or_response_body, json.loads(bytes(response_or_response_body.body)))
         else:
-            body = None
-            # TODO (https://github.com/zmievsa/cadwyn/issues/51): Only do this if there are migrations
-
-        response_info = ResponseInfo(response_or_response_body, body)
+            response_info = _ReturnedResponseInfo(response_or_response_body)
     else:
         if fastapi_response_dependency.status_code is not None:
             status_code = fastapi_response_dependency.status_code
         elif route.status_code is not None:
             status_code = route.status_code
-        elif raised_exception is not None:
-            raise NotImplementedError
         else:
             status_code = 200
         fastapi_response_dependency.status_code = status_code
@@ -150,37 +253,12 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
         ),
     )
 
-    if isinstance(response_or_response_body, FastapiResponse):
-        # a webserver (uvicorn for instance) calculates the body at the endpoint level.
-        # if an endpoint returns no "body", its content-length will be set to 0
-        # json.dumps(None) results into "null", and content-length should be 4,
-        # but it was already calculated to 0 which causes
-        # `RuntimeError: Response content longer than Content-Length` or
-        # `Too much data for declared Content-Length`, based on the protocol
-        # which is why we skip the None case.
-
-        # We skip cases without "body" attribute because of StreamingResponse and FileResponse
-        # that do not have it. We don't support it too.
-        if response_info.body is not None and hasattr(response_info._response, "body"):
-            # TODO (https://github.com/zmievsa/cadwyn/issues/51): Only do this if there are migrations
-            if isinstance(response_info.body, str) and (
-                not body_is_json or response_info._response.headers.get("content-type") != "application/json"
-            ):
-                response_info._response.body = response_info.body.encode(response_info._response.charset)
-            else:
-                response_info._response.body = json.dumps(
-                    response_info.body,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    indent=None,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            if response_info.headers.get("content-length") is not None:
-                # It makes sense to re-calculate content length because the previously calculated one
-                # might slightly differ. If it differs -- uvicorn will break.
-                response_info.headers["content-length"] = str(len(response_info._response.body))
-
-        if raised_exception is not None and response_info.status_code >= 400:
+    if isinstance(response_info, _ReturnedResponseInfo):
+        response_info._update_response()
+        return response_info._response
+    if raised_exception is not None:
+        _set_body(response_info, is_json=True)
+        if response_info.status_code >= 400:
             if isinstance(response_info.body, dict) and "detail" in response_info.body:
                 detail = response_info.body["detail"]
             else:
