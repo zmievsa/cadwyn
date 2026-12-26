@@ -15,7 +15,7 @@ from typing import Annotated, Any, ClassVar, Generic, Optional, TypeVar, Union
 import pytest
 from fastapi import Body, Depends
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, ValidationError, create_model
 from typing_extensions import TypeAliasType, override
 from typing_extensions import TypeVar as ExtensionsTypeVar
 
@@ -1371,6 +1371,94 @@ def test__generate_versioned_models__bare_generic_whose_nested_models_share_a_qu
     assert old.model_validate(body).model_dump(exclude_unset=True) == body
     with pytest.raises(ValidationError):
         old.model_validate({"first": {"name": 1}, "second": {"name": "second", "child": {"name": "latest"}}})
+
+
+class DeferredItem(BaseModel):
+    model_config = ConfigDict(defer_build=True)
+    name: str
+
+
+DeferredItem.model_rebuild()
+_DeferredT = TypeVar("_DeferredT", bound=DeferredItem)
+_DeferredUnionT = TypeVar("_DeferredUnionT", bound=Union[DeferredItem, int])
+_RecursiveItems = TypeAliasType("_RecursiveItems", Union[DeferredItem, list["_RecursiveItems"]])
+_DeferredAliasT = TypeVar("_DeferredAliasT", bound=_RecursiveItems)
+_DeferredNodeT = TypeVar("_DeferredNodeT", bound="DeferredNode")
+
+
+class DeferredBoundPage(BaseModel, Generic[_DeferredT]):
+    item: _DeferredT
+
+
+class DeferredBoundListPage(BaseModel, Generic[_DeferredT]):
+    item: list[_DeferredT]
+
+
+class DeferredPageWithDeferredBound(BaseModel, Generic[_DeferredT]):
+    model_config = ConfigDict(defer_build=True)
+    item: _DeferredT
+
+
+class NestedDeferredBoundPage(BaseModel, Generic[_DeferredT]):
+    page: DeferredBoundPage[_DeferredT]
+
+
+class BareDeferredBoundPageField(BaseModel):
+    page: DeferredBoundPage
+
+
+class DeferredUnionBoundPage(BaseModel, Generic[_DeferredUnionT]):
+    item: _DeferredUnionT
+
+
+class DeferredAliasBoundPage(BaseModel, Generic[_DeferredAliasT]):
+    item: _DeferredAliasT
+
+
+class DeferredNode(BaseModel, Generic[_DeferredNodeT]):
+    model_config = ConfigDict(defer_build=True)
+    name: str
+    child: Optional[_DeferredNodeT] = None
+
+
+class DeferredNodeField(BaseModel):
+    node: DeferredNode
+
+
+class SerializeAsAnyField(BaseModel):
+    item: SerializeAsAny[DeferredItem]
+
+
+class SerializeAsAnyItems(BaseModel):
+    items: dict[str, SerializeAsAny[DeferredItem]]
+
+
+# Pydantic before 2.14 serializes these fields with the serializers of the values' classes, which it fails to do
+# if nothing has built the classes yet
+@pytest.mark.parametrize(
+    ("model", "body"),
+    [
+        (DeferredBoundPage, {"item": {"name": 1}}),
+        (DeferredBoundListPage, {"item": [{"name": 1}]}),
+        (DeferredPageWithDeferredBound, {"item": {"name": 1}}),
+        (NestedDeferredBoundPage, {"page": {"item": {"name": 1}}}),
+        (BareDeferredBoundPageField, {"page": {"item": {"name": 1}}}),
+        (DeferredUnionBoundPage, {"item": {"name": 1}}),
+        (DeferredAliasBoundPage, {"item": [[{"name": 1}]]}),
+        (DeferredNodeField, {"node": {"name": 1, "child": {"name": 2, "child": None}}}),
+        (SerializeAsAnyField, {"item": {"name": 1}}),
+        (SerializeAsAnyItems, {"items": {"a": {"name": 1}}}),
+    ],
+)
+def test__generate_versioned_models__models_with_defer_build_in_typevar_bounds_or_serialize_as_any__should_be_dumped(
+    model: type[BaseModel], body: dict[str, Any], create_runtime_schemas: CreateRuntimeSchemas
+):
+    schemas = create_runtime_schemas(
+        version_change(
+            schema(DeferredItem).field("name").had(type=int), schema(DeferredNode).field("name").had(type=int)
+        )
+    )
+    assert schemas["2000-01-01"][model].model_validate(body).model_dump() == body
 
 
 def test__generate_versioned_models__bare_generic_whose_nested_model_has_no_module__should_validate_old_model(

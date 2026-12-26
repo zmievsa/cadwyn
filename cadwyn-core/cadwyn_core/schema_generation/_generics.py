@@ -19,8 +19,10 @@ from cadwyn_core._utils import (
 )
 
 from ._annotation_evaluation import (
+    _build_models_in_annotation,
     _eval_forward_refs,
     _get_extra_fields_annotation,
+    _get_typevar_fallbacks,
     _is_type_position_in_generic,
 )
 
@@ -34,6 +36,19 @@ if TYPE_CHECKING:
     from ._schema_generator import (
         SchemaGenerator,
     )
+
+
+def _build_models_of_typevar_bounds(model: type[BaseModel]) -> None:  # pragma: no cover # Pydantic < 2.14
+    """Build the models that the generic used without type args validates as the bounds of its TypeVars.
+
+    See _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS.
+    """
+    for param, owners in _get_typevar_uses(model).items():
+        kind, values = _get_typevar_fallbacks(param)
+        if kind == "bound":
+            for owner in owners:
+                for value in values:
+                    _build_models_in_annotation(_eval_forward_refs(value, owner))
 
 
 def _get_typevar_uses(
