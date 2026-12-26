@@ -16,6 +16,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 - A request that sends an API version is no longer answered by unversioned routes when it inherits the context variables of an earlier request that got `api_version_default_value`. If both had a route for the path, the client silently got the response of the unversioned one, or a 200 where there should be a 404. It happened to requests that clients pipeline on one connection to uvicorn, and to requests that an in-process client, such as `httpx.ASGITransport`, sends from one task.
 - If Cadwyn fails to initialize the app after it has added the routes of some versions, it now removes them, because the next request initializes the app again. Before, every try added these routes once more, so an app that failed for every request kept growing, and an app that recovered had duplicate routes in `app.routes`.
 - An app whose first requests arrive in several threads at once, e.g. on a server that runs an event loop per thread and sends no `lifespan` events, now adds the routes of its versions only once. Before, every thread added them again, so `app.routes` had duplicates and generating OpenAPI warned about duplicate operation ids.
+- `endpoint(...).had(path=...)` now accepts paths with convertors, such as `/files/{file_path:path}`, for HTTP routes. It raised a `RouterPathParamsModifiedError` because it took `file_path:path` for the name of another path parameter.
 
 ## [9.2.3]
 
