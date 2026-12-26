@@ -29,6 +29,7 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import Lifespan, Receive, Scope, Send
 from typing_extensions import override
 
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY, CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.middleware import (
     APIVersionFormat,
@@ -353,16 +354,23 @@ class Cadwyn(FastAPI):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._cadwyn_initialized:
             self._cadwyn_initialize()
-        if scope["type"] != "http":
-            await super().__call__(scope, receive, send)
-            return
-        # We close the uploads after everything else, including FastAPI's own closing of them and background tasks
-        uploads = _UploadsToClose()
-        scope[_UPLOADS_TO_CLOSE_SCOPE_KEY] = uploads
+        # The request can start in the context, or even with the scope, of another one that calls this app
+        solver_of_context = CURRENT_DEPENDENCY_SOLVER_VAR.get("fastapi")
+        CURRENT_DEPENDENCY_SOLVER_VAR.set("fastapi")
+        scope.pop(CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY, None)
         try:
-            await super().__call__(scope, receive, send)
+            if scope["type"] != "http":
+                await super().__call__(scope, receive, send)
+                return
+            # We close the uploads after everything else, including FastAPI's own closing of them and background tasks
+            uploads = _UploadsToClose()
+            scope[_UPLOADS_TO_CLOSE_SCOPE_KEY] = uploads
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await uploads.close()
         finally:
-            await uploads.close()
+            CURRENT_DEPENDENCY_SOLVER_VAR.set(solver_of_context)
 
     def _cadwyn_initialize(self) -> None:
         try:

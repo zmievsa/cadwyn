@@ -1451,6 +1451,57 @@ def test__background_tasks():
         assert background_task_data == ("test@example.com", "some notification")
 
 
+@pytest.mark.parametrize("passes_its_scope", [False, True])
+def test__current_dependency_solver__cadwyn_app_called_from_endpoint_of_another__should_tell_both_runs(
+    passes_its_scope: bool,
+):
+    solvers: list[tuple[str, str]] = []
+
+    async def dependency(solver: Annotated[str, Depends(current_dependency_solver)]) -> None:
+        # The app of the endpoint must not matter to calls without FastAPI either
+        solvers.append((solver, await current_dependency_solver()))
+
+    inner_router = VersionedAPIRouter()
+
+    @inner_router.get("/test", dependencies=[Depends(dependency)])
+    async def inner_endpoint(): ...
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def endpoint(request: Request) -> str:
+        async def call_inner_app(scope: Any, receive: Any, send: Any) -> None:
+            await inner_app({**request.scope} if passes_its_scope else scope, receive, send)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(call_inner_app), base_url="http://test", headers=BASIC_HEADERS
+        ) as client:
+            assert (await client.get("/test")).status_code == 200
+        return await current_dependency_solver()
+
+    inner_app = _client_of(inner_router).app
+
+    assert _client_of(router).get("/test", headers=BASIC_HEADERS).json() == "cadwyn"
+    assert solvers == [("fastapi", "fastapi"), ("cadwyn", "cadwyn")]
+
+
+def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_app__should_be_fastapi():
+    fastapi_app = FastAPI()
+
+    @fastapi_app.get("/test")
+    async def fastapi_endpoint(solver: Annotated[str, Depends(current_dependency_solver)]) -> str:
+        return solver
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def endpoint() -> str:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(fastapi_app), base_url="http://test") as client:
+            return (await client.get("/test")).json()
+
+    assert _client_of(router).get("/test", headers=BASIC_HEADERS).json() == "fastapi"
+
+
 def _add_background_task(
     background_tasks: BackgroundTasks, solver: Annotated[str, Depends(current_dependency_solver)]
 ) -> None:
