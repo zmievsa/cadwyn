@@ -1,4 +1,5 @@
 import functools
+import threading
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import date
@@ -196,6 +197,7 @@ class Cadwyn(FastAPI):
         self.openapi_customizer = openapi_customizer
         self.run_background_tasks_of_latest_version_dependencies = run_background_tasks_of_latest_version_dependencies
         self._cadwyn_initialized = False
+        self._initialization_lock = threading.Lock()
 
         # FastAPI keeps unknown keyword arguments in app.extra, so a removed argument would be ignored without this
         if "api_version_header_name" in extra:
@@ -353,7 +355,10 @@ class Cadwyn(FastAPI):
     @override
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._cadwyn_initialized:
-            self._cadwyn_initialize()
+            # Some servers run an event loop per thread, so several first requests can get here at the same time
+            with self._initialization_lock:
+                if not self._cadwyn_initialized:
+                    self._cadwyn_initialize()
         # The request can start in the context, or even with the scope, of another one that calls this app
         solver_of_context = CURRENT_DEPENDENCY_SOLVER_VAR.get("fastapi")
         CURRENT_DEPENDENCY_SOLVER_VAR.set("fastapi")

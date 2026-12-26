@@ -5,8 +5,10 @@ import inspect
 import logging
 import re
 import threading
+import time
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Annotated, Any, Literal, cast
@@ -2470,3 +2472,33 @@ def test__cadwyn_initialization__first_request_fails_and_next_one_succeeds__shou
         "/openapi.json",
         "/new",
     ]
+
+
+def test__cadwyn_initialization__first_requests_in_several_threads__should_have_routes_only_once():
+    threads_count = 4
+    are_threads_ready = threading.Barrier(threads_count)
+
+    def generate_unique_id(route: APIRoute) -> str:
+        time.sleep(0.01)  # Lets the other threads run while the app adds its routes
+        return route.name
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2022-02-02"), Version("2021-01-01")),
+        generate_unique_id_function=generate_unique_id,
+    )
+    router = VersionedAPIRouter()
+    router.get("/first")(lambda: "first")
+    router.get("/second")(lambda: "second")
+    app.generate_and_include_versioned_routers(router)
+
+    def send_request(_: int) -> Any:
+        client = TestClient(app)
+        are_threads_ready.wait(timeout=10)
+        return client.get("/second", headers={"x-api-version": "2021-01-01"}).json()
+
+    with ThreadPoolExecutor(threads_count) as executor:
+        assert list(executor.map(send_request, range(threads_count))) == ["second"] * threads_count
+
+    for router_of_version in app.router.versioned_routers.values():
+        paths = [cast("APIRoute", route).path for route in router_of_version.routes]
+        assert paths == ["/openapi.json", "/first", "/second"]
