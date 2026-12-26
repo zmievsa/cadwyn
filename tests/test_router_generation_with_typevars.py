@@ -4,10 +4,12 @@ That is the parameters of generics used without type args (e.g. `Page` instead o
 that partially parametrized generics and type aliases leave, and the TypeVars in the fields of non-generic models.
 """
 
+import dataclasses
 import inspect
 import json
 import sys
 import types
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import Annotated, Any, ClassVar, Generic, Optional, TypeVar, Union
@@ -219,6 +221,15 @@ class ShapeSecond(BaseModel, Generic[_ShapeT]):
 
 
 ShapeFirst.model_rebuild()
+
+
+@dataclasses.dataclass
+class ShapeBox(Generic[_ShapeT]):
+    item: _ShapeT
+
+
+class ShapeWithDataclass(BaseModel, Generic[_ShapeT]):
+    box: ShapeBox[_ShapeT]
 
 
 class ShapeWithClassVar(BaseModel, Generic[_ShapeT]):
@@ -577,6 +588,7 @@ def test__router_generation__typevar_in_non_generic_model__should_validate_and_d
             id="mutual_recursion",
         ),
         pytest.param(ShapeWithClassVar, {"item": {"name": 1}}, id="class_var"),
+        pytest.param(ShapeWithDataclass, {"box": {"item": {"name": 1}}}, id="dataclass"),
     ],
 )
 def test__generate_versioned_models__unparametrized_generic_shapes__should_validate_old_model(
@@ -1557,6 +1569,23 @@ def test__generate_versioned_models__typed_extras_with_typevar_of_partially_para
     # Pydantic versions differ in how they substitute parameters in the typed extras of parametrizations
     with pytest.raises(SchemaGenerationError, match=r"typed extra fields.*_TypedExtrasItemT.*2000-01-01"):
         schemas["2000-01-01"][TypedExtrasPage[int, _TypedExtrasItemT]]
+
+
+def test__generate_versioned_models__typed_extras_with_typevar_only_in_callable__should_keep_accepting_callables(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    class Hooks(BaseModel, Generic[_TypedExtrasOtherT, _TypedExtrasItemT]):
+        model_config = ConfigDict(extra="allow")
+        other: _TypedExtrasOtherT
+        __pydantic_extra__: dict[str, Callable[[], _TypedExtrasItemT]]  # ty: ignore[incompatible-mutable-override] # Typed extras.
+
+    schemas = create_runtime_schemas(version_change(schema(_TypedExtrasItem).field("name").had(type=int)))
+    old = schemas["2000-01-01"][Hooks[int, _TypedExtrasItemT]]
+
+    # Pydantic only checks that the value can be called, so the bound of the type variable validates nothing
+    assert old.model_validate({"other": 1, "hook": dict}).model_dump() == {"other": 1, "hook": dict}
+    with pytest.raises(ValidationError, match="Input should be callable"):
+        old.model_validate({"other": 1, "hook": {"name": 1}})
 
 
 def test__generate_versioned_models__typed_extras_with_typevar_of_non_generic_model__should_validate_old_model(
