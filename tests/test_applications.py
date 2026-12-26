@@ -1311,6 +1311,29 @@ def test__get_openapi__with_mounted_app__should_include_root_path_in_servers():
     assert "/my_api" in [server["url"] for server in servers]
 
 
+def test__get_openapi__with_different_root_paths__should_only_include_root_path_of_request_in_servers():
+    configured_servers = [{"url": "/configured"}]
+    root_app = FastAPI()
+    for mounted_app in (
+        Cadwyn(versions=VersionBundle(Version("2022-11-16"))),
+        Cadwyn(versions=VersionBundle(Version("2022-11-16")), servers=configured_servers),
+        FastAPI(servers=configured_servers),
+    ):
+        name = f"{type(mounted_app).__name__}{len(mounted_app.servers)}"
+        root_app.mount(f"/internal/{name}", mounted_app)
+        root_app.mount(f"/public/{name}", mounted_app)
+    client = TestClient(root_app)
+
+    def get_servers(path: str) -> list[dict[str, str]]:
+        return client.get(f"{path}/openapi.json?version=2022-11-16").json()["servers"]
+
+    for prefix in ("/internal", "/public", "/internal"):
+        assert get_servers(f"{prefix}/Cadwyn0") == [{"url": f"{prefix}/Cadwyn0"}]
+        for name in ("Cadwyn1", "FastAPI1"):
+            assert get_servers(f"{prefix}/{name}") == [{"url": f"{prefix}/{name}"}, {"url": "/configured"}]
+    assert configured_servers == [{"url": "/configured"}]
+
+
 def test__cadwyn__with_openapi_prefix__should_raise_type_error():
     with pytest.raises(TypeError, match=re.escape("unexpected keyword argument 'openapi_prefix'")):
         Cadwyn(versions=VersionBundle(Version("2022-11-16")), openapi_prefix="/my_api")

@@ -452,11 +452,12 @@ class Cadwyn(FastAPI):
             )
 
         # Add root path to servers when mounted as sub-app or proxy is used
-        urls = (server_data.get("url") for server_data in self.servers)
-        server_urls = {url for url in urls if url}
+        servers = self.servers
+        server_urls = {server_data.get("url") for server_data in servers}
         root_path = self._extract_root_path(req)
         if root_path and root_path not in server_urls and self.root_path_in_servers:
-            self.servers.insert(0, {"url": root_path})
+            # A new list for each request, like in FastAPI, because the next one can have another root path
+            servers = [{"url": root_path}, *servers]
 
         webhook_routes = None
         if version is not None and version in self._versioned_webhook_routers:
@@ -476,7 +477,7 @@ class Cadwyn(FastAPI):
             routes=routes,
             webhooks=webhook_routes,
             tags=tags,
-            servers=self.servers,
+            servers=servers,
             separate_input_output_schemas=self.separate_input_output_schemas,
         )
         # The API version header dependency of versioned routes defaults to their version so that requests
