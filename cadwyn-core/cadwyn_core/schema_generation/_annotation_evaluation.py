@@ -5,7 +5,7 @@ import sys
 import types
 import typing
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date, datetime, time, timedelta
 from typing import (
     Any,
@@ -16,7 +16,8 @@ from typing import (
     get_origin,
 )
 
-from pydantic import BaseModel
+import pydantic
+from pydantic import BaseModel, SerializeAsAny
 from pydantic._internal._config import ConfigWrapper
 from pydantic._internal._fields import rebuild_model_fields
 from pydantic._internal._generics import get_model_typevars_map
@@ -43,6 +44,46 @@ def _rebuild_model(model: type[BaseModel]) -> None:
     if model is not BaseModel:
         # An empty namespace makes sure that our local variables cannot be used to resolve the forward refs
         model.model_rebuild(raise_errors=False, _types_namespace={})
+
+
+# Pydantic serializes the values of the fields typed by a TypeVar with a bound or by SerializeAsAny with the serializers
+# of the values' classes. Before 2.14, it failed if it hadn't built such a class yet because of defer_build=True.
+# Pydantic builds a class when something uses it directly, which users only do with the latest models, so Cadwyn has to
+# build their copies. It builds only the ones in such fields: building all of them would defeat defer_build=True
+_PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS = tuple(map(int, pydantic.VERSION.split(".")[:2])) < (2, 14)
+
+
+def _build_models_in_annotation(annotation: Any) -> None:  # pragma: no cover # Pydantic < 2.14
+    for nested_annotation in _iter_nested_annotations(annotation):
+        if lenient_issubclass(nested_annotation, BaseModel):
+            _rebuild_model(nested_annotation)
+
+
+def _build_models_serialized_as_any(model: type[BaseModel]) -> None:  # pragma: no cover # Pydantic < 2.14
+    """Build the models in the SerializeAsAny fields of the model (see _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS)"""
+    for field in model.__pydantic_fields__.values():
+        for annotation in _iter_nested_annotations(_get_annotation_with_metadata(field)):
+            metadata = getattr(annotation, "__metadata__", ())
+            # It's a class at runtime, but an alias of Annotated for type checkers
+            if any(isinstance(item, SerializeAsAny) for item in metadata):  # ty: ignore[invalid-argument-type]
+                _build_models_in_annotation(annotation)
+
+
+def _iter_nested_annotations(annotation: Any) -> Iterator[Any]:  # pragma: no cover # Pydantic < 2.14
+    """Iterate over the annotation and everything in its args, following type aliases"""
+    from typing_inspection.typing_objects import is_typealiastype
+
+    pending = [annotation]
+    visited_aliases: list[Any] = []
+    while pending:
+        annotation = pending.pop()
+        yield annotation
+        pending.extend(get_args(annotation))
+        alias = annotation if is_typealiastype(annotation) else get_origin(annotation)
+        # Type aliases can be recursive
+        if is_typealiastype(alias) and not any(alias is visited_alias for visited_alias in visited_aliases):
+            visited_aliases.append(alias)
+            pending.append(_get_type_alias_value(alias))
 
 
 def _get_annotations_without_evaluating(obj: Any) -> dict[str, Any]:
