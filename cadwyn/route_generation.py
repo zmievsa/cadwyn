@@ -1,4 +1,3 @@
-import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy, deepcopy
@@ -17,6 +16,7 @@ import fastapi.routing
 from fastapi import APIRouter
 from fastapi.datastructures import _Unset
 from fastapi.routing import APIRoute, APIWebSocketRoute, _EffectiveRouteContext, _iter_routes_with_context
+from fastapi.utils import get_path_param_names
 from pydantic import BaseModel
 from starlette.routing import BaseRoute, compile_path
 from typing_extensions import TypeVar
@@ -657,7 +657,8 @@ def _apply_endpoint_had_instruction(
                         new_path_params.discard(parameter_name)
                 else:
                     original_path_params = {p.alias for p in original_route.dependant.path_params}
-                    new_path_params = set(re.findall(r"{(.*?)}", attr))
+                    # FastAPI also reads the names from the path without the convertors, such as `:path`
+                    new_path_params = get_path_param_names(compile_path(attr)[1])
                     if api_version_location == "path":
                         new_path_params.discard(api_version_parameter_name)
                 if new_path_params != original_path_params:

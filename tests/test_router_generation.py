@@ -371,6 +371,52 @@ def test__endpoint_had_another_path_variable(
         )
 
 
+@pytest.mark.parametrize(
+    ("path", "old_path", "url", "old_url", "expected"),
+    [
+        ("/v2/{item:path}", "/v1/{item:path}", "/v2/a/b", "/v1/a/b", "a/b"),
+        ("/v2/{item}", "/v1/{item:path}", "/v2/a", "/v1/a/b", "a/b"),
+        ("/v2/{item:int}", "/v1/{item}", "/v2/1", "/v1/a", "a"),
+    ],
+)
+def test__endpoint_had__path_with_convertors__should_serve_old_path(
+    path: str, old_path: str, url: str, old_url: str, expected: str
+):
+    router = VersionedAPIRouter()
+
+    @router.get(path)
+    async def get_item(item: int | str):
+        return item
+
+    app = Cadwyn(
+        versions=VersionBundle(
+            Version("2001-01-01", version_change(endpoint(path, ["GET"]).had(path=old_path))), Version("2000-01-01")
+        )
+    )
+    app.generate_and_include_versioned_routers(router)
+
+    with TestClient(app) as client:
+        assert client.get(url, headers={"x-api-version": "2001-01-01"}).status_code == 200
+        assert client.get(old_url, headers={"x-api-version": "2001-01-01"}).status_code == 404
+        assert client.get(old_url, headers={"x-api-version": "2000-01-01"}).json() == expected
+        assert client.get(url, headers={"x-api-version": "2000-01-01"}).status_code == 404
+
+
+def test__endpoint_had__path_with_convertors_and_another_param__should_raise_error():
+    router = VersionedAPIRouter()
+
+    @router.get("/v2/{item:path}")
+    async def get_item(item: str):  # pragma: no cover
+        return item
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(endpoint("/v2/{item:path}", ["GET"]).had(path="/v1/{file:path}"))),
+        Version("2000-01-01"),
+    )
+    with pytest.raises(RouterPathParamsModifiedError, match=re.escape("""from "['item']" to "['file']".""")):
+        generate_versioned_routers(router, versions=versions)
+
+
 def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise():
     app_router = VersionedAPIRouter(prefix="/{api_version}")
     sub_router = VersionedAPIRouter()
