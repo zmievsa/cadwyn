@@ -18,6 +18,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 - An app whose first requests arrive in several threads at once, e.g. on a server that runs an event loop per thread and sends no `lifespan` events, now adds the routes of its versions only once. Before, every thread added them again, so `app.routes` had duplicates and generating OpenAPI warned about duplicate operation ids.
 - `endpoint(...).had(path=...)` now accepts paths with convertors, such as `/files/{file_path:path}`, for HTTP routes. It raised a `RouterPathParamsModifiedError` because it took `file_path:path` for the name of another path parameter.
 - If `VersionBundle(...)` raises an error, its version changes can now be used in another `VersionBundle`. Before, some of them stayed bound to the invalid one, so the next bundle, such as in the next test or notebook cell, failed with "You tried to bind version change ... to two different versions".
+- Cadwyn now closes all uploads of a request, including the ones that migrations have added, even if closing one of them raises an error or if `asyncio.Task.cancel()`, e.g. from an `asyncio.timeout()`, arrives meanwhile. Before, the uploads after it stayed open. The error or the cancellation is raised as before, but only after closing all of them.
 
 ## [9.2.3]
 
