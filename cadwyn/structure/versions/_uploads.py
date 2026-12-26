@@ -220,17 +220,39 @@ class _UploadsToClose:
     async def close(self) -> None:
         # Background tasks and streams have finished by now, so nothing reads the uploads anymore. If FastAPI closes
         # its uploads after us, closing them again does nothing
+        error: Union[Exception, None] = None
+        cancellation: Union[BaseException, None] = None
         for upload in self._uploads.values():
-            if getattr(upload.file, "closed", False):
-                continue
-            with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True) as scope:
-                await upload.close()
-            if scope.cancelled_caught:
-                _logger.warning(
-                    "Cadwyn couldn't close the upload %r within %s seconds after the request, so it may stay open",
-                    upload.filename,
-                    _UPLOAD_CLOSE_TIMEOUT_SECONDS,
-                )
+            # An error or a cancellation must not leave the next uploads open, so we raise it after closing them.
+            # The shield doesn't stop `asyncio.Task.cancel()`, which can come before the file has started to close, so
+            # we try once more after it
+            for _ in range(2):
+                if getattr(upload.file, "closed", False):
+                    break
+                try:
+                    await _close_upload(upload)
+                except anyio.get_cancelled_exc_class() as exc:
+                    cancellation = exc
+                except Exception as exc:  # noqa: BLE001
+                    error = error or exc
+                    break
+                else:
+                    break
+        if cancellation is not None:
+            raise cancellation
+        if error is not None:
+            raise error
+
+
+async def _close_upload(upload: UploadFile) -> None:
+    with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True) as scope:
+        await upload.close()
+    if scope.cancelled_caught:
+        _logger.warning(
+            "Cadwyn couldn't close the upload %r within %s seconds after the request, so it may stay open",
+            upload.filename,
+            _UPLOAD_CLOSE_TIMEOUT_SECONDS,
+        )
 
 
 def _get_uploads_to_close(request: FastapiRequest) -> _UploadsToClose:

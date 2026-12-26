@@ -8539,6 +8539,74 @@ def test__uploads__file_close_failure__should_propagate_error_and_keep_context(t
     assert context.get() == "original"
 
 
+class _UploadWithFailingClose(UploadFile):
+    @override
+    async def close(self) -> None:
+        self.file.close()
+        raise OSError(f"{self.filename} failed")
+
+
+class _UploadThatIsCancelledTwice(UploadFile):
+    is_cancelled = False
+
+    @override
+    async def close(self) -> None:
+        if self.is_cancelled:
+            await super().close()
+        self.is_cancelled = True
+        task = asyncio.current_task()
+        assert task is not None
+        # Like a timeout or a server that shuts down
+        task.cancel()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    ("upload_classes", "expected_error", "expected_message"),
+    [
+        ((_UploadWithFailingClose, _UploadWithFailingClose), OSError, "0 failed"),
+        (
+            (_UploadThatIsCancelledTwice, _UploadThatIsCancelledTwice),
+            asyncio.CancelledError,
+            "^$",
+        ),
+        ((_UploadWithFailingClose, _UploadThatIsCancelledTwice), asyncio.CancelledError, "^$"),
+        ((_UploadThatIsCancelledTwice, _UploadWithFailingClose), asyncio.CancelledError, "^$"),
+    ],
+)
+def test__form_migration__with_uploads_whose_closing_fails_or_is_cancelled__should_close_the_other_uploads(
+    create_versioned_app: CreateVersionedApp,
+    router: VersionedAPIRouter,
+    upload_classes: tuple[type[UploadFile], ...],
+    expected_error: type[BaseException],
+    expected_message: str,
+):
+    uploads = [
+        upload_class(BytesIO(b"content"), filename=str(index))
+        for index, upload_class in enumerate((*upload_classes, UploadFile))
+    ]
+
+    @router.post("/test")
+    async def endpoint(name: str = Form()):
+        return name
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def add_uploads(request: RequestInfo) -> None:
+        assert request.form is not None
+        request.form.extend(("other", upload) for upload in uploads)
+
+    app = create_versioned_app(version_change(migrator=add_uploads))
+
+    async def send_request() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            await client.post("/test", data={"name": "a"}, headers={"x-api-version": "2000-01-01"})
+
+    with pytest.raises(expected_error, match=expected_message):
+        asyncio.run(send_request())
+
+    assert [upload.file.closed for upload in uploads] == [True, True, True]
+
+
 class _UploadThatNeverCloses(UploadFile):
     @override
     async def close(self) -> None:
