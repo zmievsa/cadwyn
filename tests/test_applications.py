@@ -2435,3 +2435,38 @@ def test__cadwyn_router__deleted__should_be_missing():
     del app.router
 
     assert not hasattr(app, "router")
+
+
+def test__cadwyn_initialization__first_request_fails_and_next_one_succeeds__should_have_routes_only_once():
+    class PathChange(VersionChange):
+        description = "The endpoint had another path"
+        instructions_to_migrate_to_previous_version = (endpoint("/new", ["GET"]).had(path="/old"),)
+
+    failures = [RuntimeError("Not ready yet")]
+
+    def generate_unique_id(route: APIRoute) -> str:
+        # The routes of the newer version are added before the ones of the older version
+        if route.path == "/old" and failures:
+            raise failures.pop()
+        return route.name
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2022-02-02", PathChange), Version("2021-01-01")),
+        generate_unique_id_function=generate_unique_id,
+    )
+    router = VersionedAPIRouter()
+    router.get("/new")(lambda: "response")
+    app.generate_and_include_versioned_routers(router)
+
+    client = TestClient(app)
+    with pytest.raises(RuntimeError, match="Not ready yet"):
+        client.get("/old", headers={"x-api-version": "2021-01-01"})
+    assert client.get("/old", headers={"x-api-version": "2021-01-01"}).json() == "response"
+
+    paths = [cast("APIRoute", route).path for route in app.routes]
+    unversioned_paths = ["/docs/oauth2-redirect", "/openapi.json", "/docs", "/redoc"]
+    assert paths == [*unversioned_paths, "/openapi.json", "/new", "/openapi.json", "/old"]
+    assert [cast("APIRoute", route).path for route in app.router.versioned_routers["2022-02-02"].routes] == [
+        "/openapi.json",
+        "/new",
+    ]

@@ -388,8 +388,17 @@ class Cadwyn(FastAPI):
             raise ImportError(
                 "You are likely missing an import from typing such as typing.Literal which causes RecursionError"
             ) from e
-        for version, router in generated_routers.endpoints.items():
-            self._add_versioned_routers(router, version=version)
+        routers = [self.router, *self.router.versioned_routers.values()]
+        routes_before = [list(router.routes) for router in routers]
+        try:
+            for version, router in generated_routers.endpoints.items():
+                self._add_versioned_routers(router, version=version)
+        except BaseException:
+            # The next request initializes the app again, so the versions that we've already added must not stay
+            for router, routes in zip(routers, routes_before, strict=True):
+                router.routes[:] = routes
+                router._mark_routes_changed()
+            raise
 
         for version, router in generated_routers.webhooks.items():
             self._versioned_webhook_routers[version] = router

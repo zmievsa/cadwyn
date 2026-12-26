@@ -14,6 +14,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 - The OpenAPI document no longer lists the root paths of earlier requests in `servers`. An app that is reachable under several root paths, e.g. behind two proxies or mounted twice, gave clients servers that don't work for them, and made internal paths public. Cadwyn also no longer changes the list that you pass as `servers`. Now each document only has the root path of its own request, like in FastAPI.
 - The links on `/docs` and `/redoc` now work for string versions with characters such as `+`, `&`, and `#`, e.g. `Version("2.0+build")`. They led to an empty page.
 - A request that sends an API version is no longer answered by unversioned routes when it inherits the context variables of an earlier request that got `api_version_default_value`. If both had a route for the path, the client silently got the response of the unversioned one, or a 200 where there should be a 404. It happened to requests that clients pipeline on one connection to uvicorn, and to requests that an in-process client, such as `httpx.ASGITransport`, sends from one task.
+- If Cadwyn fails to initialize the app after it has added the routes of some versions, it now removes them, because the next request initializes the app again. Before, every try added these routes once more, so an app that failed for every request kept growing, and an app that recovered had duplicate routes in `app.routes`.
 
 ## [9.2.3]
 
