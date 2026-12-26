@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import importlib.util
 import sys
@@ -989,6 +990,74 @@ def test__migrate_response_body__concurrently_for_generics__should_generate_mode
                 future.result()
     finally:
         sys.setswitchinterval(switch_interval)
+
+
+def test__generate_versioned_models__first_called_from_two_threads__should_return_same_models():
+    barriers: list[threading.Barrier] = []
+
+    class WaitsForOtherThread:
+        @classmethod
+        def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+            for barrier in barriers:
+                # It breaks if the other thread doesn't generate the models too
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    barrier.wait(timeout=5)
+
+    class User(WaitsForOtherThread, BaseModel):
+        name: str
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(schema(User).field("name").had(name="old_name"))),
+        Version("2000-01-01"),
+    )
+    barriers.append(threading.Barrier(2))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = executor.map(generate_versioned_models, [versions, versions])
+    barriers.clear()
+
+    assert first["2000-01-01"][User] is second["2000-01-01"][User]
+    assert generate_versioned_models(versions) is first
+    generate_versioned_models.cache_clear()
+    assert generate_versioned_models(versions)["2000-01-01"][User] is not first["2000-01-01"][User]
+
+
+def test__generate_versioned_models__fails_in_one_of_two_threads__should_return_models_of_the_other_one():
+    barriers: list[threading.Barrier] = []
+    failing_threads: list[int] = []
+
+    class FailsInOneThread:
+        @classmethod
+        def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+            for barrier in barriers:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    barrier.wait(timeout=5)
+                if threading.get_ident() in failing_threads:
+                    barrier.abort()
+                    raise RuntimeError("Failed in this thread")
+
+    class User(FailsInOneThread, BaseModel):
+        name: str
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(schema(User).field("name").had(name="old_name"))),
+        Version("2000-01-01"),
+    )
+    barriers.append(threading.Barrier(2))
+
+    def fail() -> None:
+        failing_threads.append(threading.get_ident())
+        generate_versioned_models(versions)
+
+    with ThreadPoolExecutor(max_workers=1) as failing_executor, ThreadPoolExecutor(max_workers=1) as executor:
+        failing = failing_executor.submit(fail)
+        generated = executor.submit(generate_versioned_models, versions).result()
+        with pytest.raises(RuntimeError, match="Failed in this thread"):
+            failing.result()
+        barriers.clear()
+
+        assert "old_name" in generated["2000-01-01"][User].model_fields
+        assert failing_executor.submit(generate_versioned_models, versions).result() is generated
 
 
 def test__router_generation__generic_arg_with_annotations_that_cannot_be_rebuilt__should_use_arg_from_version(

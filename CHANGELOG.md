@@ -9,6 +9,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if the endpoint of a Cadwyn app sends the request to another app in the same process, e.g. with `httpx.ASGITransport`. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
 - Routes no longer get a wrong version of a model for as long as the app lives if another thread asks Cadwyn for models of the same `VersionBundle` while the app starts, e.g. with `migrate_response_body()` or by starting a second app. Mostly generics used without type args, such as `Page` instead of `Page[Item]`, silently validated requests of older versions without the changes of these versions. The same could happen to the models that the other thread asked for.
+- `generate_versioned_models()` returns the same models to every thread, also if several threads call it, `migrate_request()`, `migrate_response()`, or `migrate_response_body()` with a new `VersionBundle` at the same time. Each of them used to generate its own copies, so `migrate_request()` and `migrate_response()` could raise a `CadwynError` for an object of the right version. Now all of them get the copies of the thread that was the first to finish.
 
 ## [9.2.3]
 
