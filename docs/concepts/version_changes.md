@@ -199,6 +199,8 @@ Uploads stay open for background tasks, including the uploads that migrations ad
 * [set_cookie](https://starlette.dev/responses/#set-cookie)
 * [delete_cookie](https://starlette.dev/responses/#delete-cookie)
 
+If the endpoint returns a `Response` object, `body` is the decoded JSON of a `JSONResponse`, and the text of any other response. If the body can't be decoded, e.g. because it's an image, a PDF, or compressed, `body` is `bytes`. Migrations can also set it to `bytes`, which clients get as they are. If no migration changes the body, clients get exactly the bytes that the endpoint returned. The exception is a `JSONResponse` with a string, such as `JSONResponse("OK")`: if its `Content-Type` isn't exactly `application/json`, clients get the string without the quotes.
+
 #### Internal representations
 
 Sometimes you cannot migrate your data that easily, for example if your earlier versions stored **more data** than your newer versions or supported more data formats.

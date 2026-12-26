@@ -3,6 +3,7 @@ import collections
 import copy
 import dataclasses
 import gc
+import gzip
 import http.cookies
 import inspect
 import itertools
@@ -13954,11 +13955,51 @@ _RESPONSE_KINDS = [
 ]
 
 
-@pytest.mark.parametrize("endpoint", _RESPONSE_KINDS)
+class _IndentedJSONResponse(JSONResponse):
+    @override
+    def render(self, content: Any) -> bytes:
+        return json.dumps(content, indent=2).encode()
+
+
+class _CompressedJSONResponse(JSONResponse):
+    @override
+    def render(self, content: Any) -> bytes:
+        return gzip.compress(super().render(content), mtime=0)
+
+
+class _UTF16Response(Response):
+    charset = "utf-16"
+
+
+_IMAGE = b"\x89PNG\r\n\x1a\n\xff\xd8"
+
+# The bodies that Cadwyn can't decode, or that would change if it encoded them back
+_OPAQUE_RESPONSE_KINDS = [
+    pytest.param(lambda: Response(_IMAGE, media_type="image/png"), id="image"),
+    pytest.param(lambda: Response(memoryview(_IMAGE), media_type="image/png"), id="memoryview"),
+    pytest.param(
+        lambda: _CompressedJSONResponse({"a": 1}, headers={"content-encoding": "gzip"}), id="compressed_json_response"
+    ),
+    pytest.param(lambda: _UTF16Response(b"a\x00"), id="text_without_byte_order_mark"),
+    pytest.param(lambda: _IndentedJSONResponse({"a": [1, float("nan")]}), id="indented_json_with_nan"),
+]
+
+
+def _leave_response_as_is(response: ResponseInfo):
+    pass
+
+
+def _read_body(response: ResponseInfo):
+    assert response.body is not None or not response._response.body
+
+
+@pytest.mark.parametrize("migrate", [_leave_response_as_is, _read_body])
+@pytest.mark.parametrize("endpoint", [*_RESPONSE_KINDS, *_OPAQUE_RESPONSE_KINDS])
 def test__response_migrations__with_migration_that_leaves_response_as_is__should_return_what_fastapi_returns(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
     endpoint: Callable[[], Response],
+    migrate: Callable[[ResponseInfo], None],
 ):
     fastapi_router = APIRouter()
     fastapi_router.post("/test")(endpoint)
@@ -13968,7 +14009,7 @@ def test__response_migrations__with_migration_that_leaves_response_as_is__should
 
     @convert_response_to_previous_version_for("/test", ["POST"], migrate_http_errors=True)
     def response_converter(response: ResponseInfo):
-        pass
+        migrate(response)
 
     router.post("/test")(endpoint)
     clients = create_versioned_clients(version_change(resp=response_converter))
@@ -13984,11 +14025,14 @@ def test__response_migrations__with_migration_that_leaves_response_as_is__should
 @pytest.mark.parametrize(
     ("content_type", "body", "expected_content"),
     [
+        pytest.param("image/png", _IMAGE, _IMAGE, id="bytes"),
         pytest.param("text/plain; charset=utf-8", "id,name\n1,A\n", b"id,name\n1,A\n", id="text"),
         pytest.param("application/json", {"b": "é"}, '{"b":"é"}'.encode(), id="dict"),
     ],
 )
-@pytest.mark.parametrize("endpoint", _RESPONSE_KINDS)
+@pytest.mark.parametrize(
+    "endpoint", [*_RESPONSE_KINDS, pytest.param(lambda: _IndentedJSONResponse({"a": 1}), id="indented_json")]
+)
 def test__response_migrations__with_migration_that_replaces_body__should_return_the_new_body(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14015,6 +14059,43 @@ def test__response_migrations__with_migration_that_replaces_body__should_return_
     assert resp.headers.get("content-length") in {None, str(len(expected_content))}
 
 
+@pytest.mark.parametrize("migrate", [_leave_response_as_is, _read_body])
+@pytest.mark.parametrize("response_class", [JSONResponse, _IndentedJSONResponse])
+def test__response_migrations__with_json_string_that_becomes_plain_text__should_return_it_without_quotes(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    response_class: type[JSONResponse],
+    migrate: Callable[[ResponseInfo], None],
+):
+    @router.post("/test")
+    async def endpoint():
+        return response_class("abc")
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def response_converter(response: ResponseInfo):
+        migrate(response)
+        response.headers["content-type"] = "text/plain"
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+
+    resp_2000 = clients["2000-01-01"].post("/test")
+    assert (resp_2000.content, resp_2000.headers["content-length"]) == (b"abc", "3")
+    assert clients["2001-01-01"].post("/test").content == b'"abc"'
+
+
+def test__response_migrations__with_json_string_that_has_other_content_type__should_return_it_without_quotes(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+):
+    @router.post("/test")
+    async def endpoint():
+        return JSONResponse("abc", media_type="application/problem+json")
+
+    # Clients can already rely on it
+    for versioned_client in create_versioned_clients(version_change()).values():
+        assert versioned_client.post("/test").content == b"abc"
+
+
 def test__response_migrations__with_migration_that_edits_text_of_plain_json_response__should_return_the_edited_text(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14034,6 +14115,33 @@ def test__response_migrations__with_migration_that_edits_text_of_plain_json_resp
     assert resp_2000.headers["content-length"] == "8"
 
     assert clients["2001-01-01"].post("/test").content == b'{"a": 1}'
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_content"),
+    [(b"\xff\xd8\xff", b"\xff\xd8\xff"), ("é", "é".encode()), ("", b""), ({"a": 1}, b'{"a":1}')],
+    ids=["bytes", "text", "empty_text", "json"],
+)
+def test__response_migrations__with_migration_that_replaces_body_that_is_not_text__should_get_bytes_and_return_the_new_body(  # noqa: E501
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    body: Any,
+    expected_content: bytes,
+):
+    @router.post("/test")
+    async def endpoint():
+        return Response(_IMAGE, media_type="image/png")
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def response_converter(response: ResponseInfo):
+        assert response.body == _IMAGE
+        response.body = body
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+
+    resp_2000 = clients["2000-01-01"].post("/test")
+    assert (resp_2000.content, resp_2000.headers["content-length"]) == (expected_content, str(len(expected_content)))
+    assert clients["2001-01-01"].post("/test").content == _IMAGE
 
 
 @pytest.mark.parametrize(("path", "method"), [("/NOT_test", "POST"), ("/test", "PUT")])
