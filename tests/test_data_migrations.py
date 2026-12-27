@@ -8,6 +8,7 @@ import http.cookies
 import inspect
 import itertools
 import json
+import logging
 import pathlib
 import re
 import subprocess
@@ -8637,7 +8638,9 @@ def test__form_migration__with_upload_that_never_closes__should_finish_the_reque
     assert reads == [len(_LARGE_UPLOAD)]
     assert [(file.closed, file.close_calls) for file in files] == [(True, 1)]
     assert not upload.file.closed
-    assert [record.getMessage() for record in caplog.records] == [IsStr(regex=".*'stuck.txt'.*")]
+    upload_logs = [record for record in caplog.records if record.name.startswith("cadwyn")]
+    assert [record.levelno for record in upload_logs] == [logging.WARNING]
+    assert "couldn't close the upload 'stuck.txt'" in upload_logs[0].getMessage()
 
 
 async def _close_upload(upload: UploadFile = File()) -> None:
