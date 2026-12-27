@@ -1,6 +1,7 @@
 import contextlib
 import functools
 import importlib.util
+import inspect
 import sys
 import threading
 import typing
@@ -1134,6 +1135,9 @@ def test__router_generation__generic_args_with_annotations_only_defined_for_type
 
     def get_default_values() -> type_checking_only_list[int]:
         return []
+
+    # Pydantic 2.12.0 uses inspect.signature to count arguments. Keep the return annotation lazy for Cadwyn.
+    get_default_values.__signature__ = inspect.Signature()  # ty: ignore[missing-attribute]
 
     class ItemWithValues(BaseModel):
         values: list[int] = Field(default_factory=get_default_values)
