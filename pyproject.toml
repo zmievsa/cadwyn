@@ -94,7 +94,9 @@ dev = [
     "prek>=0.4.7",
     "pytest-xdist>=3.8.0",
     "sqlalchemy>=2.0",
+    "sqlalchemy>=2.0.31; python_version >= '3.13'",
     "sqlmodel>=0.0.24",
+    "sqlmodel>=0.0.27; python_version >= '3.14'",
     "fastapi-pagination>=0.15.16",
 ]
 
