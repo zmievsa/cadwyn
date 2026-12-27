@@ -323,8 +323,8 @@ class UnchangedItem(BaseModel):
 
 
 class UnchangedPair(BaseModel, Generic[ItemT, BoolT]):
-    left: Optional[ItemT] = None
-    right: Optional[BoolT] = None
+    left: ItemT
+    right: BoolT
 
 
 class KindBase(BaseModel):
@@ -928,7 +928,11 @@ def test__router_generation__generic_args_without_versioned_models__should_be_le
     create_versioned_app: CreateVersionedApp,
 ):
     router = VersionedAPIRouter()
-    body = {"quoted": {"items": [{"name": "a"}]}, "kind_items": {"items": [{"name": "b"}]}}
+    body = {
+        "quoted": {"items": [{"name": "a"}]},
+        "kind_items": {"items": [{"name": "b"}]},
+        "quoted_pair": {"left": {"name": "c"}, "right": 42},
+    }
 
     @router.post("/holders", response_model=UnchangedArgsHolder)
     async def create_holder(holder: UnchangedArgsHolder) -> UnchangedArgsHolder:
@@ -941,7 +945,11 @@ def test__router_generation__generic_args_without_versioned_models__should_be_le
     unversioned_client = TestClient(app)
     for version in ("2000-01-01", "2001-01-01"):
         client = TestClient(app, headers={app.router.api_version_parameter_name: version})
-        assert client.post("/holders", json=body).json()["kind_items"] == {"items": [{"name": "b"}]}
+        response = client.post("/holders", json=body)
+        assert response.status_code == HTTP_200_OK
+        data = response.json()
+        for key, value in body.items():
+            assert data[key] == value
         # The same names as without Cadwyn because none of the args refer to versioned models
         assert sorted(unversioned_client.get(f"/openapi.json?version={version}").json()["components"]["schemas"]) == (
             expected_schema_names
