@@ -672,6 +672,9 @@ def _apply_endpoint_had_instruction(
                 if isinstance(original_route, APIRoute):
                     # FastAPI 0.168.5+ reuses the compiled path when including a route without a prefix.
                     original_route.path_regex, original_route.path_format, original_route.param_convertors = path_parts
+            if attr_name == "callbacks" and attr is not None:
+                # Callback routes are migrated in place; keep the caller's routes unchanged.
+                attr = [copy_route(callback) for callback in attr]
             setattr(original_route, attr_name, attr)
 
 

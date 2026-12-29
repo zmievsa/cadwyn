@@ -3518,6 +3518,88 @@ def test__router_generation__updating_callbacks(
     assert "bar" not in body_model.model_fields
 
 
+def test__router_generation__had_shared_callbacks__should_not_change_other_apps():
+    class Event(BaseModel):
+        id: int
+        source: str
+
+    callbacks = APIRouter()
+
+    @callbacks.post("{$callback_url}")
+    def on_event(event: Event):
+        raise NotImplementedError
+
+    class ChangeEvents(VersionChange):
+        description = ""
+        instructions_to_migrate_to_previous_version = (
+            schema(Event).field("source").didnt_exist,
+            endpoint("/subscribe", ["POST"]).had(callbacks=callbacks.routes),
+        )
+
+    class RemoveId(VersionChange):
+        description = ""
+        instructions_to_migrate_to_previous_version = (schema(Event).field("id").didnt_exist,)
+
+    router = VersionedAPIRouter()
+
+    @router.post("/subscribe")
+    def subscribe():
+        raise NotImplementedError
+
+    app = Cadwyn(
+        versions=VersionBundle(
+            Version("2001-01-01", ChangeEvents),
+            Version("2000-01-01", RemoveId),
+            Version("1999-01-01"),
+        )
+    )
+    app.generate_and_include_versioned_routers(router)
+    test_client = TestClient(app)
+
+    versions_to_fields = {}
+    for version in ("2001-01-01", "2000-01-01", "1999-01-01"):
+        spec = test_client.get("/openapi.json", params={"version": version}).json()
+        if "callbacks" in spec["paths"]["/subscribe"]["post"]:
+            versions_to_fields[version] = list(spec["components"]["schemas"]["Event"]["properties"])
+
+    other_app = FastAPI()
+    other_app.post("/other", callbacks=callbacks.routes)(subscribe)
+
+    assert versions_to_fields == {"2000-01-01": ["id"], "1999-01-01": []}
+    assert list(other_app.openapi()["components"]["schemas"]["Event"]["properties"]) == ["id", "source"]
+
+
+def test__router_generation__had_null_callbacks__should_remove_callbacks():
+    callbacks = APIRouter()
+
+    @callbacks.post("{$callback_url}")
+    def on_event():
+        raise NotImplementedError
+
+    router = VersionedAPIRouter()
+
+    @router.post("/subscribe", callbacks=callbacks.routes)
+    def subscribe():
+        raise NotImplementedError
+
+    app = Cadwyn(
+        versions=VersionBundle(
+            Version(
+                "2001-01-01",
+                version_change(endpoint("/subscribe", ["POST"]).had(callbacks=cast("Any", None))),
+            ),
+            Version("2000-01-01"),
+        )
+    )
+    app.generate_and_include_versioned_routers(router)
+    test_client = TestClient(app)
+
+    old_spec = test_client.get("/openapi.json", params={"version": "2000-01-01"}).json()
+    new_spec = test_client.get("/openapi.json", params={"version": "2001-01-01"}).json()
+    assert "callbacks" not in old_spec["paths"]["/subscribe"]["post"]
+    assert "on_event" in new_spec["paths"]["/subscribe"]["post"]["callbacks"]
+
+
 def test__cascading_router_exists(router: VersionedAPIRouter, api_version_var: ContextVar[Union[str, None]]):
     @router.only_exists_in_older_versions
     @router.get("/test")
