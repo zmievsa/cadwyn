@@ -12,6 +12,8 @@ _PYDANTIC_VERSION = tuple(map(int, re.findall(r"\d+", PYDANTIC_VERSION)[:3]))
 # Once the lock has pydantic 2.14.3 or later, main CI no longer covers Cadwyn's handling of this RecursionError,
 # so that handling needs a test that doesn't depend on the version of pydantic
 PYDANTIC_RAISES_RECURSION_ERROR_ON_DEEPCOPY = _PYDANTIC_VERSION < (2, 14, 3)
+# Before pydantic 2.14, `model_config` has the values of `validate_by_alias` and `validate_by_name` that pydantic uses
+PYDANTIC_RESOLVES_MODEL_CONFIG = _PYDANTIC_VERSION < (2, 14)
 
 # Like Cadwyn, we only take the numbers, so that pre-releases such as 0.163.0rc1 parse too
 _FASTAPI_VERSION = tuple(map(int, re.findall(r"\d+", fastapi.__version__)[:3]))

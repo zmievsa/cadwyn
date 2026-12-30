@@ -140,6 +140,7 @@ from tests._resources.utils import (
     FASTAPI_TAKES_FIRST_ALIAS_OF_FORM_FIELDS_WITH_VALUE,
     FASTAPI_VALIDATES_FORM_FIELDS_OF_OVERRIDES,
     FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
+    PYDANTIC_RESOLVES_MODEL_CONFIG,
 )
 from tests.conftest import (
     CadwynTestClient,
@@ -1830,6 +1831,21 @@ _FIELDS_WITH_ANY_KIND_OF_ALIASES = [
         "x",
         id="validate_by_name_only+alias",
     ),
+    # Pydantic ignores `validate_by_alias=False` if `populate_by_name` is set
+    pytest.param(
+        lambda: Field(validation_alias="v"),
+        ConfigDict(populate_by_name=False, validate_by_alias=False),
+        {"v": 1},
+        "value",
+        id="populate_by_name=False+validate_by_alias=False+validation_alias",
+    ),
+    pytest.param(
+        lambda: Field(alias="x", validation_alias="v"),
+        ConfigDict(populate_by_name=True, validate_by_alias=False),
+        {"v": 1},
+        "x",
+        id="populate_by_name=True+validate_by_alias=False+alias+validation_alias",
+    ),
 ]
 
 
@@ -2724,6 +2740,55 @@ def test__request_body_migration__with_required_validation_aliases_in_container_
 
     for version_client in clients.values():
         assert version_client.post(test_path, json=payload).json() == expected
+
+
+class ItemThatOnlySeemsToIgnoreItsAlias(BaseModel):
+    model_config = ConfigDict(populate_by_name=False, validate_by_alias=False)
+    value: int = Field(validation_alias="v")
+    other: int = 0
+
+
+class ItemThatOnlySeemsToIgnoreAliases(BaseModel):
+    model_config = ConfigDict(populate_by_name=False, validate_by_alias=False, extra="allow")
+    value: int
+    other: int = 0
+
+
+class JsonItemThatOnlySeemsToIgnoreAliases(BaseModel):
+    model_config = ConfigDict(populate_by_name=False, validate_by_alias=False)
+    value: Json[Any]
+
+
+def test__request_body_migration__with_ignored_validate_by_alias_in_container_body__should_validate_by_alias(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    @router.post(test_path)
+    async def endpoint(body: list[ItemThatOnlySeemsToIgnoreItsAlias]):
+        return [item.value for item in body]
+
+    for version_client in create_versioned_clients(version_change()).values():
+        assert version_client.post(test_path, json=[{"v": 1}]).json() == [1]
+
+
+def test__request_body_migration__with_ignored_validate_by_alias_in_body_that_passes_anyway__should_stay_as_before(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    @router.post(test_path)
+    async def endpoint(body: JsonItemThatOnlySeemsToIgnoreAliases):
+        return body.value
+
+    @router.post(test_path + "s")
+    async def list_endpoint(body: list[ItemThatOnlySeemsToIgnoreAliases]):
+        return [[sorted(item.model_fields_set), item.model_extra] for item in body]
+
+    # Known limitations: the head decodes the JSON once more, takes all fields as set, and loses the extra keys. Before
+    # 2.14, pydantic wrote the settings that it really uses to `model_config`, so Cadwyn already knew them.
+    value, item = (
+        ("1", [["extra", "value"], {"extra": 2}]) if PYDANTIC_RESOLVES_MODEL_CONFIG else (1, [["other", "value"], {}])
+    )
+    for version_client in create_versioned_clients(version_change()).values():
+        assert version_client.post(test_path, json={"value": '"1"'}).json() == value
+        assert version_client.post(test_path + "s", json=[{"value": 1, "extra": 2}]).json() == [item]
 
 
 class ItemWithOptionalValidationAlias(BaseModel):

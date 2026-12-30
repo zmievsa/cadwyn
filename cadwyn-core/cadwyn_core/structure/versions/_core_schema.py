@@ -431,8 +431,20 @@ def _get_validation_settings(model: type[BaseModel]) -> tuple[bool, bool, str]:
     validate_by_name = config.get("validate_by_name")
     if validate_by_name is None:
         populate_by_name = config.get("populate_by_name")
-        validate_by_name = not validate_by_alias if populate_by_name is None else populate_by_name
+        if populate_by_name is None:
+            validate_by_name = not validate_by_alias
+        else:
+            validate_by_alias, validate_by_name = True, populate_by_name
     return validate_by_alias, validate_by_name, config.get("extra") or "ignore"
+
+
+def _is_validate_by_alias_ignored(model: type[BaseModel]) -> bool:
+    """Whether the model sets `validate_by_alias=False`, but pydantic ignores it because of `populate_by_name`.
+
+    Cadwyn used to treat the settings of such models as unknown. We still do where that didn't make requests fail, so
+    that endpoints don't get other values than before.
+    """
+    return model.model_config.get("validate_by_alias") is False and _get_validation_settings(model)[0]
 
 
 def _do_compiled_settings_match(model: type[BaseModel], compiled_config: object) -> bool:

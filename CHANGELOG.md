@@ -13,6 +13,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 - A migration by path with several methods, such as `convert_request_to_next_version_for("/users", ["POST", "PUT"])`, now runs once per request if one route has several of these methods (`api_route("/users", methods=["POST", "PUT"])`). Before, it ran once for each of them, so it could change the data twice.
 - Migrations of an `HTTPException` no longer change the exception object. If an app raises the same object for every request, clients of the newer versions got the error of an older version after the first request with that version. The app's exception handlers now get a copy of the exception if a migration can run for it, and the same object as before otherwise.
 - Migrations with `migrate_http_errors=True` can now add several headers with the same name to an `HTTPException`, such as two cookies with `response.set_cookie()`. Only the first one reached the client.
+- With Pydantic 2.14 and newer, requests no longer fail with `CadwynHeadRequestValidationError` if a model with `validate_by_alias=False` also sets `populate_by_name` and has a required field with a `validation_alias`. Pydantic validates such a model by alias anyway, and now Cadwyn expects that too. Responses with such a response model no longer fail with a `ResponseValidationError` either.
 
 ## [9.2.4]
 
