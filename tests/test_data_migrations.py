@@ -17,6 +17,7 @@ import tempfile
 import time as time_module
 import typing
 import weakref
+import zlib
 from collections import OrderedDict, deque
 from collections.abc import (
     AsyncIterator,
@@ -14043,19 +14044,24 @@ class _NotFoundError(HTTPException):
         self.name = name
 
 
-class _AccessError(HTTPException, PermissionError):
-    __slots__ = ("name",)
+class _ErrorWithReadOnlyProperty(HTTPException):
+    __slots__ = ("reason", "unset")
 
     def __init__(self, *, name: str) -> None:
         super().__init__(404, f"{name} not found")
-        self.name = name
+        self.__dict__["name"] = name
+        self.reason = "No such row"
+
+    @property
+    def name(self) -> str:
+        return self.__dict__["name"]
 
 
-@pytest.mark.parametrize("exception_type", [_NotFoundError, _AccessError])
+@pytest.mark.parametrize("exception_type", [_NotFoundError, _ErrorWithReadOnlyProperty])
 def test__http_error_migrations__with_exception_object_that_is_raised_for_every_request__should_not_change_it(
     create_versioned_app: CreateVersionedApp,
     router: VersionedAPIRouter,
-    exception_type: Union[type[_NotFoundError], type[_AccessError]],
+    exception_type: Union[type[_NotFoundError], type[_ErrorWithReadOnlyProperty]],
 ):
     not_found = exception_type(name="User")
     not_found.__cause__ = LookupError("No such row")
@@ -14075,6 +14081,7 @@ def test__http_error_migrations__with_exception_object_that_is_raised_for_every_
     @app.exception_handler(exception_type)
     async def handle_error(_request: Request, exc: Any):
         assert type(exc) is exception_type
+        assert getattr(exc, "reason", "No such row") == "No such row"
         return JSONResponse([exc.name, exc.detail, str(exc.__cause__)], exc.status_code, exc.headers)
 
     with TestClient(app) as client:
@@ -14087,6 +14094,96 @@ def test__http_error_migrations__with_exception_object_that_is_raised_for_every_
             assert new_response.status_code == 404
             assert new_response.json() == ["User", "User not found", "No such row"]
             assert "x-old" not in new_response.headers
+
+
+class _FileAccessError(PermissionError, HTTPException):
+    def __init__(self) -> None:
+        PermissionError.__init__(self, 13, "Permission denied", "file.txt")
+        HTTPException.__init__(self, 403, "No access")
+
+
+class _ErrorWithDel(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(403, "No access")
+
+    def __del__(self) -> None:
+        pass
+
+
+class _ErrorWithItsOwnHeaders(HTTPException):
+    def __init__(self) -> None:
+        self.options: dict[str, Any] = {}
+        super().__init__(403, "No access")
+
+    @property
+    @override
+    def headers(self) -> Any:
+        return self.options["headers"]
+
+    @headers.setter
+    @override
+    def headers(self, value: Any) -> None:
+        self.options["headers"] = value
+
+
+@pytest.mark.parametrize("exception_type", [_FileAccessError, _ErrorWithDel, _ErrorWithItsOwnHeaders])
+def test__http_error_migrations__with_exception_that_a_copy_could_break__should_raise_it_without_collecting_cookies(
+    create_versioned_app: CreateVersionedApp,
+    router: VersionedAPIRouter,
+    exception_type: Union[type[_FileAccessError], type[_ErrorWithDel], type[_ErrorWithItsOwnHeaders]],
+):
+    raised = exception_type()
+    args = raised.args
+    handled = []
+    users = iter(["first", "second"])
+
+    @router.get("/test")
+    async def endpoint():
+        raise raised
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.set_cookie("user", next(users))
+
+    app = create_versioned_app(version_change(resp=migrate_response))
+
+    @app.exception_handler(HTTPException)
+    async def handle_error(_request: Request, exc: HTTPException):
+        handled.append((exc, exc.args, getattr(exc, "errno", None), getattr(exc, "filename", None)))
+        return JSONResponse(str(exc), exc.status_code, exc.headers)
+
+    with TestClient(app) as client:
+        for version in ("2000-01-01", "2000-01-01", "2001-01-01"):
+            client.cookies.clear()
+            response = client.get("/test", headers={"x-api-version": version})
+            assert (response.status_code, response.json()) == (403, str(raised))
+            # Such an object can keep the cookie of the first client, but it must not add the ones of the others
+            assert response.headers.get_list("set-cookie") == ["user=first; Path=/; SameSite=lax"]
+    expected = (args, getattr(raised, "errno", None), getattr(raised, "filename", None))
+    assert all(exc is raised and tuple(seen) == expected for exc, *seen in handled)
+
+
+def test__http_error_migrations__exception_with_del__should_only_run_it_once(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    released = []
+
+    class SlotError(HTTPException):
+        def __del__(self) -> None:
+            released.append(self.detail)
+
+    @router.get("/test")
+    async def endpoint():
+        raise SlotError(400, "No slots")
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.body["detail"] += "!"
+
+    clients = create_versioned_clients(version_change(resp=migrate_response))
+    assert clients["2000-01-01"].get("/test").json() == {"detail": "No slots!"}
+    gc.collect()
+    assert released == ["No slots!"]
 
 
 def test__http_error_migrations__changing_successful_exception_to_error__should_not_change_it(
@@ -14449,17 +14546,30 @@ class _Chunks:
         yield b"chunk"
 
 
-class _ResponseWithRequiredArguments(PlainTextResponse):
-    __slots__ = ("suffix",)
+class _CompressedResponse(PlainTextResponse):
+    """It has required arguments, `__slots__`, and properties that keep their values under their own names"""
 
-    def __init__(self, content: str, suffix: str) -> None:
-        self.suffix = suffix
-        super().__init__(content)
+    __slots__ = ("level",)
 
+    def __init__(self, content: str, level: int) -> None:
+        self.level = level
+        self.__dict__["etag"] = "etag"
+        super().__init__(content, headers={"content-encoding": "deflate"})
+        self.headers["content-length"] = str(len(self.body))
+
+    @property
+    def etag(self) -> str:
+        raise NotImplementedError
+
+    @property
     @override
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        self.headers["x-suffix"] = self.suffix
-        await super().__call__(scope, receive, send)
+    def body(self) -> bytes:
+        return self.__dict__["body"]
+
+    @body.setter
+    @override
+    def body(self, value: bytes) -> None:
+        self.__dict__["body"] = zlib.compress(value, self.level)
 
 
 @pytest.mark.parametrize(
@@ -14469,7 +14579,7 @@ class _ResponseWithRequiredArguments(PlainTextResponse):
         (lambda: PlainTextResponse("text"), "text"),
         (lambda: FileResponse(__file__, filename="file.txt"), pathlib.Path(__file__).read_text(encoding="utf-8")),
         (lambda: StreamingResponse(_Chunks()), "chunk"),
-        (lambda: _ResponseWithRequiredArguments("text", "suffix"), "text"),
+        (lambda: _CompressedResponse("text", level=1), "text"),
     ],
     ids=["json", "text", "file", "streaming", "subclass"],
 )
@@ -14523,7 +14633,7 @@ def test__response_migrations__endpoint_returns_same_response_again__should_not_
         assert shared_response.status_code == 200
         assert getattr(shared_response, "body", None) == body
     assert not {b"set-cookie", b"x-user", b"x-private", b"x-api-version"} & {*dict(shared_response.raw_headers)}
-    # Starlette and the subclass add their headers themselves when they send the response of the endpoint
+    # Starlette adds the headers of files itself when it sends the response of the endpoint
     assert shared_response.raw_headers[: len(raw_headers)] == raw_headers
     assert background_tasks == ["ran"] * 4
 
@@ -14561,6 +14671,87 @@ def test__response_migrations__with_new_response_object__should_send_it_unchange
     resp = clients["2000-01-01"].get("/test")
     assert (resp.text, resp.headers["x-new"]) == ("new chunks", "yes")
     assert clients["2001-01-01"].get("/test").text == "chunk"
+
+
+class _RecordingResponse(JSONResponse):
+    was_sent = False
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self.was_sent = True
+        await super().__call__(scope, receive, send)
+
+
+def _make_response_that_records_its_sending(records: list[object]) -> Response:
+    response = _RecordingResponse({})
+    response.background = BackgroundTask(lambda: records.append("ran" if response.was_sent else "ran before"))
+    return response
+
+
+def _make_response_whose_generator_adds_background_task(records: list[object]) -> Response:
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"{}"
+        response.background = BackgroundTask(lambda: records.append("ran"))
+
+    response = StreamingResponse(stream())
+    return response
+
+
+@pytest.mark.parametrize(
+    "make_response",
+    [_make_response_that_records_its_sending, _make_response_whose_generator_adds_background_task],
+)
+def test__response_migrations__response_keeps_something_while_it_is_sent__others_should_see_it(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    make_response: Callable[[list[object]], Response],
+):
+    records: list[object] = []
+
+    @router.get("/test")
+    async def endpoint():
+        return make_response(records)
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response.headers["x-migrated"] = "yes"
+        response.status_code = 202
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    resp = clients["2000-01-01"].get("/test")
+    assert (resp.status_code, resp.json(), resp.headers["x-migrated"]) == (202, {}, "yes")
+    assert clients["2001-01-01"].get("/test").status_code == 200
+    assert records == ["ran", "ran"]
+
+
+def test__response_migrations__response_with_del__should_only_run_it_when_nothing_uses_the_response(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, tmp_path: pathlib.Path
+):
+    path = tmp_path / "file.txt"
+    path.write_text("content", encoding="utf-8")
+
+    class TemporaryFileResponse(FileResponse):
+        def __del__(self) -> None:
+            pathlib.Path(self.path).unlink()
+
+    responses = [TemporaryFileResponse(path)]
+
+    @router.get("/test")
+    async def endpoint():
+        return responses[0]
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response.headers["x-migrated"] = "yes"
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    for _ in range(2):
+        resp = clients["2000-01-01"].get("/test")
+        assert (resp.text, resp.headers["x-migrated"]) == ("content", "yes")
+        gc.collect()
+    responses.clear()
+    gc.collect()
+    assert not path.exists()
 
 
 class _CountingStreamingResponse(StreamingResponse):

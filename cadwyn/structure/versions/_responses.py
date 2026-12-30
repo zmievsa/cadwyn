@@ -2,6 +2,7 @@ import contextlib
 import functools
 import http
 import json
+import types
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -19,8 +20,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette._utils import is_async_callable
-from starlette.datastructures import Headers
-from typing_extensions import TypeVar, override
+from starlette.datastructures import Headers, MutableHeaders
+from typing_extensions import override
 
 from cadwyn_core.exceptions import CadwynError
 from cadwyn_core.structure.common import Endpoint
@@ -61,38 +62,84 @@ def _rescue_response(response_field: ModelField, head_response_model: object, co
 _HEAP_TYPE_FLAG = 1 << 9
 
 
-_CopiedT = TypeVar("_CopiedT", HTTPException, FastapiResponse)
+def _get_builtin_base(cls: type) -> type:
+    """Return the closest builtin class that a class inherits from"""
+    return next(base for base in cls.__mro__ if not base.__flags__ & _HEAP_TYPE_FLAG)
 
 
-def _copy_without_init(obj: _CopiedT, *args_of_new: Any) -> _CopiedT:
-    """Copy an object without calling its `__init__`, which can have any parameters, unlike `copy.copy()`"""
-    # Python only lets the closest builtin class make the object, e.g. `PermissionError` for a subclass of both
-    builtin_cls = next(cls for cls in type(obj).__mro__ if not cls.__flags__ & _HEAP_TYPE_FLAG)
-    copied_obj = builtin_cls.__new__(type(obj), *args_of_new)
-    state: Any = object.__getstate__(obj)
-    # The values of `__slots__` come second
-    for attributes in state if isinstance(state, tuple) else (state,):
-        for name, value in attributes.items():
-            object.__setattr__(copied_obj, name, value)
-    return copied_obj
+def _copy_attributes(source: object, target: object) -> None:
+    """Copy the attributes without running code of the class, such as a property that rejects or changes the values"""
+    vars(target).update(vars(source))
+    for cls in type(source).__mro__:
+        for slot in vars(cls).values():
+            if isinstance(slot, types.MemberDescriptorType):
+                with contextlib.suppress(AttributeError):  # It has no value
+                    slot.__set__(target, slot.__get__(source))
+
+
+def _can_copy_http_exception(exc: HTTPException) -> bool:
+    """Return whether the copy has everything that the exception has, and shares nothing that migrations change.
+
+    Other builtin classes, such as `OSError`, keep values that we can't copy, a `__del__` would also run for the copy,
+    and a property can keep the headers in an object that the copy shares.
+    """
+    cls = type(exc)
+    return (
+        _get_builtin_base(cls) is Exception
+        and not hasattr(exc, "__del__")
+        and not any(isinstance(getattr(cls, name, None), property) for name in ("status_code", "detail", "headers"))
+    )
 
 
 def _copy_http_exception(exc: HTTPException) -> HTTPException:
-    copied_exc = _copy_without_init(exc, *exc.args)
+    # The `__init__` and `__new__` of the class can have any parameters
+    copied_exc = Exception.__new__(type(exc), *exc.args)
+    _copy_attributes(exc, copied_exc)
     copied_exc.__cause__ = exc.__cause__
     copied_exc.__context__ = exc.__context__
     copied_exc.__suppress_context__ = exc.__suppress_context__
     return copied_exc.with_traceback(exc.__traceback__)
 
 
+# What Starlette runs when it sends a response, and `__del__`. The other methods only run before that. A subclass that
+# overrides `raw_headers` keeps the headers somewhere else
+_NAMES_USED_WHEN_SENDING = {
+    name
+    for cls in (FastapiResponse, StreamingResponse, FileResponse)
+    for name, value in vars(cls).items()
+    if (callable(value) or isinstance(value, property | classmethod)) and not name.startswith("__")
+} - {"render", "init_headers", "set_cookie", "delete_cookie"} | {"__call__", "__del__", "raw_headers"}
+
+
+def _can_copy_response(response: FastapiResponse) -> bool:
+    """Return whether nobody can tell that we send a copy of the response instead of the response itself.
+
+    Code that runs while the response is sent can keep something in it for others, e.g. the number of sent bytes for
+    a background task that has the original. We only know that there's no such code if Starlette does all the sending.
+    """
+    if isinstance(response, StreamingResponse) and hasattr(getattr(response, "body_iterator", None), "__anext__"):
+        # The generator of the endpoint is such code too. It can only run once, so nobody can send this response again
+        return False
+    return _get_builtin_base(type(response)) is object and not any(
+        name in _NAMES_USED_WHEN_SENDING
+        for cls in type(response).__mro__
+        if cls.__module__.partition(".")[0] not in {"starlette", "fastapi"}
+        for name in vars(cls)
+    )
+
+
 def _copy_response(response: FastapiResponse) -> FastapiResponse:
-    copied_response = _copy_without_init(response)
-    copied_response.raw_headers = [*response.raw_headers]
-    # Starlette keeps the object that `Response.headers` returns there, and it changes the list of the original
-    copied_response.__dict__.pop("_headers", None)
-    # The original can clean up after itself when it's garbage collected, e.g. delete a temporary file, so it must live
-    # until the copy is sent
-    copied_response.__dict__["_cadwyn_original_response"] = response
+    copied_response = object.__new__(type(response))
+    _copy_attributes(response, copied_response)
+    attributes = vars(copied_response)
+    attributes["raw_headers"] = [*response.raw_headers]
+    for name, value in attributes.items():
+        # Starlette keeps the object that `Response.headers` returns, and it changes the list of the original
+        if isinstance(value, MutableHeaders) and value.raw is response.raw_headers:
+            attributes[name] = MutableHeaders(raw=attributes["raw_headers"])
+    # Something can clean up when the original is garbage collected, e.g. a `weakref.finalize()` that deletes
+    # a temporary file, so it must live until the copy is sent
+    attributes["_cadwyn_original_response"] = response
     return copied_response
 
 
@@ -127,8 +174,8 @@ class _ReturnedResponseInfo(ResponseInfo):
     it can't be decoded.
 
     The endpoint can return the same object for every request, so everything that can change the response, such as
-    a migration, gets a copy of it from `_response`. If nothing asks for the copy, `_current_response` stays the object
-    of the endpoint, because a subclass can depend on being the same object.
+    a migration, gets a copy of it from `_response` if we can copy it. If nothing asks for the copy,
+    `_current_response` stays the object of the endpoint.
     """
 
     __slots__ = ("_body", "_current_response", "_decoded_body", "_is_copied", "_is_json")
@@ -145,7 +192,8 @@ class _ReturnedResponseInfo(ResponseInfo):
     @override
     def _response(self) -> FastapiResponse:
         if not self._is_copied:
-            self._current_response = _copy_response(self._current_response)
+            if _can_copy_response(self._current_response):
+                self._current_response = _copy_response(self._current_response)
             self._is_copied = True
         return self._current_response
 
@@ -366,8 +414,9 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
             headers = dict(response_info.headers)
             if _may_migrate_http_exception(
                 versions, raised_exception.status_code, api_version, head_route, response_target
-            ):
-                # The endpoint can raise the same object for every request, so a migration must not change it
+            ) and _can_copy_http_exception(raised_exception):
+                # The endpoint can raise the same object for every request, so a migration must not change it. Without
+                # a copy, the object would also collect the cookies of all clients, so it only gets the first one
                 raised_exception = _copy_http_exception(raised_exception)
                 if len(headers) < len(response_info.headers):
                     headers = _RepeatedHeaders(response_info.headers)
