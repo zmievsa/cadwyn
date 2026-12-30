@@ -1,6 +1,6 @@
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -15,8 +15,15 @@ from typing import (
 
 import fastapi.routing
 from fastapi import APIRouter
+from fastapi._body_limit import wrap_app_with_body_limit
 from fastapi.datastructures import _Unset
-from fastapi.routing import APIRoute, APIWebSocketRoute, _EffectiveRouteContext, _iter_routes_with_context
+from fastapi.routing import (
+    APIRoute,
+    APIWebSocketRoute,
+    _EffectiveRouteContext,
+    _IncludedRouter,
+    _iter_routes_with_context,
+)
 from fastapi.utils import get_path_param_names
 from pydantic import BaseModel
 from starlette.routing import BaseRoute, compile_path
@@ -53,6 +60,7 @@ from cadwyn_core.structure.versions._common import _DELETED_ROUTE_TAG
 from cadwyn_core.structure.versions._migration_targets import _get_request_body_target, _get_schema_migration_target
 
 if TYPE_CHECKING:
+    from fastapi._form_limits import _FormLimits
     from fastapi.dependencies.models import Dependant
 
 
@@ -119,11 +127,39 @@ class VersionedAPIRouter(fastapi.routing.APIRouter):
 def copy_router(router: _R) -> _R:
     router = copy(router)
     router.routes = [
-        copy_route(route, effective_route_context)
-        for route, effective_route_context in _iter_routes_with_context(router.routes)
+        _copy_route_with_form_limits(route, effective_route_context, form_limits)
+        for (route, effective_route_context), form_limits in zip(
+            _iter_routes_with_context(router.routes), _iter_inherited_form_limits(router.routes, {}), strict=True
+        )
     ]
     router._mark_routes_changed()
     return router
+
+
+def _iter_inherited_form_limits(routes: Sequence[BaseRoute], inherited: "_FormLimits") -> Iterator["_FormLimits"]:
+    """Yield the form limits of the included routers around each route of `_iter_routes_with_context`
+
+    The effective route contexts don't have these limits: FastAPI applies them when a request enters each router.
+    """
+    for route in routes:
+        if not isinstance(route, _IncludedRouter):
+            yield inherited
+            continue
+        form_limits: _FormLimits = {**inherited, **route.include_context.form_limits}
+        for candidate in route.effective_candidates():
+            # FastAPI has several types for the candidates that are routes, and they depend on its version
+            candidates = [candidate] if isinstance(candidate, _IncludedRouter) else [candidate.original_route]
+            yield from _iter_inherited_form_limits(candidates, form_limits)
+
+
+def _copy_route_with_form_limits(
+    route: _RouteT, effective_route_context: _EffectiveRouteContext | None, form_limits: "_FormLimits"
+) -> _RouteT:
+    new_route = copy_route(route, effective_route_context)
+    if form_limits and isinstance(new_route, APIRoute):
+        new_route.form_limits = {**form_limits, **new_route.form_limits}
+        _refresh_route_app(new_route)
+    return new_route
 
 
 def copy_route(route: _RouteT, effective_route_context: _EffectiveRouteContext | None = None) -> _RouteT:
@@ -204,7 +240,10 @@ def _copy_effective_route_context_attr(attr_name: str, attr_value: Any) -> Any:
 
 
 def _refresh_route_app(route: APIRoute) -> None:
-    route.app = fastapi.routing.request_response(route.get_route_handler())
+    # APIRoute and FastAPI's include context both apply the limit around the handler, so a rebuilt app needs it too
+    route.app = wrap_app_with_body_limit(
+        fastapi.routing.request_response(route.get_route_handler()), route.max_body_size
+    )
 
 
 def _route_methods(route: APIRoute | APIWebSocketRoute) -> set[str]:

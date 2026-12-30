@@ -318,6 +318,7 @@ class Cadwyn(FastAPI):
             assert_never(default_version_example)
         self.router = _RootCadwynAPIRouter(
             **self._kwargs_to_router,
+            form_limits=self.router.form_limits,
             on_startup=on_startup,
             on_shutdown=on_shutdown,
             lifespan=lifespan,

@@ -15,7 +15,18 @@ from typing import Annotated, Any, Literal, cast
 
 import httpx
 import pytest
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
@@ -2527,3 +2538,102 @@ def test__cadwyn_initialization__first_requests_in_several_threads__should_have_
     for router_of_version in app.router.versioned_routers.values():
         paths = [cast("APIRoute", route).path for route in router_of_version.routes]
         assert paths == ["/openapi.json", "/first", "/second"]
+
+
+_SMALL_FORM_PARTS: Any = {"max_part_size": 10}
+_BIG_FORM_PARTS: Any = {"max_part_size": 1000}
+
+
+async def _form_endpoint(field: Annotated[str, Form()]):
+    return len(field)
+
+
+@pytest.mark.parametrize(
+    ("app_limits", "outer_router_limits", "include_limits", "router_limits", "route_limits", "expected_status_code"),
+    [
+        (None, None, None, None, None, 200),
+        (_SMALL_FORM_PARTS, None, None, None, None, 400),
+        (None, _SMALL_FORM_PARTS, None, None, None, 400),
+        (None, None, _SMALL_FORM_PARTS, None, None, 400),
+        (None, None, None, _SMALL_FORM_PARTS, None, 400),
+        (None, None, None, None, _SMALL_FORM_PARTS, 400),
+        # The limits closest to the route win, but the ones for other things still apply
+        (_SMALL_FORM_PARTS, _BIG_FORM_PARTS, None, None, None, 200),
+        (None, _SMALL_FORM_PARTS, _BIG_FORM_PARTS, None, None, 200),
+        (None, None, _SMALL_FORM_PARTS, _BIG_FORM_PARTS, None, 200),
+        (None, None, None, _SMALL_FORM_PARTS, _BIG_FORM_PARTS, 200),
+        (_BIG_FORM_PARTS, None, None, None, _SMALL_FORM_PARTS, 400),
+        (_SMALL_FORM_PARTS, {"max_files": 1}, {"max_fields": 5}, {"max_files": 2}, {"max_fields": 6}, 400),
+        (None, _SMALL_FORM_PARTS, {"max_fields": 5}, {"max_files": 2}, {"max_fields": 6}, 400),
+    ],
+)
+def test__form_limits__of_app_and_routers__should_limit_forms_of_every_version_like_in_fastapi(
+    app_limits: Any,
+    outer_router_limits: Any,
+    include_limits: Any,
+    router_limits: Any,
+    route_limits: Any,
+    expected_status_code: int,
+):
+    router = VersionedAPIRouter(form_limits=router_limits)
+    router.post("/form", form_limits=route_limits)(_form_endpoint)
+    outer_router = VersionedAPIRouter(form_limits=outer_router_limits)
+    outer_router.include_router(router, form_limits=include_limits)
+
+    fastapi_app = FastAPI(form_limits=app_limits)
+    fastapi_app.include_router(outer_router)
+    app = Cadwyn(versions=_two_versions(), form_limits=app_limits)
+    app.generate_and_include_versioned_routers(outer_router)
+
+    with TestClient(fastapi_app) as fastapi_client, TestClient(app) as client:
+        responses = [
+            fastapi_client.post("/form", files={"field": (None, "a" * 100)}),
+            client.post("/form", files={"field": (None, "a" * 100)}, headers={"x-api-version": "2022-02-02"}),
+            client.post("/form", files={"field": (None, "a" * 100)}, headers={"x-api-version": "2021-01-01"}),
+        ]
+    assert [r.status_code for r in responses] == [expected_status_code] * 3
+    assert responses[1].json() == responses[2].json() == responses[0].json()
+
+
+def test__form_limits__of_app__should_limit_forms_of_unversioned_routes_and_mounted_apps_like_in_fastapi():
+    fastapi_app = FastAPI(form_limits=_SMALL_FORM_PARTS)
+    app = Cadwyn(versions=_two_versions(), form_limits=_SMALL_FORM_PARTS)
+    for app_ in (fastapi_app, app):
+        app_.post("/form")(_form_endpoint)
+        sub_app = FastAPI()
+        sub_app.post("/form")(_form_endpoint)
+        app_.mount("/mounted", sub_app)
+
+        with TestClient(app_) as client:
+            for path in ("/form", "/mounted/form"):
+                assert client.post(path, files={"field": (None, "a" * 100)}).status_code == 400
+                assert client.post(path, files={"field": (None, "a")}).json() == 1
+
+
+@pytest.mark.parametrize(
+    ("app_limits", "router_limits", "expected_status_code"),
+    [
+        (_SMALL_FORM_PARTS, None, 400),
+        (None, _SMALL_FORM_PARTS, 400),
+        (_SMALL_FORM_PARTS, _BIG_FORM_PARTS, 200),
+        (_SMALL_FORM_PARTS, {"max_fields": 5}, 400),
+    ],
+)
+@pytest.mark.parametrize("api_version_location", ["custom_header", "path"])
+def test__form_limits__of_app_and_unversioned_routers__should_limit_forms_like_in_fastapi(
+    app_limits: Any, router_limits: Any, expected_status_code: int, api_version_location: Any
+):
+    router = APIRouter(form_limits=router_limits)
+    router.post("/form")(_form_endpoint)
+    outer_router = APIRouter()
+    outer_router.include_router(router, prefix="/nested")
+    fastapi_app = FastAPI(form_limits=app_limits)
+    app = Cadwyn(versions=_two_versions(), form_limits=app_limits, api_version_location=api_version_location)
+    responses = []
+    for app_ in (fastapi_app, app):
+        app_.include_router(router)
+        app_.include_router(outer_router)
+        with TestClient(app_) as client:
+            responses.append([client.post(p, files={"field": (None, "a" * 100)}) for p in ("/form", "/nested/form")])
+    assert [r.status_code for r in responses[0] + responses[1]] == [expected_status_code] * 4
+    assert [r.json() for r in responses[1]] == [r.json() for r in responses[0]]
