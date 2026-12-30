@@ -11,6 +11,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 - Migrations by path no longer run for the wrong route, or several times for one request, in processes that create many apps with the same `VersionBundle`, such as test suites. Cadwyn remembered the routes of these migrations by their `id()` and didn't forget the routes of apps that were already garbage collected, so a route of a newer app could get the same id and their migrations. This mostly affects 9.2.1 and newer: before 9.2.1, apps that had migrated a request body were never garbage collected.
 - A migration by path with several methods, such as `convert_request_to_next_version_for("/users", ["POST", "PUT"])`, now runs once per request if one route has several of these methods (`api_route("/users", methods=["POST", "PUT"])`). Before, it ran once for each of them, so it could change the data twice.
+- Migrations of an `HTTPException` no longer change the exception object. If an app raises the same object for every request, clients of the newer versions got the error of an older version after the first request with that version. The app's exception handlers now get a copy of the exception if a migration can run for it, and the same object as before otherwise.
 
 ## [9.2.4]
 

@@ -13908,6 +13908,104 @@ def test__request_and_response_migrations__for_endpoint_with_http_exception__can
     assert resp_2001.json() == {"detail": "Not Found"}
 
 
+class _NotFoundError(HTTPException):
+    def __init__(self, *, name: str) -> None:
+        super().__init__(status_code=404, detail=f"{name} not found")
+        self.name = name
+
+
+class _AccessError(HTTPException, PermissionError):
+    __slots__ = ("name",)
+
+    def __init__(self, *, name: str) -> None:
+        super().__init__(404, f"{name} not found")
+        self.name = name
+
+
+@pytest.mark.parametrize("exception_type", [_NotFoundError, _AccessError])
+def test__http_error_migrations__with_exception_object_that_is_raised_for_every_request__should_not_change_it(
+    create_versioned_app: CreateVersionedApp,
+    router: VersionedAPIRouter,
+    exception_type: Union[type[_NotFoundError], type[_AccessError]],
+):
+    not_found = exception_type(name="User")
+    not_found.__cause__ = LookupError("No such row")
+
+    @router.get("/test")
+    async def endpoint():
+        raise not_found
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.status_code += 1
+        response.body["detail"] += "!"
+        response.headers["x-old"] = "1"
+
+    app = create_versioned_app(version_change(resp=migrate_response))
+
+    @app.exception_handler(exception_type)
+    async def handle_error(_request: Request, exc: Any):
+        assert type(exc) is exception_type
+        return JSONResponse([exc.name, exc.detail, str(exc.__cause__)], exc.status_code, exc.headers)
+
+    with TestClient(app) as client:
+        for _ in range(2):
+            old_response = client.get("/test", headers={"x-api-version": "2000-01-01"})
+            assert old_response.status_code == 405
+            assert old_response.json() == ["User", "User not found!", "No such row"]
+            assert old_response.headers["x-old"] == "1"
+            new_response = client.get("/test", headers={"x-api-version": "2001-01-01"})
+            assert new_response.status_code == 404
+            assert new_response.json() == ["User", "User not found", "No such row"]
+            assert "x-old" not in new_response.headers
+
+
+def test__http_error_migrations__changing_successful_exception_to_error__should_not_change_it(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    accepted = HTTPException(202, "Accepted")
+
+    @router.get("/test")
+    async def endpoint():
+        raise accepted
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def migrate_response(response: ResponseInfo):
+        response.status_code = 409
+        response.body["detail"] = "Not supported"
+
+    clients = create_versioned_clients(version_change(resp=migrate_response))
+    for _ in range(2):
+        old_response = clients["2000-01-01"].get("/test")
+        assert (old_response.status_code, old_response.json()) == (409, {"detail": "Not supported"})
+        new_response = clients["2001-01-01"].get("/test")
+        assert (new_response.status_code, new_response.json()) == (202, {"detail": "Accepted"})
+
+
+def test__http_exception__without_migrations_for_it__should_reach_exception_handler_as_same_object(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    raised = HTTPException(404, "Gone")
+    handled = []
+
+    @router.get("/test")
+    async def endpoint():
+        raise raised
+
+    async def handle_http_exception(_request: Request, exc: HTTPException):
+        handled.append(exc)
+        return JSONResponse(exc.detail, exc.status_code)
+
+    app = create_versioned_app(version_change())
+    app.exception_handlers[HTTPException] = handle_http_exception
+    with TestClient(app) as client:
+        for version in ("2001-01-01", "2000-01-01"):
+            response = client.get("/test", headers={"x-api-version": version})
+            assert (response.status_code, response.json()) == (404, "Gone")
+    assert len(handled) == 2
+    assert all(exc is raised for exc in handled)
+
+
 def test__request_and_response_migrations__for_endpoint_with_no_default_status_code__response_should_contain_default(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,

@@ -33,7 +33,11 @@ from cadwyn_core.structure.versions._migration_targets import (
     _no_union_member,
     _SchemaMigrationTarget,
 )
-from cadwyn_core.structure.versions._migrations import _keep_restored_dumps_of_head_models, _prepare_response_content
+from cadwyn_core.structure.versions._migrations import (
+    _keep_restored_dumps_of_head_models,
+    _may_migrate_http_exception,
+    _prepare_response_content,
+)
 
 if TYPE_CHECKING:
     from cadwyn_core.structure.versions._bundle import VersionBundle
@@ -51,6 +55,25 @@ def _rescue_response(response_field: ModelField, head_response_model: object, co
     of its value.
     """
     return _keep_restored_dumps_of_head_models(_rescue_body(response_field, data), data, head_response_model, content)
+
+
+_HEAP_TYPE_FLAG = 1 << 9
+
+
+def _copy_http_exception(exc: HTTPException) -> HTTPException:
+    """Copy an exception without calling its `__init__`, which can have any parameters, unlike `copy.copy()`"""
+    # Python only lets the closest builtin class make the object, e.g. `PermissionError` for a subclass of both
+    builtin_cls = next(cls for cls in type(exc).__mro__ if not cls.__flags__ & _HEAP_TYPE_FLAG)
+    copied_exc = builtin_cls.__new__(type(exc), *exc.args)
+    state: Any = object.__getstate__(exc)
+    # The values of `__slots__` come second
+    for attributes in state if isinstance(state, tuple) else (state,):
+        for name, value in attributes.items():
+            object.__setattr__(copied_exc, name, value)
+    copied_exc.__cause__ = exc.__cause__
+    copied_exc.__context__ = exc.__context__
+    copied_exc.__suppress_context__ = exc.__suppress_context__
+    return copied_exc.with_traceback(exc.__traceback__)
 
 
 _NOT_DECODED = object()
@@ -265,6 +288,11 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
                 detail = response_info.body
             if detail is None:
                 detail = http.HTTPStatus(response_info.status_code).phrase
+            # The endpoint can raise the same object for every request, so a migration must not change it
+            if _may_migrate_http_exception(
+                versions, raised_exception.status_code, api_version, head_route, response_target
+            ):
+                raised_exception = _copy_http_exception(raised_exception)
             raised_exception.detail = cast("str", detail)
             raised_exception.headers = dict(response_info.headers)
             raised_exception.status_code = response_info.status_code
