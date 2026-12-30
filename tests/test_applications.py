@@ -1524,7 +1524,10 @@ def test__current_dependency_solver__cadwyn_app_called_from_endpoint_of_another_
     assert solvers == [("fastapi", "fastapi"), ("cadwyn", "cadwyn")]
 
 
-def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_app__should_be_fastapi():
+@pytest.mark.parametrize("passes_its_scope", [False, True])
+def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_app__should_be_fastapi(
+    passes_its_scope: bool,
+):
     fastapi_app = FastAPI()
 
     @fastapi_app.get("/test")
@@ -1534,8 +1537,11 @@ def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_
     router = VersionedAPIRouter()
 
     @router.get("/test")
-    async def endpoint() -> str:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(fastapi_app), base_url="http://test") as client:
+    async def endpoint(request: Request) -> str:
+        async def call_fastapi_app(scope: Any, receive: Any, send: Any) -> None:
+            await fastapi_app({**request.scope} if passes_its_scope else scope, receive, send)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(call_fastapi_app), base_url="http://test") as client:
             return (await client.get("/test")).json()
 
     assert _client_of(router).get("/test", headers=BASIC_HEADERS).json() == "fastapi"

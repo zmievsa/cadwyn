@@ -30,7 +30,7 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import Lifespan, Receive, Scope, Send
 from typing_extensions import override
 
-from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY, CURRENT_DEPENDENCY_SOLVER_VAR
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.middleware import (
     APIVersionFormat,
@@ -359,10 +359,9 @@ class Cadwyn(FastAPI):
             with self._initialization_lock:
                 if not self._cadwyn_initialized:
                     self._cadwyn_initialize()
-        # The request can start in the context, or even with the scope, of another one that calls this app
+        # The request can start in the context of another one that calls this app
         solver_of_context = CURRENT_DEPENDENCY_SOLVER_VAR.get("fastapi")
         CURRENT_DEPENDENCY_SOLVER_VAR.set("fastapi")
-        scope.pop(CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY, None)
         try:
             if scope["type"] != "http":
                 await super().__call__(scope, receive, send)
