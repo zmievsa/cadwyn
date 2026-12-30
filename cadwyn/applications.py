@@ -2,7 +2,7 @@ import functools
 import json
 import threading
 import warnings
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
@@ -72,6 +72,19 @@ def _materialize_routes(routes: Sequence[BaseRoute]) -> list[BaseRoute]:
         copy_route(route, effective_route_context) if effective_route_context is not None else route
         for route, effective_route_context in _iter_routes_with_context(routes)
     ]
+
+
+def _copy_setting(value: Any) -> Any:
+    """Copy a setting of the OpenAPI document to find out later whether it has changed"""
+    # `deepcopy` can't copy all of these, e.g. `MappingProxyType` and `dict.values()`
+    if isinstance(value, Mapping):
+        return {key: _copy_setting(item) for key, item in value.items()}
+    if isinstance(value, Collection) and not isinstance(value, str | bytes):
+        return [_copy_setting(item) for item in value]
+    try:
+        return deepcopy(value)
+    except Exception:  # noqa: BLE001 # Classes can raise anything here
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,7 +536,7 @@ class Cadwyn(FastAPI):
         if version in self._versioned_webhook_routers:
             webhook_routes = self._versioned_webhook_routers[version].routes
         all_routes = [*routes, *(webhook_routes or ())]
-        settings: dict[str, Any] = {
+        arguments: dict[str, Any] = {
             "title": self.title,
             "openapi_version": self.openapi_version,
             "description": self.description,
@@ -536,13 +549,13 @@ class Cadwyn(FastAPI):
             "separate_input_output_schemas": self.separate_input_output_schemas,
             "external_docs": self.openapi_external_docs,
         }
+        # The app can change its settings in place, e.g. append to `openapi_tags`
+        settings = _copy_setting(arguments)
         cached = self._cached_openapis.get(version)
         if cached is not None and cached.is_up_to_date(routes_version, all_routes, settings):
             return cached.openapi
 
-        # The app can change its settings in place, e.g. append to `openapi_tags`
-        settings = deepcopy(settings)
-        arguments: dict[str, Any] = {**settings, "tags": self._filter_openapi_tags(routes)}
+        arguments["tags"] = self._filter_openapi_tags(routes)
         openapi = get_openapi(
             **arguments,
             version=version,

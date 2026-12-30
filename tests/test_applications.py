@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, cast
 
 import httpx
@@ -1404,6 +1405,39 @@ def test__get_openapi__routes_or_settings_change_after_first_request__should_doc
             assert openapi["info"]["title"] == "New title"
             assert openapi["servers"] == [{"url": "/second"}]
         assert get_openapis()[0]["tags"] == [{"name": "first"}, {"name": "second"}]
+
+
+def test__get_openapi__with_settings_that_cannot_be_deep_copied__should_document_them_like_fastapi():
+    contact, tags = {"name": "First"}, {"first": {"name": "first"}}
+
+    class LicenseURL(str):
+        __slots__ = ()
+
+        def __deepcopy__(self, memo: object):
+            raise TypeError
+
+    settings: Any = {
+        "contact": MappingProxyType(contact),
+        "license_info": {"name": "MIT", "url": LicenseURL("https://example.com/")},
+        "openapi_external_docs": MappingProxyType({"url": "https://example.com/"}),
+        "openapi_tags": tags.values(),
+    }
+    router = VersionedAPIRouter()
+    router.get("/test", tags=["first"])(lambda: None)
+    fastapi_app = FastAPI(**settings)
+    app = Cadwyn(versions=_two_versions(), **settings)
+    app.generate_and_include_versioned_routers(router)
+
+    def get_settings(openapi: dict[str, Any]) -> list[Any]:
+        info = openapi["info"]
+        return [info["contact"], info["license"], openapi["externalDocs"], openapi["tags"]]
+
+    with TestClient(app) as client:
+        for name in ("First", "Second"):
+            contact["name"] = tags["first"]["description"] = name
+            fastapi_app.openapi_schema = None
+            openapi = json.loads(_get_openapi_text(client, "2021-01-01"))
+            assert get_settings(openapi) == get_settings(fastapi_app.openapi())
 
 
 def test__get_openapi__with_mounted_app__should_include_root_path_in_servers():
