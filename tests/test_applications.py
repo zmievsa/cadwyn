@@ -2239,6 +2239,15 @@ def test__openapi__with_external_docs__should_have_them_in_every_document(versio
         assert client.get(f"/openapi.json?version={version}").json()["externalDocs"] == external_docs
 
 
+@pytest.mark.parametrize("dashboard", ["/docs", "/redoc"])
+def test__docs_dashboards__string_versions__should_be_listed_in_order_of_version_bundle(dashboard: str):
+    app = Cadwyn(versions=VersionBundle(Version("v10"), Version("v9"), Version("v1")), api_version_format="string")
+
+    with TestClient(app) as client:
+        versions = re.findall(rf"{dashboard}\?version=(\w+)", client.get(dashboard).text)
+    assert list(dict.fromkeys(versions)) == ["v1", "v9", "v10"]
+
+
 def test__docs_dashboards__custom_static_asset_urls():
     app = Cadwyn(
         versions=VersionBundle(Version("2022-11-16")),

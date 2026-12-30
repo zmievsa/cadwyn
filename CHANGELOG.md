@@ -15,6 +15,7 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 - Migrations with `migrate_http_errors=True` can now add several headers with the same name to an `HTTPException`, such as two cookies with `response.set_cookie()`. Only the first one reached the client.
 - With Pydantic 2.14 and newer, requests no longer fail with `CadwynHeadRequestValidationError` if a model with `validate_by_alias=False` also sets `populate_by_name` and has a required field with a `validation_alias`. Pydantic validates such a model by alias anyway, and now Cadwyn expects that too. Responses with such a response model no longer fail with a `ResponseValidationError` either.
 - The OpenAPI documents of every version now have the `externalDocs` from `Cadwyn(openapi_external_docs=...)`.
+- The dashboards at `/docs` and `/redoc` now list string versions in the order of the `VersionBundle`, from the oldest version to the latest one, like dates. Before, they sorted them as strings, e.g. `v10` before `v9`.
 
 ## [9.2.4]
 

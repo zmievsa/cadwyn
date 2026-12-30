@@ -201,7 +201,10 @@ class _RootCadwynAPIRouter(APIRouter):
 
     @cached_property
     def versions(self):
-        return sorted(self.versioned_routers.keys())
+        if self.api_version_format == "date":
+            return sorted(self.versioned_routers.keys())
+        # Only the order of the version bundle, from the latest version to the oldest one, tells how strings are ordered
+        return list(reversed(self.versioned_routers))
 
     @same_method_definition_as_in(APIRouter.add_api_route)
     @override
