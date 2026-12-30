@@ -1,14 +1,15 @@
 import re
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Annotated, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
+import httpx
 import pytest
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from cadwyn import Cadwyn
+from cadwyn import Cadwyn, current_dependency_solver
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.route_generation import VersionedAPIRouter
 from cadwyn.structure.endpoints import endpoint
@@ -831,3 +832,72 @@ def test__api_version_default_value_with_path_location__should_raise_error():
             api_version_default_value="2022-11-16",
             api_version_location="path",
         )
+
+
+@pytest.mark.parametrize("passes_its_scope", [False, True])
+def test__current_dependency_solver__cadwyn_app_called_from_endpoint_of_another__should_tell_both_runs(
+    passes_its_scope: bool,
+):
+    solvers: list[tuple[str, str]] = []
+
+    async def dependency(solver: Annotated[str, Depends(current_dependency_solver)]) -> None:
+        # The app of the endpoint must not matter to calls without FastAPI either
+        solvers.append((solver, await current_dependency_solver()))
+
+    inner_router = VersionedAPIRouter()
+
+    @inner_router.get("/test", dependencies=[Depends(dependency)])
+    async def inner_endpoint(): ...
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def endpoint(request: Request) -> str:
+        async def call_inner_app(scope: Any, receive: Any, send: Any) -> None:
+            await inner_app({**request.scope} if passes_its_scope else scope, receive, send)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(call_inner_app), base_url="http://test", headers=BASIC_HEADERS
+        ) as client:
+            assert (await client.get("/test")).status_code == 200
+        return await current_dependency_solver()
+
+    inner_app = Cadwyn(versions=VersionBundle(Version(DEFAULT_API_VERSION)))
+    inner_app.generate_and_include_versioned_routers(inner_router)
+    app = Cadwyn(versions=VersionBundle(Version(DEFAULT_API_VERSION)))
+    app.generate_and_include_versioned_routers(router)
+
+    assert TestClient(app).get("/test", headers=BASIC_HEADERS).json() == "cadwyn"
+    assert solvers == [("fastapi", "fastapi"), ("cadwyn", "cadwyn")]
+
+
+@pytest.mark.parametrize("passes_its_scope", [False, True])
+def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_app__should_be_fastapi(
+    passes_its_scope: bool,
+):
+    fastapi_app = FastAPI()
+
+    @fastapi_app.get("/test")
+    async def fastapi_endpoint(solver: Annotated[str, Depends(current_dependency_solver)]) -> str:
+        return solver
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def endpoint(request: Request) -> str:
+        async def call_fastapi_app(scope: Any, receive: Any, send: Any) -> None:
+            await fastapi_app({**request.scope} if passes_its_scope else scope, receive, send)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(call_fastapi_app), base_url="http://test") as client:
+            return (await client.get("/test")).json()
+
+    app = Cadwyn(versions=VersionBundle(Version(DEFAULT_API_VERSION)))
+    app.generate_and_include_versioned_routers(router)
+
+    assert TestClient(app).get("/test", headers=BASIC_HEADERS).json() == "fastapi"
+
+
+def test__cadwyn_app__called_without_arguments__should_raise_type_error():
+    # uvicorn takes every app that can be called without arguments for an app factory
+    with pytest.raises(TypeError):
+        cast("Any", Cadwyn(versions=VersionBundle(Version(DEFAULT_API_VERSION))))()
