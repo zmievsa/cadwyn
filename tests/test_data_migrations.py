@@ -18,7 +18,17 @@ import time as time_module
 import typing
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import Callable, Coroutine, Generator, Iterable, Iterator, Mapping, MutableSequence, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableSequence,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -55,7 +65,7 @@ from fastapi import (
     Security,
     UploadFile,
 )
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
@@ -92,13 +102,14 @@ from pydantic import (
 )
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic_core import core_schema
+from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import ClientDisconnect
-from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 from typing_extensions import TypeAliasType, TypedDict, override
 
 from cadwyn import (
@@ -14429,6 +14440,187 @@ def test__response_migrations__with_migration_that_replaces_body_that_is_not_tex
     resp_2000 = clients["2000-01-01"].post("/test")
     assert (resp_2000.content, resp_2000.headers["content-length"]) == (expected_content, str(len(expected_content)))
     assert clients["2001-01-01"].post("/test").content == _IMAGE
+
+
+class _Chunks:
+    """A body that can be streamed several times, unlike a generator"""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"chunk"
+
+
+class _ResponseWithRequiredArguments(PlainTextResponse):
+    __slots__ = ("suffix",)
+
+    def __init__(self, content: str, suffix: str) -> None:
+        self.suffix = suffix
+        super().__init__(content)
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self.headers["x-suffix"] = self.suffix
+        await super().__call__(scope, receive, send)
+
+
+@pytest.mark.parametrize(
+    ("make_response", "expected_text"),
+    [
+        (lambda: JSONResponse({"count": 0}), '{"count":1}'),
+        (lambda: PlainTextResponse("text"), "text"),
+        (lambda: FileResponse(__file__, filename="file.txt"), pathlib.Path(__file__).read_text(encoding="utf-8")),
+        (lambda: StreamingResponse(_Chunks()), "chunk"),
+        (lambda: _ResponseWithRequiredArguments("text", "suffix"), "text"),
+    ],
+    ids=["json", "text", "file", "streaming", "subclass"],
+)
+@pytest.mark.parametrize("read_headers_before", [False, True])
+def test__response_migrations__endpoint_returns_same_response_again__should_not_change_it(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    make_response: Callable[[], Response],
+    expected_text: str,
+    read_headers_before: bool,
+):
+    background_tasks: list[str] = []
+    shared_response = make_response()
+    shared_response.background = BackgroundTask(background_tasks.append, "ran")
+    if read_headers_before:
+        shared_response.headers["x-endpoint"] = "endpoint"
+    raw_headers, body = [*shared_response.raw_headers], getattr(shared_response, "body", None)
+
+    @router.get("/test")
+    async def endpoint():
+        return shared_response
+
+    user_numbers = iter(range(10))
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        user_number = next(user_numbers)
+        response.set_cookie("session", str(user_number))
+        response.headers["x-user"] = str(user_number)
+        response._response.headers["x-private"] = str(user_number)
+        response.status_code = 202
+        if isinstance(response.body, dict):
+            response.body["count"] += 1
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    fastapi_app = FastAPI()
+    fastapi_app.get("/test")(lambda: make_response())
+    expected_new_response = TestClient(fastapi_app).get("/test")
+
+    for user_number in range(2):
+        resp = clients["2000-01-01"].get("/test")
+        assert (resp.status_code, resp.text) == (202, expected_text)
+        assert resp.headers.get_list("set-cookie") == [f"session={user_number}; Path=/; SameSite=lax"]
+        assert (resp.headers["x-user"], resp.headers["x-private"]) == (str(user_number), str(user_number))
+
+        resp = clients["2001-01-01"].get("/test")
+        assert (resp.status_code, resp.content) == (200, expected_new_response.content)
+        assert not {"set-cookie", "x-user", "x-private"} & {*resp.headers}
+        assert resp.headers["x-api-version"] == "2001-01-01"
+
+        assert shared_response.status_code == 200
+        assert getattr(shared_response, "body", None) == body
+    assert not {b"set-cookie", b"x-user", b"x-private", b"x-api-version"} & {*dict(shared_response.raw_headers)}
+    # Starlette and the subclass add their headers themselves when they send the response of the endpoint
+    assert shared_response.raw_headers[: len(raw_headers)] == raw_headers
+    assert background_tasks == ["ran"] * 4
+
+
+def test__response_with_api_version_header__unversioned_route_returns_it_later__should_not_have_the_header():
+    shared_response = PlainTextResponse("text")
+    router = VersionedAPIRouter()
+    app = Cadwyn(versions=VersionBundle(Version("2001-01-01"), Version("2000-01-01")))
+
+    @router.get("/versioned")
+    @app.get("/unversioned")
+    async def endpoint():
+        return shared_response
+
+    app.generate_and_include_versioned_routers(router)
+    with TestClient(app) as client:
+        assert (
+            client.get("/versioned", headers={"x-api-version": "2000-01-01"}).headers["x-api-version"] == "2000-01-01"
+        )
+        assert "x-api-version" not in client.get("/unversioned").headers
+
+
+def test__response_migrations__with_new_response_object__should_send_it_unchanged(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        return StreamingResponse(_Chunks())
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response._response = StreamingResponse(iter(["new ", "chunks"]), headers={"x-new": "yes"})
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    resp = clients["2000-01-01"].get("/test")
+    assert (resp.text, resp.headers["x-new"]) == ("new chunks", "yes")
+    assert clients["2001-01-01"].get("/test").text == "chunk"
+
+
+class _CountingStreamingResponse(StreamingResponse):
+    """Its body and `__call__` share the state of one object"""
+
+    def __init__(self, sent_chunk_counts: list[int]) -> None:
+        self.chunk_count = 0
+        self.sent_chunk_counts = sent_chunk_counts
+        super().__init__(self.stream())
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        for _ in range(3):
+            self.chunk_count += 1
+            yield b"chunk"
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await super().__call__(scope, receive, send)
+        self.sent_chunk_counts.append(self.chunk_count)
+
+
+def test__response_migrations__leave_response_as_is__should_send_the_object_of_the_endpoint(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    sent_chunk_counts: list[int] = []
+
+    @router.get("/test")
+    async def endpoint():
+        return _CountingStreamingResponse(sent_chunk_counts)
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        assert (response.status_code, response.body) == (200, None)
+
+    for versioned_client in create_versioned_clients(version_change(resp=response_converter)).values():
+        assert versioned_client.get("/test").text == "chunk" * 3
+    assert sent_chunk_counts == [3, 3]
+
+
+def test__response_migrations__file_is_deleted_with_the_response__should_delete_it_after_sending(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, tmp_path: pathlib.Path
+):
+    path = tmp_path / "file.txt"
+
+    @router.get("/test")
+    async def endpoint():
+        path.write_text("content", encoding="utf-8")
+        response = FileResponse(path)
+        weakref.finalize(response, path.unlink)
+        return response
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response.headers["x-migrated"] = "yes"
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    resp = clients["2000-01-01"].get("/test")
+    assert (resp.text, resp.headers["x-migrated"]) == ("content", "yes")
+    gc.collect()
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(("path", "method"), [("/NOT_test", "POST"), ("/test", "PUT")])

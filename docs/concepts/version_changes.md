@@ -265,7 +265,7 @@ A migration by schema for a model that no route uses, e.g. a message that only t
 
 #### StreamingResponse and FileResponse migrations
 
-Migrations for the bodies of `fastapi.responses.StreamingResponse` and `fastapi.responses.FileResponse` are not directly supported yet ([1](https://github.com/zmievsa/cadwyn/issues/125), [2](https://github.com/zmievsa/cadwyn/issues/126)). However, you can use `ResponseInfo._response` attribute to get access to the original `StreamingResponse` or `FileResponse` and modify it as needed within your migrations.
+Migrations for the bodies of `fastapi.responses.StreamingResponse` and `fastapi.responses.FileResponse` are not directly supported yet ([1](https://github.com/zmievsa/cadwyn/issues/125), [2](https://github.com/zmievsa/cadwyn/issues/126)). However, you can use `ResponseInfo._response` attribute to get access to the `StreamingResponse` or `FileResponse` and modify it as needed within your migrations. It is a copy of the object that the endpoint has returned, so your changes don't reach other requests if the endpoint returns the same object again.
 
 ## Pydantic RootModel migration warning
 

@@ -20,7 +20,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette._utils import is_async_callable
 from starlette.datastructures import Headers
-from typing_extensions import override
+from typing_extensions import TypeVar, override
 
 from cadwyn_core.exceptions import CadwynError
 from cadwyn_core.structure.common import Endpoint
@@ -61,20 +61,39 @@ def _rescue_response(response_field: ModelField, head_response_model: object, co
 _HEAP_TYPE_FLAG = 1 << 9
 
 
-def _copy_http_exception(exc: HTTPException) -> HTTPException:
-    """Copy an exception without calling its `__init__`, which can have any parameters, unlike `copy.copy()`"""
+_CopiedT = TypeVar("_CopiedT", HTTPException, FastapiResponse)
+
+
+def _copy_without_init(obj: _CopiedT, *args_of_new: Any) -> _CopiedT:
+    """Copy an object without calling its `__init__`, which can have any parameters, unlike `copy.copy()`"""
     # Python only lets the closest builtin class make the object, e.g. `PermissionError` for a subclass of both
-    builtin_cls = next(cls for cls in type(exc).__mro__ if not cls.__flags__ & _HEAP_TYPE_FLAG)
-    copied_exc = builtin_cls.__new__(type(exc), *exc.args)
-    state: Any = object.__getstate__(exc)
+    builtin_cls = next(cls for cls in type(obj).__mro__ if not cls.__flags__ & _HEAP_TYPE_FLAG)
+    copied_obj = builtin_cls.__new__(type(obj), *args_of_new)
+    state: Any = object.__getstate__(obj)
     # The values of `__slots__` come second
     for attributes in state if isinstance(state, tuple) else (state,):
         for name, value in attributes.items():
-            object.__setattr__(copied_exc, name, value)
+            object.__setattr__(copied_obj, name, value)
+    return copied_obj
+
+
+def _copy_http_exception(exc: HTTPException) -> HTTPException:
+    copied_exc = _copy_without_init(exc, *exc.args)
     copied_exc.__cause__ = exc.__cause__
     copied_exc.__context__ = exc.__context__
     copied_exc.__suppress_context__ = exc.__suppress_context__
     return copied_exc.with_traceback(exc.__traceback__)
+
+
+def _copy_response(response: FastapiResponse) -> FastapiResponse:
+    copied_response = _copy_without_init(response)
+    copied_response.raw_headers = [*response.raw_headers]
+    # Starlette keeps the object that `Response.headers` returns there, and it changes the list of the original
+    copied_response.__dict__.pop("_headers", None)
+    # The original can clean up after itself when it's garbage collected, e.g. delete a temporary file, so it must live
+    # until the copy is sent
+    copied_response.__dict__["_cadwyn_original_response"] = response
+    return copied_response
 
 
 class _RepeatedHeaders(dict[str, str]):
@@ -106,16 +125,45 @@ class _ReturnedResponseInfo(ResponseInfo):
 
     It decodes the body when a migration asks for it, so without one, the body reaches the client as it is, even if
     it can't be decoded.
+
+    The endpoint can return the same object for every request, so everything that can change the response, such as
+    a migration, gets a copy of it from `_response`. If nothing asks for the copy, `_current_response` stays the object
+    of the endpoint, because a subclass can depend on being the same object.
     """
 
-    __slots__ = ("_body", "_decoded_body", "_is_json")
+    __slots__ = ("_body", "_current_response", "_decoded_body", "_is_copied", "_is_json")
 
     def __init__(self, response: FastapiResponse) -> None:
         self._body: Any = _NOT_DECODED
         self._decoded_body: Any = _NOT_DECODED
         # Only a body that we have decoded as JSON can be encoded back as JSON. The others stay text or bytes
         self._is_json = False
-        self._response = response
+        self._is_copied = False
+        self._current_response = response
+
+    @property
+    @override
+    def _response(self) -> FastapiResponse:
+        if not self._is_copied:
+            self._current_response = _copy_response(self._current_response)
+            self._is_copied = True
+        return self._current_response
+
+    @_response.setter
+    @override
+    def _response(self, value: FastapiResponse) -> None:
+        self._current_response = value
+        self._is_copied = True
+
+    @property
+    @override
+    def status_code(self) -> int:
+        return self._current_response.status_code
+
+    @status_code.setter
+    @override
+    def status_code(self, value: int) -> None:
+        self._response.status_code = value
 
     @property
     @override
@@ -135,12 +183,12 @@ class _ReturnedResponseInfo(ResponseInfo):
         # TODO (https://github.com/zmievsa/cadwyn/issues/125): Add support for migrating `StreamingResponse`
         # TODO (https://github.com/zmievsa/cadwyn/issues/126): Add support for migrating `FileResponse`
         # Starlette breaks Liskov Substitution principle and doesn't define `body` for them
-        body = getattr(self._response, "body", None)
-        if not body or isinstance(self._response, StreamingResponse | FileResponse):
+        body = getattr(self._current_response, "body", None)
+        if not body or isinstance(self._current_response, StreamingResponse | FileResponse):
             return None
         if isinstance(body, memoryview):
             body = bytes(body)
-        if isinstance(self._response, JSONResponse) and isinstance(body, str | bytes):
+        if isinstance(self._current_response, JSONResponse) and isinstance(body, str | bytes):
             # A subclass can render something else, e.g. compressed JSON
             with contextlib.suppress(ValueError):
                 decoded_body = json.loads(body)
@@ -149,12 +197,12 @@ class _ReturnedResponseInfo(ResponseInfo):
         if isinstance(body, bytes):  # pragma: no branch # I don't see a good use case for other types yet
             # E.g. an image, or a charset that isn't an encoding of text
             with contextlib.suppress(UnicodeError, LookupError):
-                return body.decode(self._response.charset)
+                return body.decode(self._current_response.charset)
         return body
 
     def _is_body_unchanged(self) -> bool:
         """Return whether the response still has the body that the endpoint has given it"""
-        body = getattr(self._response, "body", None)
+        body = getattr(self._current_response, "body", None)
         if not isinstance(body, bytes | memoryview):
             # We encode the others, such as the string that a subclass of `Response` renders
             return False
@@ -162,7 +210,7 @@ class _ReturnedResponseInfo(ResponseInfo):
             return True
         if not self._is_json or isinstance(self._body, bytes):
             return type(self._body) is type(self._decoded_body) and self._body == self._decoded_body
-        if type(self._response).render is JSONResponse.render and not isinstance(self._body, str):
+        if type(self._current_response).render is JSONResponse.render and not isinstance(self._body, str):
             # `_encode_body` gives the same bytes, so we don't have to find out
             return False
         # Migrations usually change the JSON in place. A subclass can write it differently, e.g. with indentation
@@ -171,8 +219,8 @@ class _ReturnedResponseInfo(ResponseInfo):
     def _is_sent_as_text(self) -> bool:
         """Return whether clients get a JSON string without its quotes because of the content type of the response"""
         return (
-            isinstance(self._response, JSONResponse)
-            and self.headers.get("content-type") != "application/json"
+            isinstance(self._current_response, JSONResponse)
+            and self._current_response.headers.get("content-type") != "application/json"
             and isinstance(self.body, str)
             and self._is_json
         )
@@ -181,7 +229,7 @@ class _ReturnedResponseInfo(ResponseInfo):
         """Give the response the body that the migrations have left"""
         if self._is_sent_as_text() or not self._is_body_unchanged():
             _set_body(self, is_json=self._is_json)
-        elif self._response.body:
+        elif self._current_response.body:
             _update_content_length(self)
 
 
@@ -196,9 +244,10 @@ def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
 
     # We skip cases without "body" attribute because of StreamingResponse and FileResponse
     # that do not have it. We don't support it too.
-    body, response = response_info.body, response_info._response
-    if body is None or not hasattr(response, "body"):
+    body = response_info.body
+    if body is None or not hasattr(response_info._response, "body"):
         return
+    response = response_info._response
     if isinstance(body, bytes):
         response.body = body
     elif isinstance(body, str) and (not is_json or response.headers.get("content-type") != "application/json"):
@@ -215,10 +264,14 @@ def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
 
 
 def _update_content_length(response_info: ResponseInfo) -> None:
-    if response_info.headers.get("content-length") is not None:
+    response = (
+        response_info._current_response if isinstance(response_info, _ReturnedResponseInfo) else response_info._response
+    )
+    content_length = str(len(response.body))
+    if response.headers.get("content-length", content_length) != content_length:
         # It makes sense to re-calculate content length because the previously calculated one
         # might slightly differ. If it differs -- uvicorn will break.
-        response_info.headers["content-length"] = str(len(response_info._response.body))
+        response_info.headers["content-length"] = content_length
 
 
 async def _convert_endpoint_response_to_version(  # noqa: C901
@@ -300,7 +353,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
 
     if isinstance(response_info, _ReturnedResponseInfo):
         response_info._update_response()
-        return response_info._response
+        return response_info._current_response
     if raised_exception is not None:
         _set_body(response_info, is_json=True)
         if response_info.status_code >= 400:
