@@ -2850,6 +2850,11 @@ def test__limits__of_routers_with_plain_routes_and_mounts__should_limit_their_re
 def test__limits__of_router_with_plain_routes_and_mounts__should_keep_their_endpoints_and_urls():
     endpoints = []
 
+    def with_marker(endpoint: Any) -> Any:
+        endpoint.requires_admin = True
+        return endpoint
+
+    @with_marker
     async def endpoint_with_scope(request: Request) -> StarletteResponse:
         endpoints.append(request.scope["endpoint"])
         return PlainTextResponse("ok")
@@ -2872,20 +2877,24 @@ def test__limits__of_router_with_plain_routes_and_mounts__should_keep_their_endp
     outer_router.include_router(router)
     app = Cadwyn(versions=_two_versions())
     app.generate_and_include_versioned_routers(outer_router)
-
-    with TestClient(app, headers={"x-api-version": "2021-01-01"}) as client:
-        for url in ("/scope", "/asgi", "http://asgi.example.com/"):
-            assert client.get(url).text == "ok"
-        # The limits are only for HTTP requests
-        with client.websocket_connect("/websocket") as websocket:
-            websocket.send_text("a" * 1000)
-            assert websocket.receive_text() == "a" * 1000
-    assert endpoints == [endpoint_with_scope, asgi_app, asgi_app]
-
+    generated_router = generate_versioned_routers(outer_router, _two_versions()).endpoints["2021-01-01"]
     app_with_generated_router = FastAPI()
-    app_with_generated_router.include_router(
-        generate_versioned_routers(outer_router, _two_versions()).endpoints["2021-01-01"]
-    )
+    app_with_generated_router.include_router(generated_router)
+
+    for app_ in (app, app_with_generated_router):
+        endpoints.clear()
+        with TestClient(app_, headers={"x-api-version": "2021-01-01"}) as client:
+            for url in ("/scope", "/asgi", "http://asgi.example.com/"):
+                assert client.get(url).text == "ok"
+            # The limits are only for HTTP requests
+            with client.websocket_connect("/websocket") as websocket:
+                websocket.send_text("a" * 1000)
+                assert websocket.receive_text() == "a" * 1000
+        assert endpoints == [endpoint_with_scope, asgi_app, asgi_app]
+
+    for router_ in (app.router.versioned_routers["2021-01-01"], generated_router):
+        [route] = [route for route in router_.routes if getattr(route, "path", None) == "/scope"]
+        assert cast("Any", route).endpoint.requires_admin
     for router_ in (app.router.versioned_routers["2021-01-01"], app_with_generated_router.router):
         assert router_.url_path_for("mounted:form") == "/mounted/form"
         assert router_.url_path_for("host:form").make_absolute_url("http://x.y") == "http://sub.example.com/form"

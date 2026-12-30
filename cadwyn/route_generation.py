@@ -198,12 +198,14 @@ class _LimitedApp:
         self.original = original
         self.form_limits = form_limits
 
-    @property
-    def routes(self) -> list[BaseRoute]:
-        # `Host.url_path_for()` looks for the routes in its app
-        return getattr(self.original, "routes", [])
+    def __getattr__(self, name: str) -> Any:
+        # E.g. `Host.url_path_for()` looks for `routes` in its app, and decorators mark endpoints with attributes.
+        # `object` raises an error instead of calling this method again if there's no `original` yet
+        return getattr(object.__getattribute__(self, "original"), name)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Starlette has put this object there, but the app, its middleware, and dependencies expect the original
+        scope["endpoint"] = self.original
         # The app can be a FastAPI app, which inherits them
         _apply_router_form_limits(scope, self.form_limits)
         await self.app(scope, receive, send)
