@@ -5,6 +5,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.3]
+
 ### Fixed
 
 - Setting callback routes with `endpoint(...).had(callbacks=...)` no longer changes the routes passed to Cadwyn. Older API versions now use their own copies of those callback routes ([#713](https://github.com/zmievsa/cadwyn/issues/713)).
