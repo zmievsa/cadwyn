@@ -7,9 +7,7 @@
   {
     "version": "9.2",
     "title": "9.2",
-    "aliases": [
-      "latest"
-    ]
+    "aliases": []
   },
   {
     "version": "9.1",
@@ -24,7 +22,9 @@
   {
     "version": "8.2",
     "title": "8.2",
-    "aliases": []
+    "aliases": [
+      "latest"
+    ]
   },
   {
     "version": "8.1",
