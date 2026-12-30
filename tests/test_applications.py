@@ -2229,6 +2229,16 @@ def test__webhooks():
         )
 
 
+@pytest.mark.parametrize("version", ["2022-02-02", "2021-01-01", "unversioned"])
+def test__openapi__with_external_docs__should_have_them_in_every_document(version: str):
+    external_docs = {"description": "Guides", "url": "https://example.com/guides"}
+    app = Cadwyn(versions=_two_versions(), openapi_external_docs=external_docs)
+    app.get("/unversioned")(lambda: None)
+
+    with TestClient(app) as client:
+        assert client.get(f"/openapi.json?version={version}").json()["externalDocs"] == external_docs
+
+
 def test__docs_dashboards__custom_static_asset_urls():
     app = Cadwyn(
         versions=VersionBundle(Version("2022-11-16")),

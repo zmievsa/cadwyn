@@ -492,6 +492,7 @@ class Cadwyn(FastAPI):
             tags=tags,
             servers=servers,
             separate_input_output_schemas=self.separate_input_output_schemas,
+            external_docs=self.openapi_external_docs,
         )
         # The API version header dependency of versioned routes defaults to their version so that requests
         # without the header still reach them when api_version_default_value or a custom versioning middleware
