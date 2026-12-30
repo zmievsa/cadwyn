@@ -2584,6 +2584,7 @@ Changes:
 <li><a href="https://starlette.dev/responses/#set-cookie">set_cookie</a></li>
 <li><a href="https://starlette.dev/responses/#delete-cookie">delete_cookie</a></li>
 </ul>
+<p>If the endpoint returns a <code>Response</code> object, <code>body</code> is the decoded JSON of a <code>JSONResponse</code>, and the text of any other response. If the body can't be decoded, e.g. because it's an image, a PDF, or compressed, <code>body</code> is <code>bytes</code>. Migrations can also set it to <code>bytes</code>, which clients get as they are. If no migration changes the body, clients get exactly the bytes that the endpoint returned. The exception is a <code>JSONResponse</code> with a string, such as <code>JSONResponse("OK")</code>: if its <code>Content-Type</code> isn't exactly <code>application/json</code>, clients get the string without the quotes.</p>
 <h4 id="internal-representations">Internal representations<a class="headerlink" href="#internal-representations" title="Permanent link">&para;</a></h4>
 <p>Sometimes you cannot migrate your data that easily, for example if your earlier versions stored <strong>more data</strong> than your newer versions or supported more data formats.</p>
 <p>Suppose the <code>User</code> schema previously had a list of addresses, but now you want to make a breaking change and replace <code>addresses</code> with a single <code>address</code>. A naive migration would take the first address from the list in each request and convert that address into a list in each response as follows:</p>
