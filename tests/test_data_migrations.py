@@ -13908,6 +13908,59 @@ def test__request_and_response_migrations__for_endpoint_with_http_exception__can
     assert resp_2001.json() == {"detail": "Not Found"}
 
 
+def test__http_error_migrations__setting_several_cookies__should_send_all_of_them(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404, headers={"X-Reason": "missing"})
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def add_cookies(response: ResponseInfo):
+        response.set_cookie("a", "1")
+        response.set_cookie("b", "2")
+
+    client = create_versioned_clients(version_change(resp=add_cookies))["2000-01-01"]
+    response = client.get("/test")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    assert response.headers["x-reason"] == "missing"
+    assert dict(response.cookies) == {"a": "1", "b": "2"}
+
+
+def test__http_error_migrations__setting_several_cookies__should_give_exception_handler_dict_of_headers(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404)
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def add_headers(response: ResponseInfo):
+        response.headers["x-old"] = "1"
+        response.set_cookie("a", "1")
+        response.set_cookie("b", "2")
+        response.headers.append("x-replaced", "1")
+        response.headers.append("x-replaced", "2")
+
+    async def handle_http_exception(_request: Request, exc: Any):
+        headers = exc.headers
+        body = {"x-old": headers.pop("x-old"), "first_cookie": headers.copy()["set-cookie"].split(";")[0]}
+        headers["x-replaced"] = "new"
+        headers["x-new"] = "1"
+        return JSONResponse(body, exc.status_code, headers)
+
+    app = create_versioned_app(version_change(resp=add_headers))
+    app.exception_handlers[HTTPException] = handle_http_exception
+    with TestClient(app, headers={"x-api-version": "2000-01-01"}) as client:
+        response = client.get("/test")
+    assert response.json() == {"x-old": "1", "first_cookie": "a=1"}
+    assert dict(response.cookies) == {"a": "1", "b": "2"}
+    assert response.headers.get_list("x-replaced") == ["new"]
+    assert response.headers["x-new"] == "1"
+    assert "x-old" not in response.headers
+
+
 class _NotFoundError(HTTPException):
     def __init__(self, *, name: str) -> None:
         super().__init__(status_code=404, detail=f"{name} not found")

@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette._utils import is_async_callable
+from starlette.datastructures import Headers
 from typing_extensions import override
 
 from cadwyn_core.exceptions import CadwynError
@@ -74,6 +75,27 @@ def _copy_http_exception(exc: HTTPException) -> HTTPException:
     copied_exc.__context__ = exc.__context__
     copied_exc.__suppress_context__ = exc.__suppress_context__
     return copied_exc.with_traceback(exc.__traceback__)
+
+
+class _RepeatedHeaders(dict[str, str]):
+    """The headers of a migrated exception, which can repeat a name, e.g. to set several cookies.
+
+    Exception handlers always got a dict with the first value of each name, so it stays one. But responses take their
+    headers from `items()`, so it gives them all values.
+    """
+
+    def __init__(self, headers: Headers) -> None:
+        super().__init__(headers)
+        self._values = {name: headers.getlist(name) for name in self}
+
+    @override
+    def items(self) -> Any:
+        return [
+            (name, value)
+            for name, first_value in super().items()
+            # An exception handler can set a header again or add one
+            for value in (self._values[name] if self._values.get(name, [None])[0] == first_value else [first_value])
+        ]
 
 
 _NOT_DECODED = object()
@@ -288,13 +310,16 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
                 detail = response_info.body
             if detail is None:
                 detail = http.HTTPStatus(response_info.status_code).phrase
-            # The endpoint can raise the same object for every request, so a migration must not change it
+            headers = dict(response_info.headers)
             if _may_migrate_http_exception(
                 versions, raised_exception.status_code, api_version, head_route, response_target
             ):
+                # The endpoint can raise the same object for every request, so a migration must not change it
                 raised_exception = _copy_http_exception(raised_exception)
+                if len(headers) < len(response_info.headers):
+                    headers = _RepeatedHeaders(response_info.headers)
             raised_exception.detail = cast("str", detail)
-            raised_exception.headers = dict(response_info.headers)
+            raised_exception.headers = headers
             raised_exception.status_code = response_info.status_code
 
             raise raised_exception
