@@ -5,6 +5,8 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.4]
+
 ### Fixed
 
 - `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if the endpoint of a Cadwyn app sends the request to another app in the same process, e.g. with `httpx.ASGITransport`. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
