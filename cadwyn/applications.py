@@ -27,6 +27,7 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import Lifespan
 from typing_extensions import Self, assert_never, deprecated
 
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn._utils import DATACLASS_SLOTS, same_definition_as_in
 from cadwyn.changelogs import CadwynChangelogResource, _generate_changelog
 from cadwyn.exceptions import CadwynStructureError
@@ -256,8 +257,13 @@ class Cadwyn(FastAPI):
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if not self._cadwyn_initialized:
             self._cadwyn_initialize()
-        self.__call__ = super().__call__
-        await self.__call__(scope, receive, send)
+        # The request can start in the context of another one that calls this app
+        solver_of_context = CURRENT_DEPENDENCY_SOLVER_VAR.get("fastapi")
+        CURRENT_DEPENDENCY_SOLVER_VAR.set("fastapi")
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            CURRENT_DEPENDENCY_SOLVER_VAR.set(solver_of_context)
 
     def _cadwyn_initialize(self) -> None:
         generated_routers = generate_versioned_routers(

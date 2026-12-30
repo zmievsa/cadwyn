@@ -26,7 +26,7 @@ from pydantic_core import PydanticUndefined
 from starlette._utils import is_async_callable
 from typing_extensions import Any, ParamSpec, TypeAlias, TypeVar, assert_never, deprecated, get_args
 
-from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn._utils import classproperty
 from cadwyn.exceptions import (
     CadwynError,
@@ -434,16 +434,22 @@ class VersionBundle:
         # This gives us the ability to tell the user whether cadwyn is running its dependencies or FastAPI
         CURRENT_DEPENDENCY_SOLVER_VAR.set("cadwyn")
         # Remember this: if len(body_params) == 1, then route.body_schema == route.dependant.body_params[0]
-        result = await solve_dependencies(
-            request=request,
-            response=response,
-            dependant=head_dependant,
-            body=request_info.body,
-            dependency_overrides_provider=head_route.dependency_overrides_provider,
-            async_exit_stack=exit_stack,
-            embed_body_fields=embed_body_fields,
-            background_tasks=background_tasks,
-        )
+        solver_of_request = getattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "fastapi")
+        setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "cadwyn")
+        try:
+            result = await solve_dependencies(
+                request=request,
+                response=response,
+                dependant=head_dependant,
+                body=request_info.body,
+                dependency_overrides_provider=head_route.dependency_overrides_provider,
+                async_exit_stack=exit_stack,
+                embed_body_fields=embed_body_fields,
+                background_tasks=background_tasks,
+            )
+        finally:
+            # A custom `APIRoute` can run its handler again with the same request, e.g. to retry
+            setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, solver_of_request)
         if result.errors:
             raise CadwynHeadRequestValidationError(
                 _normalize_errors(result.errors), body=request_info.body, version=current_version
