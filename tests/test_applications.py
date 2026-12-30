@@ -2,6 +2,7 @@ import asyncio
 import functools
 import html
 import inspect
+import json
 import logging
 import re
 import threading
@@ -31,7 +32,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response as StarletteResponse
@@ -1313,6 +1314,92 @@ def test__get_openapi__nonexisting_version__should_return_404():
     resp = client_without_headers.get("/openapi.json?version=2023-01-01")
     assert resp.status_code == 404
     assert resp.json() == {"detail": "OpenApi file with version `2023-01-01` not found"}
+
+
+def _get_openapi_text(client: TestClient, version: str, path: str = "") -> str:
+    response = client.get(f"{path}/openapi.json", params={"version": version})
+    assert response.status_code == 200
+    return response.text
+
+
+@pytest.mark.parametrize("customizer", [None, lambda schema, _: schema])
+def test__get_openapi__repeated_requests__should_only_generate_each_document_once(customizer: Any):
+    generated_schemas: list[dict[str, Any]] = []
+
+    class Item(BaseModel):
+        # The models of every version keep it, unlike `__get_pydantic_json_schema__`
+        model_config = ConfigDict(json_schema_extra=generated_schemas.append)
+
+        name: str
+
+    router = VersionedAPIRouter()
+    webhooks = VersionedAPIRouter()
+    app = Cadwyn(versions=_two_versions(), webhooks=webhooks, openapi_customizer=customizer)
+
+    @router.post("/items")
+    @app.post("/unversioned_items")
+    @webhooks.post("item-created")
+    def create_item(item: Item) -> None:
+        raise NotImplementedError
+
+    app.generate_and_include_versioned_routers(router)
+    root_app = FastAPI()
+    root_app.mount("/first", app)
+    root_app.mount("/second", app)
+    versions = ("2022-02-02", "2021-01-01", "unversioned")
+    with TestClient(app) as client:
+        documents = []
+        for version in versions:
+            generated_schemas.clear()
+            documents.append(_get_openapi_text(client, version))
+            assert generated_schemas
+        generated_schemas.clear()
+        root_client = TestClient(root_app)
+        for path in ("/first", "/second", "/first"):
+            for version, document in zip(versions, documents, strict=True):
+                # The servers are in the same place as the configured ones
+                document_with_servers = document.replace('"paths":', f'"servers":[{{"url":"{path}"}}],"paths":', 1)
+                assert _get_openapi_text(root_client, version, path) == document_with_servers
+        assert [_get_openapi_text(client, version) for version in versions] == documents
+    assert generated_schemas == []
+
+
+def test__get_openapi__routes_or_settings_change_after_first_request__should_document_the_current_ones():
+    def endpoint_with_docs() -> None:
+        """First docs"""
+
+    app = Cadwyn(versions=_two_versions(), openapi_tags=[{"name": "first"}], servers=[{"url": "/first"}])
+    router = APIRouter()
+    app.include_router(router)
+    versioned_router = VersionedAPIRouter()
+    versioned_router.get("/versioned", tags=["first", "second"])(endpoint_with_docs)
+    app.generate_and_include_versioned_routers(versioned_router)
+    app.get("/changed", tags=["first", "second"])(endpoint_with_docs)
+
+    with TestClient(app) as client:
+
+        def get_openapis() -> list[dict[str, Any]]:
+            return [json.loads(_get_openapi_text(client, version)) for version in ("2022-02-02", "unversioned")]
+
+        assert [list(openapi["paths"]) for openapi in get_openapis()] == [["/versioned"], ["/changed"]]
+
+        router.get("/added_to_included_router")(endpoint_with_docs)
+        app.get("/added")(endpoint_with_docs)
+        assert list(get_openapis()[1]["paths"]) == ["/added_to_included_router", "/changed", "/added"]
+
+        # The new route is equal to the old one, and FastAPI doesn't count direct changes of the list
+        routes = app.router.unversioned_routes
+        [index] = [index for index, route in enumerate(routes) if getattr(route, "path", None) == "/changed"]
+        routes[index] = APIRoute("/changed", endpoint_with_docs, description="Second docs")
+        assert get_openapis()[1]["paths"]["/changed"]["get"]["description"] == "Second docs"
+
+        app.title = "New title"
+        cast("list[dict[str, Any]]", app.openapi_tags).append({"name": "second"})
+        app.servers[0]["url"] = "/second"
+        for openapi in get_openapis():
+            assert openapi["info"]["title"] == "New title"
+            assert openapi["servers"] == [{"url": "/second"}]
+        assert get_openapis()[0]["tags"] == [{"name": "first"}, {"name": "second"}]
 
 
 def test__get_openapi__with_mounted_app__should_include_root_path_in_servers():
