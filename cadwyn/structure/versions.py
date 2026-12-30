@@ -54,7 +54,7 @@ from starlette._utils import is_async_callable
 from starlette.datastructures import FormData, UploadFile
 from typing_extensions import Any, ParamSpec, TypeVar, assert_never, deprecated, override
 
-from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn._utils import UnionType, classproperty, lenient_issubclass
 from cadwyn.exceptions import (
     CadwynError,
@@ -624,14 +624,21 @@ class VersionBundle:
             embed_body_fields=embed_body_fields,
             background_tasks=background_tasks,
         )
-        result = await solve(body=_embed_form_model(body_for_solving, form_model_lookup))
-        # We only restore bodies that would fail as they are. If the head rejects the restored body too, we solve the
-        # request again with the body as it is, so that it fails with the same error as before. The second solve reuses
-        # the dependencies of the first one, so they run as many times as before.
-        if result.errors and is_body_restored:
-            result = await solve(
-                body=_embed_form_model(request_info.body, form_model_lookup), dependency_cache=result.dependency_cache
-            )
+        solver_of_request = getattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "fastapi")
+        setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "cadwyn")
+        try:
+            result = await solve(body=_embed_form_model(body_for_solving, form_model_lookup))
+            # We only restore bodies that would fail as they are. If the head rejects the restored body too, we solve
+            # the request again with the body as it is, so that it fails with the same error as before. The second solve
+            # reuses the dependencies of the first one, so they run as many times as before.
+            if result.errors and is_body_restored:
+                result = await solve(
+                    body=_embed_form_model(request_info.body, form_model_lookup),
+                    dependency_cache=result.dependency_cache,
+                )
+        finally:
+            # A custom `APIRoute` can run its handler again with the same request, e.g. to retry
+            setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, solver_of_request)
         if result.errors:
             errors = _unembed_form_model_errors(result.errors, form_model_lookup.aliases)
             raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=current_version)
