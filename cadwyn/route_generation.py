@@ -3,6 +3,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import update_wrapper
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -20,13 +21,15 @@ from fastapi.datastructures import _Unset
 from fastapi.routing import (
     APIRoute,
     APIWebSocketRoute,
+    _apply_router_form_limits,
     _EffectiveRouteContext,
     _IncludedRouter,
     _iter_routes_with_context,
 )
 from fastapi.utils import get_path_param_names
 from pydantic import BaseModel
-from starlette.routing import BaseRoute, compile_path
+from starlette.routing import BaseRoute, Host, Mount, Route, compile_path
+from starlette.types import ASGIApp, Receive, Scope, Send
 from typing_extensions import TypeVar
 
 from cadwyn.exceptions import (
@@ -127,39 +130,93 @@ class VersionedAPIRouter(fastapi.routing.APIRouter):
 def copy_router(router: _R) -> _R:
     router = copy(router)
     router.routes = [
-        _copy_route_with_form_limits(route, effective_route_context, form_limits)
-        for (route, effective_route_context), form_limits in zip(
-            _iter_routes_with_context(router.routes), _iter_inherited_form_limits(router.routes, {}), strict=True
+        _copy_route_with_limits(route, effective_route_context, max_body_size, form_limits)
+        for (route, effective_route_context), (max_body_size, form_limits) in zip(
+            _iter_routes_with_context(router.routes), _iter_inherited_limits(router.routes, None, {}), strict=True
         )
     ]
     router._mark_routes_changed()
     return router
 
 
-def _iter_inherited_form_limits(routes: Sequence[BaseRoute], inherited: "_FormLimits") -> Iterator["_FormLimits"]:
-    """Yield the form limits of the included routers around each route of `_iter_routes_with_context`
+def _iter_inherited_limits(
+    routes: Sequence[BaseRoute], max_body_size: int | None, form_limits: "_FormLimits"
+) -> Iterator[tuple[int | None, "_FormLimits"]]:
+    """Yield the limits of the included routers around each route of `_iter_routes_with_context`
 
-    The effective route contexts don't have these limits: FastAPI applies them when a request enters each router.
+    The effective route contexts only have the `max_body_size` of `APIRoute`s: FastAPI applies the others when a request
+    enters each router.
     """
     for route in routes:
         if not isinstance(route, _IncludedRouter):
-            yield inherited
+            yield max_body_size, form_limits
             continue
-        form_limits: _FormLimits = {**inherited, **route.include_context.form_limits}
+        context = route.include_context
+        inherited_form_limits: _FormLimits = {**form_limits, **context.form_limits}
         for candidate in route.effective_candidates():
             # FastAPI has several types for the candidates that are routes, and they depend on its version
             candidates = [candidate] if isinstance(candidate, _IncludedRouter) else [candidate.original_route]
-            yield from _iter_inherited_form_limits(candidates, form_limits)
+            # The candidates that are routers already have the `max_body_size` of the routers around them
+            yield from _iter_inherited_limits(candidates, context.max_body_size, inherited_form_limits)
 
 
-def _copy_route_with_form_limits(
-    route: _RouteT, effective_route_context: _EffectiveRouteContext | None, form_limits: "_FormLimits"
+def _copy_route_with_limits(
+    route: _RouteT,
+    effective_route_context: _EffectiveRouteContext | None,
+    max_body_size: int | None,
+    form_limits: "_FormLimits",
 ) -> _RouteT:
     new_route = copy_route(route, effective_route_context)
-    if form_limits and isinstance(new_route, APIRoute):
-        new_route.form_limits = {**form_limits, **new_route.form_limits}
-        _refresh_route_app(new_route)
+    if isinstance(new_route, APIRoute):
+        if form_limits:
+            new_route.form_limits = {**form_limits, **new_route.form_limits}
+            _refresh_route_app(new_route)
+    elif max_body_size is not None or form_limits:
+        _limit_requests_of_route(new_route, max_body_size, form_limits)
     return new_route
+
+
+def _limit_requests_of_route(route: BaseRoute, max_body_size: int | None, form_limits: "_FormLimits") -> None:
+    """Apply the limits of the included routers to a route that isn't an `APIRoute`, which has no attributes for them
+
+    FastAPI applies them around `route.handle`. When it includes the generated router, it copies mounts with all their
+    attributes, but it makes new routes and hosts out of their endpoints and apps, so these have to carry the limits.
+    """
+    if isinstance(route, Mount):
+        vars(route)["handle"] = _LimitedApp(route.handle, route.app, max_body_size, form_limits)
+    elif isinstance(route, Host):
+        route.app = _LimitedApp(route.app, route.app, max_body_size, form_limits)
+    elif isinstance(route, Route):
+        route.app = route.endpoint = update_wrapper(
+            _LimitedApp(route.app, route.endpoint, max_body_size, form_limits), route.endpoint, updated=()
+        )
+
+
+class _LimitedApp:
+    def __init__(self, app: ASGIApp, original: Any, max_body_size: int | None, form_limits: "_FormLimits") -> None:
+        self.app = wrap_app_with_body_limit(app, max_body_size)
+        self.original = original
+        self.form_limits = form_limits
+
+    @property
+    def routes(self) -> list[BaseRoute]:
+        # `Host.url_path_for()` looks for the routes in its app
+        return getattr(self.original, "routes", [])
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The app can be a FastAPI app, which inherits them
+        _apply_router_form_limits(scope, self.form_limits)
+        await self.app(scope, receive, send)
+
+
+def _restore_endpoint_of_limited_route(route: BaseRoute) -> None:
+    """Show the endpoint of the user again, e.g. in `request.scope["endpoint"]`, once nothing copies the route"""
+    if isinstance(route, Host) and isinstance(route.app, _LimitedApp):
+        vars(route)["handle"] = route.app
+        route.app = route.app.original
+    elif isinstance(route, Route) and isinstance(route.endpoint, _LimitedApp):
+        # `route.app` keeps the limits
+        route.endpoint = route.endpoint.original
 
 
 def copy_route(route: _RouteT, effective_route_context: _EffectiveRouteContext | None = None) -> _RouteT:

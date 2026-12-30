@@ -27,6 +27,7 @@ from fastapi import (
     Request,
     Response,
     UploadFile,
+    WebSocket,
 )
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
@@ -34,15 +35,18 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
+from starlette.endpoints import HTTPEndpoint
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.responses import PlainTextResponse
 from starlette.responses import Response as StarletteResponse
+from starlette.routing import Host
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from typing_extensions import override
 
 from cadwyn import Cadwyn, current_dependency_solver
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.middleware import VersionPickingMiddleware
-from cadwyn.route_generation import VersionedAPIRouter
+from cadwyn.route_generation import VersionedAPIRouter, generate_versioned_routers
 from cadwyn.routing import _RootCadwynAPIRouter
 from cadwyn_core.structure.endpoints import endpoint
 from cadwyn_core.structure.schemas import schema
@@ -2724,3 +2728,131 @@ def test__form_limits__of_app_and_unversioned_routers__should_limit_forms_like_i
             responses.append([client.post(p, files={"field": (None, "a" * 100)}) for p in ("/form", "/nested/form")])
     assert [r.status_code for r in responses[0] + responses[1]] == [expected_status_code] * 4
     assert [r.json() for r in responses[1]] == [r.json() for r in responses[0]]
+
+
+async def _plain_endpoint(request: Request) -> StarletteResponse:
+    return PlainTextResponse(str(len(await request.body())))
+
+
+class _ClassEndpoint(HTTPEndpoint):
+    async def post(self, request: Request) -> StarletteResponse:
+        return await _plain_endpoint(request)
+
+
+def _router_with_plain_routes_and_mounts(**limits: Any) -> VersionedAPIRouter:
+    sub_app = FastAPI()
+    sub_app.post("/form", name="form")(_form_endpoint)
+    sub_app.add_route("/plain", _plain_endpoint, methods=["POST"])
+
+    router = VersionedAPIRouter(**limits)
+    router.add_route("/function", _plain_endpoint, methods=["POST"])
+    router.add_route("/class", cast("Any", _ClassEndpoint))
+    router.mount("/mounted", sub_app, name="mounted")
+    router.routes.append(Host("sub.example.com", sub_app, name="host"))
+    return router
+
+
+_SMALL_LIMITS: Any = {"max_body_size": 300, "form_limits": _SMALL_FORM_PARTS}
+_BIG_LIMITS: Any = {"max_body_size": 3000, "form_limits": _BIG_FORM_PARTS}
+
+
+@pytest.mark.parametrize(
+    ("app_limits", "outer_router_limits", "include_limits", "router_limits", "is_limited"),
+    [
+        ({}, {}, {}, {}, False),
+        (_SMALL_LIMITS, {}, {}, {}, True),
+        ({}, _SMALL_LIMITS, {}, {}, True),
+        ({}, {}, _SMALL_LIMITS, {}, True),
+        ({}, {}, {}, _SMALL_LIMITS, True),
+        # The limits closest to the route win
+        (_SMALL_LIMITS, _BIG_LIMITS, {}, {}, False),
+        ({}, _SMALL_LIMITS, _BIG_LIMITS, {}, False),
+        ({}, {}, _SMALL_LIMITS, _BIG_LIMITS, False),
+        (_BIG_LIMITS, {}, {}, _SMALL_LIMITS, True),
+        ({}, _BIG_LIMITS, {}, _SMALL_LIMITS, True),
+    ],
+)
+def test__limits__of_routers_with_plain_routes_and_mounts__should_limit_their_requests_like_in_fastapi(
+    app_limits: Any, outer_router_limits: Any, include_limits: Any, router_limits: Any, is_limited: bool
+):
+    outer_router = VersionedAPIRouter(**outer_router_limits)
+    outer_router.include_router(
+        _router_with_plain_routes_and_mounts(**router_limits), prefix="/prefix", **include_limits
+    )
+    fastapi_app = FastAPI(**app_limits)
+    fastapi_app.include_router(outer_router)
+    app = Cadwyn(versions=_two_versions(), **app_limits)
+    app.generate_and_include_versioned_routers(outer_router)
+    app_with_generated_router = FastAPI(**app_limits)
+    generated_routers = generate_versioned_routers(outer_router, _two_versions()).endpoints
+    app_with_generated_router.include_router(generated_routers["2021-01-01"])
+
+    def send_requests(app_: FastAPI, api_version: str) -> list[tuple[int, str]]:
+        with TestClient(app_, headers={"x-api-version": api_version}) as client:
+            plain_urls = ["/prefix/function", "/prefix/class", "/prefix/mounted/plain"]
+            plain_urls.append("http://sub.example.com/prefix/plain")
+            responses = [client.post(url, content=b"a" * size) for size in (1, 1000) for url in plain_urls]
+            responses.extend(
+                client.post(url, files={"field": (None, "a" * size)})
+                for size in (1, 50)
+                for url in ("/prefix/mounted/form", "http://sub.example.com/prefix/form")
+            )
+            responses.append(client.get("/prefix/function"))
+            return [(response.status_code, response.text) for response in responses]
+
+    expected = send_requests(fastapi_app, "2022-02-02")
+    assert [status_code for status_code, _ in expected] == [
+        *[200] * 4,
+        *[413 if is_limited else 200] * 4,
+        *[200] * 2,
+        *[400 if is_limited else 200] * 2,
+        405,
+    ]
+    assert send_requests(app, "2022-02-02") == expected
+    assert send_requests(app, "2021-01-01") == expected
+    assert send_requests(app_with_generated_router, "2021-01-01") == expected
+
+
+def test__limits__of_router_with_plain_routes_and_mounts__should_keep_their_endpoints_and_urls():
+    endpoints = []
+
+    async def endpoint_with_scope(request: Request) -> StarletteResponse:
+        endpoints.append(request.scope["endpoint"])
+        return PlainTextResponse("ok")
+
+    async def asgi_app(scope: Scope, receive: Receive, send: Send) -> None:
+        await (await endpoint_with_scope(Request(scope)))(scope, receive, send)
+
+    router = _router_with_plain_routes_and_mounts(**_SMALL_LIMITS)
+    router.add_route("/scope", endpoint_with_scope)
+    router.mount("/asgi", asgi_app)
+    router.routes.append(Host("asgi.example.com", asgi_app))
+
+    @router.websocket("/websocket")
+    async def websocket_endpoint(websocket: WebSocket):
+        await websocket.accept()
+        await websocket.send_text(await websocket.receive_text())
+        await websocket.close()
+
+    outer_router = VersionedAPIRouter()
+    outer_router.include_router(router)
+    app = Cadwyn(versions=_two_versions())
+    app.generate_and_include_versioned_routers(outer_router)
+
+    with TestClient(app, headers={"x-api-version": "2021-01-01"}) as client:
+        for url in ("/scope", "/asgi", "http://asgi.example.com/"):
+            assert client.get(url).text == "ok"
+        # The limits are only for HTTP requests
+        with client.websocket_connect("/websocket") as websocket:
+            websocket.send_text("a" * 1000)
+            assert websocket.receive_text() == "a" * 1000
+    assert endpoints == [endpoint_with_scope, asgi_app, asgi_app]
+
+    app_with_generated_router = FastAPI()
+    app_with_generated_router.include_router(
+        generate_versioned_routers(outer_router, _two_versions()).endpoints["2021-01-01"]
+    )
+    for router_ in (app.router.versioned_routers["2021-01-01"], app_with_generated_router.router):
+        assert router_.url_path_for("mounted:form") == "/mounted/form"
+        assert router_.url_path_for("host:form").make_absolute_url("http://x.y") == "http://sub.example.com/form"
+        assert router_.url_path_for("endpoint_with_scope") == "/scope"
