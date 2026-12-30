@@ -18,7 +18,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.datastructures import FormData
 
-from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY, CURRENT_DEPENDENCY_SOLVER_VAR
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn_core.exceptions import (
     CadwynHeadRequestValidationError,
 )
@@ -109,7 +109,6 @@ async def _migrate_request(
     request.scope["headers"] = tuple((key.encode(), value.encode()) for key, value in request_info.headers.items())
     del request._headers
     # This gives us the ability to tell the user whether cadwyn is running its dependencies or FastAPI
-    request.scope[CURRENT_DEPENDENCY_SOLVER_SCOPE_KEY] = "cadwyn"
     CURRENT_DEPENDENCY_SOLVER_VAR.set("cadwyn")
 
     form_model_lookup = _FormModelLookup(head_dependant)
@@ -202,16 +201,22 @@ async def _migrate_request(
     # that aren't cached, e.g. `use_cache=False` and `yield` ones, once more. If the head rejects the restored body,
     # we report its errors instead of solving again with the body as it is, which would also hide the client's
     # values behind the defaults that some fields get from their core schemas.
-    result = await solve_dependencies(
-        request=request,
-        body=_embed_form_model(body_for_solving, form_model_lookup),
-        response=response,
-        dependant=form_model_lookup.dependant,
-        dependency_overrides_provider=head_route.dependency_overrides_provider,
-        async_exit_stack=exit_stack,
-        embed_body_fields=embed_body_fields,
-        background_tasks=background_tasks,
-    )
+    solver_of_request = getattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "fastapi")
+    setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "cadwyn")
+    try:
+        result = await solve_dependencies(
+            request=request,
+            body=_embed_form_model(body_for_solving, form_model_lookup),
+            response=response,
+            dependant=form_model_lookup.dependant,
+            dependency_overrides_provider=head_route.dependency_overrides_provider,
+            async_exit_stack=exit_stack,
+            embed_body_fields=embed_body_fields,
+            background_tasks=background_tasks,
+        )
+    finally:
+        # A custom `APIRoute` can run its handler again with the same request, e.g. to retry
+        setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, solver_of_request)
     if result.errors:
         errors = _unembed_form_model_errors(result.errors, form_model_lookup.aliases)
         raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=current_version)
