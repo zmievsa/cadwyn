@@ -263,51 +263,51 @@ A migration by schema for a model that no route uses, e.g. a message that only t
 
 #### StreamingResponse and FileResponse migrations
 
-Migrations for the bodies of `fastapi.responses.StreamingResponse` and `fastapi.responses.FileResponse` are not directly supported yet ([1](https://github.com/zmievsa/cadwyn/issues/125), [2](https://github.com/zmievsa/cadwyn/issues/126)). However, you can use `ResponseInfo._response` attribute to get access to the original `StreamingResponse` or `FileResponse` and modify it as needed within your migrations.
+You can use `ResponseInfo._response` attribute to access the original `StreamingResponse` or `FileResponse` and modify it as needed within your migrations.
 
 ## Pydantic RootModel migration warning
 
-Pydantic has an implementation detail: `pydantic.RootModel` instances are memoized. So the following code is going to output `True`:
+Pydantic has an implementation detail: `pydantic.RootModel` instances are memoized. So the following code will output `True`:
 
 ```python
 {! ./docs_src/concepts/version_changes/block012.py !}
 ```
 
-A migration intended for one of these schemas will affect both. A recommended alternative is to either use subclassing:
+A migration intended for one of these schemas will affect both. A recommended alternative is to use either subclassing:
 
 ```python
 {! ./docs_src/concepts/version_changes/block013.py !}
 ```
 
-or to specify migrations using [endpoint path](#path-based-migration-specification) instead of a schema.
+or [endpoint paths](#path-based-migration-specification) instead of schemas when specifying migrations.
 
 ## Dependency re-execution warning
 
-Whenever a request reaches Cadwyn, it is first validated against the request's version of the schema, then it is migrated to the HEAD version, and then validated again to prevent migrations from creating invalid requests.
+Whenever a request reaches Cadwyn, it is first validated against the requested version of the schema, then migrated to the HEAD version, and finally validated again to prevent migrations from creating invalid requests.
 
-This means that if you have a dependency that is executed during the request validation, **it will be executed twice**. For example, if you have a dependency that checks whether a user exists in the database, it will be executed twice. This is not an issue if the dependency is idempotent, but it becomes one if it is not.
+This means that a dependency executed during request validation **will be executed twice**. For example, consider a dependency that checks whether a user exists in the database. This dependency will be executed twice. This is not an issue if the dependency is idempotent, but it becomes one if it is not.
 
-To solve this issue, you can use the `cadwyn.current_dependency_solver` dependency which tells you whether your dependency is called before or after the request is migrated. If you want to run it after Cadwyn has migrated the request to the HEAD version, ensure that `current_dependency_solver` is set to `"cadwyn"`. If you want your dependency to run at the very beginning of handling the request, you should run it when `current_dependency_solver` is `"fastapi"`.
+To avoid this, you can use the `cadwyn.current_dependency_solver` dependency which tells you whether your dependency is called before or after the request is migrated. If you want your dependency to run at the very beginning of handling the request, execute it only when `current_dependency_solver` equals `"fastapi"`. If you want to run it after Cadwyn has migrated the request to the HEAD version, ensure that `current_dependency_solver` is set to `"cadwyn"`. 
 
 ```python
 {! ./docs_src/concepts/version_changes/block014.py !}
 ```
 
-but the majority of your dependencies will not need this as most dependencies should not have side effects or network calls within them.
+But most of your dependencies will not need this as they should not have side effects or network calls within them.
 
-Dependencies that read uploaded files or move their position (e.g. to skip a header) need care: both runs see the same files. Do such work in the run that gives your endpoint its arguments, i.e. when `current_dependency_solver` is `"cadwyn"`, or `"fastapi"` for requests that Cadwyn doesn't migrate (requests without an API version). Before the `"cadwyn"` run, Cadwyn moves the files that FastAPI has read for `bytes` params back to their start, so a file that a dependency has moved only in the `"fastapi"` run can be moved back.
+Dependencies that read uploaded files or change their position (e.g. to skip a header) need care: both runs operate on the same files. Perform such operations during the run that gives your endpoint its arguments, i.e. when `current_dependency_solver` equals `"cadwyn"`, or `"fastapi"` for requests that Cadwyn doesn't migrate (requests without an API version). Before the `"cadwyn"` run, Cadwyn moves the files that FastAPI has read for `bytes` params back to their start, so a file that a dependency has moved only in the `"fastapi"` run can be moved back.
 
 ### Background tasks added by dependencies
 
-Background tasks that a dependency adds are side effects too. FastAPI runs the tasks that dependencies add in the first run after the response. In the second run, Cadwyn keeps them only if the endpoint itself declares a `BackgroundTasks` param. Otherwise, it drops them and emits a `FutureWarning` once per route:
+Background tasks added by dependencies are side effects too. FastAPI runs these tasks in the first run after the response. In the second run, Cadwyn keeps them only if the endpoint itself declares a `BackgroundTasks` param. Otherwise, it drops them and emits a `FutureWarning` once per route:
 
-* Cadwyn warns after FastAPI has sent the response and run its background tasks, i.e. when the dropped tasks would have run. Requests that fail, and responses that have their own background tasks (e.g. `JSONResponse(..., background=...)`), don't warn, because FastAPI wouldn't run the dropped tasks for them either
-* Cadwyn decides whether to warn when the endpoint returns. Tasks that a dependency adds only after that, e.g. after the `yield` of a dependency with `scope="function"`, are dropped without a warning
-* Cadwyn warns in a worker thread, so slow log handlers don't block the event loop. If your warning filters turn the warning into an error, Cadwyn logs it instead. If logging fails too, Cadwyn ignores the error. The response and the other background tasks are never affected
+* Cadwyn issues a warning after FastAPI has sent the response and run its background tasks, i.e. when the dropped tasks would have run. Cadwyn does not issue a warning for requests that fail and for responses that have their own background tasks (e.g. `JSONResponse(..., background=...)`), because FastAPI wouldn't have run the dropped tasks for them either
+* Cadwyn decides whether to issue a warning when the endpoint returns. Tasks that a dependency adds after that (e.g. after the `yield` of a dependency with `scope="function"`) are dropped without a warning
+* Cadwyn issues warnings in a worker thread so that slow log handlers don't block the event loop. If your warning filters turn a warning into an error, Cadwyn logs the error instead. If logging fails too, Cadwyn ignores the error. Neither the response nor other background tasks are affected
 
-Cadwyn 10.0 will always run these tasks. To run them now, pass `run_background_tasks_of_latest_version_dependencies=True` to `Cadwyn()` or `generate_versioned_routers()`. Then every task that a dependency adds runs once after the response, in the order it was added, as in FastAPI. As in FastAPI, a response that has its own background tasks runs only them. To give the second run the background tasks that FastAPI runs, Cadwyn adds a `BackgroundTasks` param to the endpoints that don't declare one. It's named `cadwyn_background_tasks_param`, with trailing underscores if the endpoint already has a param with that name. You can see it in the signature of the route's endpoint and in `route.dependant.background_tasks_param_name`, but not in OpenAPI, and the endpoint doesn't get it.
+Starting with Cadwyn 10.0, these tasks will always run. To run them now, pass `run_background_tasks_of_latest_version_dependencies=True` to `Cadwyn()` or `generate_versioned_routers()`. Then every task that a dependency adds runs once after the response, in the order it was added, as in FastAPI. As in FastAPI, if a response has its own background tasks, only those run, and the tasks added by dependencies are skipped. To give the second run the background tasks that FastAPI runs, Cadwyn adds a `BackgroundTasks` param to every endpoint that doesn't declare one. It's named `cadwyn_background_tasks_param`, with trailing underscores appended if the endpoint already has a param with that name. You can see it in the signature of the route's endpoint and in `route.dependant.background_tasks_param_name`, but not in OpenAPI, and the endpoint doesn't get it.
 
-A dependency that adds a task in both runs then has it run twice, so add the task in only one of the runs. The `"fastapi"` run happens for every request, including the ones that Cadwyn doesn't migrate:
+If a dependency adds a task in both runs, the task runs twice, so add it in only one of them. The `"fastapi"` run happens for every request, including the ones that Cadwyn doesn't migrate:
 
 ```python
 {! ./docs_src/concepts/version_changes/block017.py !}
@@ -315,17 +315,17 @@ A dependency that adds a task in both runs then has it run twice, so add the tas
 
 ### Versioned dependencies
 
-In the first run, Cadwyn can give a dependency its version's copy, whose parameters (request bodies, query parameters, and so on) are validated and documented in OpenAPI with the request's version of their models and enums. Whether it does depends on how you declare the dependency:
+In the first run, Cadwyn can provide a dependency with a copy corresponding to its version, whose parameters (request bodies, query parameters, and so on) are validated and documented in OpenAPI using the request's version of the corresponding models and enums. Whether it does so depends on how you declare the dependency:
 
 * `value: T = Depends(f)`: every version, including the latest one, uses its copy of `f`.
-* `value: Annotated[T, Depends(f)]` (or `Security(f)`, or `Annotated[f, Depends()]`): a version uses its copy of `f` if the models or enums that the parameters of `f` validate have instructions in a newer version or in `HeadVersion`. This includes the models and enums in sub-dependencies, in the types of the fields of models, and in the typed extra fields of models that allow them (`__pydantic_extra__`). It also includes the models whose bases have such instructions, unless these instructions only change fields that the model overrides without renaming them. It doesn't include what pydantic doesn't validate: class variables, default factories, fields that a subclass overrides, the type args of generic models that no field uses, and the args of generic type aliases that their values don't use (e.g. `Unused[Role]` with `type Unused[T] = str`), also behind other type aliases and in the parameters of `f`. In a type alias that refers to itself, such as `type Tree[T] = str | list[Tree[T]]`, the references to itself with the same args add nothing, so `Tree[Role]` doesn't count `Role`, while references with other args count their args. An alias that Cadwyn cannot expand (e.g. with a `TypeVarTuple`) counts all of its args. So the latest version uses its copy only if `HeadVersion` has such instructions. Other versions usually use `f` itself, with the HEAD models and enums, except where they already used copies before: when `T` refers to Pydantic models (Cadwyn copies them for every version) or to enums with instructions, when the other `Annotated` metadata cannot be hashed (e.g. `Security(f, scopes=[...])`), when Python's `typing` cache no longer holds the original `Annotated[...]` (it keeps a limited number of them, so in apps with many `Annotated` dependencies this can apply to every version; such copies use the same unversioned classes, so they behave the same), and for `Annotated[f, Depends()]`, which can already give `f` copies of the models and enums that its parameters use.
+* `value: Annotated[T, Depends(f)]` (or `Security(f)`, or `Annotated[f, Depends()]`): a version uses its copy of `f` if the models or enums validated by the parameters of `f` have instructions in a newer version or in `HeadVersion`. This includes the models and enums in sub-dependencies, in the types of the fields of models, and in the typed extra fields of models that allow them (`__pydantic_extra__`). It also includes the models whose bases have such instructions, unless these instructions only change fields that the model overrides without renaming them. It doesn't include what Pydantic doesn't validate: class variables, default factories, fields that a subclass overrides, the type args of generic models that no field uses, and the args of generic type aliases that their values don't use (e.g. `Unused[Role]` with `type Unused[T] = str`), also behind other type aliases and in the parameters of `f`. In a type alias that refers to itself, such as `type Tree[T] = str | list[Tree[T]]`, the references to itself with the same args add nothing, so `Tree[Role]` doesn't count `Role`, while references with other args count their args. An alias that Cadwyn cannot expand (e.g. with a `TypeVarTuple`) counts all of its args. So the latest version uses its copy only if `HeadVersion` has such instructions. Other versions usually use `f` itself, together with the HEAD models and enums, except in cases where they already used copies before: when `T` refers to Pydantic models (Cadwyn copies them for every version) or to enums with instructions, when the other `Annotated` metadata cannot be hashed (e.g. `Security(f, scopes=[...])`), when Python's `typing` cache no longer holds the original `Annotated[...]` (it keeps a limited number of them, so in apps with many `Annotated` dependencies this can apply to every version; such copies use the same unversioned classes, so they behave the same), and for `Annotated[f, Depends()]`, which can already give `f` copies of the models and enums that its parameters use.
 * Pydantic models used as dependencies, such as `Depends(Filters)`, are copied for every version in both forms, as before. Other classes, such as `Depends(RoleChecker)`, are not versioned: the parameters of their `__init__` use the HEAD models and enums in every version.
 
-Where a version uses its copy of a dependency, the dependency receives that version's copies of the models and enums in the first run, not the classes themselves. So `isinstance(item, Item)`, `role is Role.admin`, `==` between the members of a plain `Enum`, and dicts keyed by enum members do not match them. Compare by value instead (e.g. `role.value == "admin"`), or do such work only when `current_dependency_solver` is `"cadwyn"`, where the dependency gets the HEAD classes. On FastAPI versions before 0.148, a default that is an enum member, such as `role: Role = Query(Role.reader)` for a query, header, cookie, or form parameter, can also make requests that omit the parameter fail with a 422 when the version removes the member or changes its value.
+Where a version uses its copy of a dependency, the dependency receives that version's copies of the models and enums in the first run, rather than the classes themselves. So `isinstance(item, Item)`, `role is Role.admin`, `==` between the members of a plain `Enum`, and dicts keyed by enum members do not match them. Compare values instead (e.g. `role.value == "admin"`), or run such checks only when `current_dependency_solver` equals `"cadwyn"`, where the dependency gets the HEAD classes. FastAPI versions before 0.148 have an additional problem with query, header, cookie, and form parameters whose default is an enum member, such as `role: Role = Query(Role.reader)`. If the version removes that member or changes its value, requests that omit the parameter can fail with a 422.
 
 ## Version changes with side effects
 
-Sometimes you will use API versioning to handle a breaking change in your **business logic**, not in the schemas themselves. In such cases, it is tempting to add a version check and follow the new business logic such as:
+Sometimes you will use API versioning to handle a breaking change in your **business logic** rather than in the schemas themselves. In such cases, it is tempting to add a version check and follow the new business logic, as shown below:
 
 ```python
 # This is wrong. Please do not do this.
@@ -334,24 +334,24 @@ if api_version_var.get() >= date(2022, 11, 11):
     ...
 ```
 
-Instead, Cadwyn provides a special `VersionChangeWithSideEffects` class for handling such cases. It makes finding dangerous versions that have side effects much easier and provides a nice abstraction for checking whether you are on a version where these side effects have been applied.
+Instead, Cadwyn provides a special `VersionChangeWithSideEffects` class for handling such cases. It makes it much easier to identify dangerous versions with side effects and provides a convenient abstraction for checking whether you are using a version where these side effects have been applied.
 
-As an example, let's use the tutorial section's case with the user and their address. Suppose you use an external service to check whether user's address is listed in it and return 400 response if it is not. Also suppose that you have only added this check in the newest version.
+As an example, let's use the case from the tutorial section involving a user and their address. Suppose you use an external service to check whether a user's address is listed in it and return a 400 response if it is not. Also suppose you have added this check only in the latest version.
 
 ```python
 {! ./docs_src/concepts/version_changes/block015.py !}
 ```
 
-Then you will have the following check in your business logic:
+You will then have the following check in your business logic:
 
 ```python
 {! ./docs_src/concepts/version_changes/block016.py [ln:2-2,12-] !}
 ```
 
-So this change can be contained in any version. Your business logic doesn't know which version it has, and it shouldn't.
+So this change can be contained within a single version. Your business logic doesn't know which version it is running, and it shouldn't.
 
 ### Warning against side effects
 
-Side effects are a very powerful tool but they must be used with great caution. Are you sure you MUST change your business logic? Are you sure what you are trying to do cannot just be done by a migration? 90% of time, you will **not** need them. Please think twice before using them. API versioning is about having the same underlying app and data while changing the schemas and API endpoints to interact with it. By introducing side effects, you leak versioning into your business logic and possibly even your data which makes your code significantly harder to maintain in the long term. If each side effect adds a single `if` statement to your logic, then after 100 versions with side effects, you will have 100 additional if statements. If used correctly, Cadwyn helps you maintain decades’ worth of API versions with minimal maintenance effort, and side effects make it significantly harder to do. Changes in the underlying source, structure, or logic of your data should not affect your API or public-facing business logic.
+Side effects are a powerful tool but they must be used with great caution. Are you sure you NEED to change your business logic? Are you sure what you are trying to do cannot be handled by a migration? In most cases, you will **not** need them. Please think twice before using them. API versioning is about keeping the underlying app and data the same while changing the schemas and API endpoints to interact with them. By introducing side effects, you allow versioning to leak into your business logic and possibly even your data making your code significantly harder to maintain in the long term. If each side effect adds a single `if` statement to your logic, then after 100 versions with side effects, you will have 100 additional `if` statements. When used correctly, Cadwyn helps you maintain decades’ worth of API versions with minimal effort, and side effects make that harder. Changes to the underlying source, structure, or logic of your data should not affect your API or public-facing business logic.
 
-However, the [following use cases](../how_to/change_business_logic/index.md) often need side effects.
+However, the [following use cases](../how_to/change_business_logic/index.md) often require side effects.
