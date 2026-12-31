@@ -61,6 +61,7 @@ _MOVED_MODULES = [
             "_common",
             "_core_schema",
             "_enums",
+            "_extra_keys",
             "_json",
             "_migration_targets",
             "_migrations",

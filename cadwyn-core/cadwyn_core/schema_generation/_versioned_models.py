@@ -44,6 +44,7 @@ from cadwyn_core.structure.versions._client_values import (
     _LatestPlace,
 )
 from cadwyn_core.structure.versions._enums import _get_lazy_item_walker, _to_head_values
+from cadwyn_core.structure.versions._extra_keys import _without_extra_keys_of_fields
 from cadwyn_core.structure.versions._json import (
     _ClientJsonStrings,
     _copy_decoded_json_strings,
@@ -171,7 +172,8 @@ def migrate_request(
         _check_that_request_body_is_of_version(body, versioned_models[version], version)
         sent_body = _copy_sent_body(body, versioned_request_model)
         validated_body = versioned_request_model.__pydantic_validator__.validate_python(body)
-        dumped_body, replacements = _dump_client_body(validated_body, sent_body)
+        with _without_extra_keys_of_fields(validated_body):
+            dumped_body, replacements = _dump_client_body(validated_body, sent_body)
         target = _get_schema_migration_target(latest_request_model)
         if replacements and _has_newer_migrations(versions, version, target, None, "request"):
             dumped_body = replacements.track(dumped_body)

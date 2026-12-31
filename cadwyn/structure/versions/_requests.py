@@ -43,6 +43,7 @@ from cadwyn_core.structure.versions._enums import (
     _get_lazy_item_walker,
     _to_head_values,
 )
+from cadwyn_core.structure.versions._extra_keys import _without_extra_keys_of_fields
 from cadwyn_core.structure.versions._json import (
     _ClientJsonStrings,
     _copy_decoded_json_strings,
@@ -305,7 +306,8 @@ async def _convert_endpoint_kwargs_to_version(
             sent_body = (
                 await _get_sent_body(request, route, raw_body) if _can_dump_change_values(type(raw_body)) else None
             )
-            body, replacements = _dump_client_body(raw_body, sent_body)
+            with _without_extra_keys_of_fields(raw_body):
+                body, replacements = _dump_client_body(raw_body, sent_body)
             if replacements and _has_newer_migrations(versions, api_version, request_target, head_route, "request"):
                 body = replacements.track(body)
             dumped_body = raw_body
