@@ -65,6 +65,7 @@ from ._forms import (
     _migrated_body_supplies_omitted_form_model,
     _unembed_form_model_errors,
 )
+from ._hidden_fields import _remove_hidden_fields
 from ._request_body import _get_body, _get_strict_content_type
 from ._uploads import (
     _get_uploads_read_by_fastapi,
@@ -284,6 +285,8 @@ async def _convert_endpoint_kwargs_to_version(
     else:
         # This is for requests without body or with complex body such as form or file
         body = await _get_body(request, route.body_field, strict_content_type=_get_strict_content_type(request))
+        if body is not None:
+            body = _remove_hidden_fields(versions, api_version, route, body, embed_body_fields=embed_body_fields)
         if isinstance(body, FormData):
             uploads_read_by_fastapi = _get_uploads_read_by_fastapi(route, head_route, head_dependant, body)
 

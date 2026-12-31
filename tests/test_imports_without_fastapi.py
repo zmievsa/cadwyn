@@ -116,6 +116,7 @@ _MODULES_OF_FASTAPI_INTEGRATION = frozenset(
                 "_compat",
                 "_dependencies",
                 "_forms",
+                "_hidden_fields",
                 "_request_body",
                 "_requests",
                 "_responses",
