@@ -17,6 +17,7 @@ from pydantic import BaseModel, RootModel
 from cadwyn_core._utils import (
     is_same_value,
 )
+from cadwyn_core.structure.versions._client_values import _unwrap_default_factory
 from cadwyn_core.structure.versions._core_schema import (
     _CORE_SCHEMA_DEFINITIONS,
     _CORE_SCHEMA_ERRORS,
@@ -352,10 +353,3 @@ def _has_fields_of_head_model(model: type[BaseModel], head_model: type[BaseModel
         ):
             return False
     return True
-
-
-def _unwrap_default_factory(factory: object) -> object:
-    # Copies of models wrap the default factories of the head's models. `schema_generation` imports this module.
-    from cadwyn_core.schema_generation._callables import _CallableWrapper
-
-    return factory._original_callable if isinstance(factory, _CallableWrapper) else factory

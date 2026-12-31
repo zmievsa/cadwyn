@@ -20,11 +20,13 @@ from cadwyn_core.structure.versions import get_cls_pythonpath as get_cls_pythonp
 from . import _aliases as _aliases
 from . import _bundle as _bundle
 from . import _changes as _changes
+from . import _client_values as _client_values
 from . import _common as _common
 from . import _core_schema as _core_schema
 from . import _enums as _enums
 from . import _json as _json
 from . import _migration_targets as _migration_targets
 from . import _migrations as _migrations
+from . import _replacements as _replacements
 
 keep_names_of_moved_package(__name__, cadwyn_core.structure.versions)

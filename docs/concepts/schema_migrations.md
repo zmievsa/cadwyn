@@ -62,7 +62,7 @@ Cadwyn:
 
 1. Receives a request for API version `V`
 2. Validates the request using the schemas from `V`
-3. Marshalls the unmarshalled request body into a raw data structure using `BaseModel.model_dump` with **exclude_unset=True** and without computed fields, which HEAD computes itself
+3. Marshalls the unmarshalled request body into a raw data structure using `BaseModel.model_dump` with **exclude_unset=True** and without computed fields, which HEAD computes itself. If a serializer changes a value in this dump, e.g. masks a password, the request migrations get the changed value
 4. Passes the request through all request migrations from `V` to `latest`
 5. Validates the request using HEAD schemas
 
