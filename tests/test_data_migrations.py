@@ -15939,13 +15939,11 @@ def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_le
         return weakref.ref(next(iter(clients.values())).app)
 
     app_ref = serve_and_drop()
-    # FastAPI's own caches of endpoint classifications are bounded, but would keep the last app alive too
-    for cache in (
-        fastapi.dependencies.models._is_gen_callable_cached,
-        fastapi.dependencies.models._is_async_gen_callable_cached,
-        fastapi.dependencies.models._is_coroutine_callable_cached,
-    ):
-        cache.cache_clear()
+    # FastAPI's own caches of endpoint classifications are bounded, but some versions of them would keep the last apps
+    # alive too. Their names differ between the versions.
+    for value in vars(fastapi.dependencies.models).values():
+        if hasattr(value, "cache_clear"):
+            value.cache_clear()
     gc.collect()
 
     assert app_ref() is None
