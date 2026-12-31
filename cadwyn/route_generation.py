@@ -1,4 +1,3 @@
-import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy, deepcopy
@@ -17,6 +16,7 @@ import fastapi.routing
 from fastapi import APIRouter
 from fastapi.datastructures import _Unset
 from fastapi.routing import APIRoute, APIWebSocketRoute, _EffectiveRouteContext, _iter_routes_with_context
+from fastapi.utils import get_path_param_names
 from pydantic import BaseModel
 from starlette.routing import BaseRoute, compile_path
 from typing_extensions import TypeVar
@@ -160,7 +160,16 @@ def copy_route(route: _RouteT, effective_route_context: _EffectiveRouteContext |
     # FastAPI checks `example is not _Unset` by identity when building OpenAPI, so a copied sentinel
     # inside our endpoint wrappers' param defaults would be rendered as `"example": {}`.
     memo: dict[int, Any] = {id(_Unset): _Unset}
-    for attr in ("dependant", _FLAT_DEPENDANT_ATTR, "body_field", "response_model", "dependency_overrides_provider"):
+    for attr in (
+        "dependant",
+        _FLAT_DEPENDANT_ATTR,
+        "body_field",
+        "response_model",
+        # Route versioning and FastAPI's include context each build their own response field.
+        # Share the original until then to avoid deep copying its TypeAdapter.
+        "response_field",
+        "dependency_overrides_provider",
+    ):
         obj = getattr(route, attr, None)
         if obj is not None:
             memo[id(obj)] = obj
@@ -274,9 +283,10 @@ class _EndpointTransformer(Generic[_R, _WR]):
             schema_generator = self.schema_generators[str(version.value)]
             # All routes of the version must be known before any of them is versioned so that the decisions about
             # the models that refer to each other do not depend on the order of the routes
-            with schema_generator.versioning_routes(get_models_that_routes_request([router, webhook_router])):
-                schema_generator.annotation_transformer.migrate_router_to_version(router)
-                schema_generator.annotation_transformer.migrate_router_to_version(webhook_router)
+            route_models = get_models_that_routes_request([router, webhook_router])
+            with schema_generator.versioning_routes(route_models) as annotation_transformer:
+                annotation_transformer.migrate_router_to_version(router)
+                annotation_transformer.migrate_router_to_version(webhook_router)
 
             self._attach_routes_to_data_converters(router, self.head_router, version)
 
@@ -637,16 +647,18 @@ def _apply_endpoint_had_instruction(
                     " and can be removed.",
                 )
             if attr_name == "path":
+                path_parts = compile_path(attr)
                 if isinstance(original_route, APIWebSocketRoute):
                     original_path_params = set(original_route.param_convertors)
-                    new_path_params = set(compile_path(attr)[2])
+                    new_path_params = set(path_parts[2])
                     if api_version_location == "path":
                         parameter_name = api_version_parameter_name.replace("-", "_")
                         original_path_params.discard(parameter_name)
                         new_path_params.discard(parameter_name)
                 else:
                     original_path_params = {p.alias for p in original_route.dependant.path_params}
-                    new_path_params = set(re.findall(r"{(.*?)}", attr))
+                    # FastAPI also reads the names from the path without the convertors, such as `:path`
+                    new_path_params = get_path_param_names(compile_path(attr)[1])
                     if api_version_location == "path":
                         new_path_params.discard(api_version_parameter_name)
                 if new_path_params != original_path_params:
@@ -659,6 +671,12 @@ def _apply_endpoint_had_instruction(
                         "not a breaking change. If you really need to change the path params, you should create a "
                         "new route with the new path params and delete the old one.",
                     )
+                if isinstance(original_route, APIRoute):
+                    # FastAPI 0.168.5+ reuses the compiled path when including a route without a prefix.
+                    original_route.path_regex, original_route.path_format, original_route.param_convertors = path_parts
+            if attr_name == "callbacks" and attr is not None:
+                # Callback routes are migrated in place; keep the caller's routes unchanged.
+                attr = [copy_route(callback) for callback in attr]
             setattr(original_route, attr_name, attr)
 
 

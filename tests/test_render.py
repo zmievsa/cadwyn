@@ -712,14 +712,13 @@ def test__render_model__with_non_existent_attribute():
         render_model_by_path("tests._resources.render.complex.classes:MODEW", "", "")
 
 
-def test__render_model__with_wrong_format():
+@pytest.mark.parametrize("import_string", ["tests._resources.render.complex.classes", "{module}"])
+def test__render_model__with_wrong_format(import_string: str):
     with pytest.raises(
         ImportFromStringError,
-        match=re.escape(
-            'Import string "tests._resources.render.complex.classes" must be in format "<module>:<attribute>".'
-        ),
+        match=re.escape(f'Import string "{import_string}" must be in format "<module>:<attribute>".'),
     ):
-        render_model_by_path("tests._resources.render.complex.classes", "", "")
+        render_model_by_path(import_string, "", "")
 
 
 class RenderedParent(BaseModel):

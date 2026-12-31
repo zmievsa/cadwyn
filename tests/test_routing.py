@@ -1,7 +1,10 @@
+import asyncio
 import re
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
+from fastapi import APIRouter
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 from starlette.routing import Match, NoMatchFound
@@ -245,6 +248,54 @@ def test__default_version__unversioned_route__should_take_priority_over_versione
         resp = client.get("/my_single_route")
         assert resp.status_code == 200, resp.json()
         assert resp.json() == 52
+
+
+@pytest.mark.parametrize("default_version_kind", ["constant", "callable"])
+def test__header_routing__explicit_version_in_context_of_request_with_default_version__should_use_versioned_routes(
+    default_version_kind: str,
+):
+    async def get_default_version(request: Request) -> str:
+        return "2022-11-16"
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2023-04-14"), Version("2022-11-16")),
+        api_version_default_value="2022-11-16" if default_version_kind == "constant" else get_default_version,
+    )
+    versioned_router = VersionedAPIRouter()
+    unversioned_router = APIRouter()
+
+    @versioned_router.get("/items")
+    async def get_versioned_items():
+        return "versioned"
+
+    @unversioned_router.get("/items")
+    @unversioned_router.get("/unversioned_items")
+    async def get_unversioned_items():
+        return "unversioned"
+
+    app.generate_and_include_versioned_routers(versioned_router)
+    app.include_router(unversioned_router)
+    explicit_version = {"x-api-version": "2023-04-14"}
+
+    # The requests of one task share its context, like the requests that a client pipelines to uvicorn
+    async def send_requests():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            return [
+                (response.status_code, response.json())
+                for response in [
+                    await client.get("/items"),
+                    await client.get("/items", headers=explicit_version),
+                    await client.get("/unversioned_items", headers=explicit_version),
+                    await client.get("/items"),
+                ]
+            ]
+
+    assert asyncio.run(send_requests()) == [
+        (200, "unversioned"),
+        (200, "versioned"),
+        (404, {"detail": "Not Found"}),
+        (200, "unversioned"),
+    ]
 
 
 def _path_versioned_app(*values: str, prefix: str) -> Cadwyn:

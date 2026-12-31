@@ -36,15 +36,37 @@ def _can_lazy_items_be_plain_enum_copies(route: "APIRoute") -> bool:
     if len(route.dependant.body_params) != 1:
         return True
     field = route.dependant.body_params[0]
-    cached = _CAN_LAZY_ITEMS_BE_PLAIN_ENUM_COPIES.get(id(field))
+    checks = _get_body_checks(route)
+    cached = checks.get(_CAN_LAZY_ITEMS_BE_PLAIN_ENUM_COPIES)
     if cached is not None and cached[0] is field:
         return cached[1]
     result = _can_schema_make_members_of_plain_enum_copies(cast("dict[str, Any]", field._type_adapter.core_schema))
-    _CAN_LAZY_ITEMS_BE_PLAIN_ENUM_COPIES[id(field)] = field, result
+    checks[_CAN_LAZY_ITEMS_BE_PLAIN_ENUM_COPIES] = field, result
     return result
 
 
-_CAN_LAZY_ITEMS_BE_PLAIN_ENUM_COPIES: "dict[int, tuple[ModelField, bool]]" = {}
+def _get_body_checks(route: "APIRoute") -> "_BodyChecks":
+    """Return the results of the body checks of the route, kept on the route.
+
+    A module-level cache would have to keep the dependants alive to tell them apart from new ones with the same
+    `id`, and through their endpoints, it would keep every route and app that it has ever seen alive. `Dependant`
+    takes no weak references, and a weak cache keyed by the route can't free routes either, since its values would
+    reference them. Kept on the route, the results go away with it.
+    """
+    checks: Union[_BodyChecks, None] = getattr(route, _BODY_CHECKS_ATTR, None)
+    if checks is None:
+        checks = {}
+        setattr(route, _BODY_CHECKS_ATTR, checks)
+    return checks
+
+
+# The key of each check is its own, and the checked dependant or field comes with each result, so that we check
+# again if FastAPI or a user gives the route a new one
+_BodyChecks = dict[Union[str, tuple[str, bool]], "tuple[Union[Dependant, ModelField], bool]"]
+_BODY_CHECKS_ATTR = "_cadwyn_body_checks"
+_CAN_LAZY_ITEMS_BE_PLAIN_ENUM_COPIES = "can_lazy_items_be_plain_enum_copies"
+_CAN_BODY_HAVE_LAZY_ITERATORS = "can_body_have_lazy_iterators"
+
 # The core schemas that only make values of builtin types
 _SCHEMAS_OF_BUILTIN_VALUES = frozenset(
     (
@@ -123,7 +145,8 @@ def _can_body_have_lazy_iterators(route: "APIRoute", *, in_lazy_items: bool) -> 
     walked. The route's own body field has them all too, but FastAPI never validates with it, so it can be undefined.
     """
     dependant = route.dependant
-    cached = _CAN_BODY_HAVE_LAZY_ITERATORS.get((id(dependant), in_lazy_items))
+    checks = _get_body_checks(route)
+    cached = checks.get((_CAN_BODY_HAVE_LAZY_ITERATORS, in_lazy_items))
     if cached is not None and cached[0] is dependant:
         return cached[1]
     try:
@@ -134,11 +157,8 @@ def _can_body_have_lazy_iterators(route: "APIRoute", *, in_lazy_items: bool) -> 
     # E.g. a forward ref that is never defined, which FastAPI never resolves for routes that get no body
     except PydanticUserError:
         result = True
-    _CAN_BODY_HAVE_LAZY_ITERATORS[id(dependant), in_lazy_items] = dependant, result
+    checks[_CAN_BODY_HAVE_LAZY_ITERATORS, in_lazy_items] = dependant, result
     return result
-
-
-_CAN_BODY_HAVE_LAZY_ITERATORS: "dict[tuple[int, bool], tuple[Dependant, bool]]" = {}
 
 
 def _iter_body_params(dependant: "Dependant") -> "Iterator[ModelField]":

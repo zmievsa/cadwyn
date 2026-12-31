@@ -1,10 +1,10 @@
 import collections.abc  # noqa: TC003 # Needed by runtime annotation introspection.
 import contextlib
 import copy
-from collections.abc import Mapping  # Needed by runtime annotation introspection.
+import functools
+from collections.abc import Callable, Mapping  # Needed by runtime annotation introspection.
 from datetime import date
 from enum import Enum
-from functools import cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -469,8 +469,27 @@ def get_models_that_routes_request(routers: "collections.abc.Iterable[APIRouter]
     return collector.models
 
 
-@cache
+# `cache` doesn't hold a lock, so threads that need the models of a bundle at the same time all generate them. Then each
+# one would get other copies. We don't hold a lock either because the hooks of the user's models could deadlock with it.
+# So the threads still do the same work, but all of them get the result of the first one that is done.
+_first_generated_models: "dict[VersionBundle, dict[str, SchemaGenerator]]" = {}
+
+
+@functools.cache
 def generate_versioned_models(versions: "VersionBundle") -> "dict[str, SchemaGenerator]":
+    return _first_generated_models.setdefault(versions, _generate_versioned_models(versions))
+
+
+def _clear_generated_models(clear_cache: "Callable[[], None]" = generate_versioned_models.cache_clear) -> None:
+    # In this order. Otherwise, a call in between would cache the old models again
+    _first_generated_models.clear()
+    clear_cache()
+
+
+vars(generate_versioned_models)["cache_clear"] = _clear_generated_models
+
+
+def _generate_versioned_models(versions: "VersionBundle") -> "dict[str, SchemaGenerator]":
     models = _create_model_bundle(versions)
     changed_models = frozenset[type[Union[BaseModel, Enum]]]().union(
         *(_get_models_with_instructions(version) for version in versions._all_versions)

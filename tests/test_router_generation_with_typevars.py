@@ -4,27 +4,36 @@ That is the parameters of generics used without type args (e.g. `Page` instead o
 that partially parametrized generics and type aliases leave, and the TypeVars in the fields of non-generic models.
 """
 
+import dataclasses
+import inspect
 import json
 import sys
 import types
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import Annotated, Any, ClassVar, Generic, Optional, TypeVar, Union
 
 import pytest
 from fastapi import Body, Depends
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, ValidationError, create_model
 from typing_extensions import TypeAliasType, override
 from typing_extensions import TypeVar as ExtensionsTypeVar
 
 from cadwyn import (
+    Cadwyn,
+    HeadVersion,
     RequestInfo,
     ResponseInfo,
+    Version,
+    VersionBundle,
     VersionedAPIRouter,
     convert_request_to_next_version_for,
     convert_response_to_previous_version_for,
     endpoint,
     enum,
+    generate_versioned_models,
     schema,
 )
 from cadwyn.exceptions import SchemaGenerationError
@@ -212,6 +221,15 @@ class ShapeSecond(BaseModel, Generic[_ShapeT]):
 
 
 ShapeFirst.model_rebuild()
+
+
+@dataclasses.dataclass
+class ShapeBox(Generic[_ShapeT]):
+    item: _ShapeT
+
+
+class ShapeWithDataclass(BaseModel, Generic[_ShapeT]):
+    box: ShapeBox[_ShapeT]
 
 
 class ShapeWithClassVar(BaseModel, Generic[_ShapeT]):
@@ -466,6 +484,50 @@ def test__router_generation__nested_unparametrized_generic__should_validate_and_
     assert all("old_name" in v["properties"] and "name" not in v["properties"] for v in item_schemas)
 
 
+def test__router_generation__model_copied_in_another_thread_meanwhile__should_validate_old_model():
+    class Item(BaseModel):
+        price: int
+
+    ItemT = TypeVar("ItemT", bound=Item)
+
+    class Page(BaseModel, Generic[ItemT]):
+        items: list[ItemT]
+
+    old_orders: list[type[BaseModel]] = []
+
+    class MetadataThatCopiesModel:
+        @property
+        def __signature__(self) -> inspect.Signature:
+            """Copy a new model in another thread. Cadwyn asks for this while it versions the types of the route."""
+            order = create_model("Order", page=(Page, ...))
+            with ThreadPoolExecutor() as executor:
+                old_orders.append(executor.submit(lambda: old_models[order]).result(timeout=30))
+            return inspect.Signature()
+
+        def __call__(self) -> None: ...
+
+    router = VersionedAPIRouter()
+
+    @router.post("/pages")
+    async def create_page(page: Annotated[Page, MetadataThatCopiesModel()]): ...
+
+    versions = VersionBundle(
+        HeadVersion(version_change(schema(Item).field("currency").existed_as(type=str))), Version("2000-01-01")
+    )
+    old_models = generate_versioned_models(versions)["2000-01-01"]
+    app = Cadwyn(versions=versions)
+    app.generate_and_include_versioned_routers(router)
+
+    with TestClient(app, headers={"x-api-version": "2000-01-01"}) as client:
+        response = client.post("/pages", json={"items": [{"price": 1}]})
+
+    assert response.json()["detail"][0]["loc"] == ["body", "items", 0, "currency"]
+    assert old_orders
+    for old_order in old_orders:
+        with pytest.raises(ValidationError, match=r"page\.items\.0\.currency"):
+            old_order.model_validate({"page": {"items": [{"price": 1}]}})
+
+
 @pytest.mark.parametrize("usage", ["body", "generic_arg", "dependency"])
 def test__router_generation__typevar_in_non_generic_model__should_validate_and_document_old_model(
     usage: str, create_versioned_app: CreateVersionedApp
@@ -526,6 +588,7 @@ def test__router_generation__typevar_in_non_generic_model__should_validate_and_d
             id="mutual_recursion",
         ),
         pytest.param(ShapeWithClassVar, {"item": {"name": 1}}, id="class_var"),
+        pytest.param(ShapeWithDataclass, {"box": {"item": {"name": 1}}}, id="dataclass"),
     ],
 )
 def test__generate_versioned_models__unparametrized_generic_shapes__should_validate_old_model(
@@ -1322,6 +1385,94 @@ def test__generate_versioned_models__bare_generic_whose_nested_models_share_a_qu
         old.model_validate({"first": {"name": 1}, "second": {"name": "second", "child": {"name": "latest"}}})
 
 
+class DeferredItem(BaseModel):
+    model_config = ConfigDict(defer_build=True)
+    name: str
+
+
+DeferredItem.model_rebuild()
+_DeferredT = TypeVar("_DeferredT", bound=DeferredItem)
+_DeferredUnionT = TypeVar("_DeferredUnionT", bound=Union[DeferredItem, int])
+_RecursiveItems = TypeAliasType("_RecursiveItems", Union[DeferredItem, list["_RecursiveItems"]])
+_DeferredAliasT = TypeVar("_DeferredAliasT", bound=_RecursiveItems)
+_DeferredNodeT = TypeVar("_DeferredNodeT", bound="DeferredNode")
+
+
+class DeferredBoundPage(BaseModel, Generic[_DeferredT]):
+    item: _DeferredT
+
+
+class DeferredBoundListPage(BaseModel, Generic[_DeferredT]):
+    item: list[_DeferredT]
+
+
+class DeferredPageWithDeferredBound(BaseModel, Generic[_DeferredT]):
+    model_config = ConfigDict(defer_build=True)
+    item: _DeferredT
+
+
+class NestedDeferredBoundPage(BaseModel, Generic[_DeferredT]):
+    page: DeferredBoundPage[_DeferredT]
+
+
+class BareDeferredBoundPageField(BaseModel):
+    page: DeferredBoundPage
+
+
+class DeferredUnionBoundPage(BaseModel, Generic[_DeferredUnionT]):
+    item: _DeferredUnionT
+
+
+class DeferredAliasBoundPage(BaseModel, Generic[_DeferredAliasT]):
+    item: _DeferredAliasT
+
+
+class DeferredNode(BaseModel, Generic[_DeferredNodeT]):
+    model_config = ConfigDict(defer_build=True)
+    name: str
+    child: Optional[_DeferredNodeT] = None
+
+
+class DeferredNodeField(BaseModel):
+    node: DeferredNode
+
+
+class SerializeAsAnyField(BaseModel):
+    item: SerializeAsAny[DeferredItem]
+
+
+class SerializeAsAnyItems(BaseModel):
+    items: dict[str, SerializeAsAny[DeferredItem]]
+
+
+# Pydantic before 2.14 serializes these fields with the serializers of the values' classes, which it fails to do
+# if nothing has built the classes yet
+@pytest.mark.parametrize(
+    ("model", "body"),
+    [
+        (DeferredBoundPage, {"item": {"name": 1}}),
+        (DeferredBoundListPage, {"item": [{"name": 1}]}),
+        (DeferredPageWithDeferredBound, {"item": {"name": 1}}),
+        (NestedDeferredBoundPage, {"page": {"item": {"name": 1}}}),
+        (BareDeferredBoundPageField, {"page": {"item": {"name": 1}}}),
+        (DeferredUnionBoundPage, {"item": {"name": 1}}),
+        (DeferredAliasBoundPage, {"item": [[{"name": 1}]]}),
+        (DeferredNodeField, {"node": {"name": 1, "child": {"name": 2, "child": None}}}),
+        (SerializeAsAnyField, {"item": {"name": 1}}),
+        (SerializeAsAnyItems, {"items": {"a": {"name": 1}}}),
+    ],
+)
+def test__generate_versioned_models__models_with_defer_build_in_typevar_bounds_or_serialize_as_any__should_be_dumped(
+    model: type[BaseModel], body: dict[str, Any], create_runtime_schemas: CreateRuntimeSchemas
+):
+    schemas = create_runtime_schemas(
+        version_change(
+            schema(DeferredItem).field("name").had(type=int), schema(DeferredNode).field("name").had(type=int)
+        )
+    )
+    assert schemas["2000-01-01"][model].model_validate(body).model_dump() == body
+
+
 def test__generate_versioned_models__bare_generic_whose_nested_model_has_no_module__should_validate_old_model(
     create_runtime_schemas: CreateRuntimeSchemas,
 ):
@@ -1418,6 +1569,23 @@ def test__generate_versioned_models__typed_extras_with_typevar_of_partially_para
     # Pydantic versions differ in how they substitute parameters in the typed extras of parametrizations
     with pytest.raises(SchemaGenerationError, match=r"typed extra fields.*_TypedExtrasItemT.*2000-01-01"):
         schemas["2000-01-01"][TypedExtrasPage[int, _TypedExtrasItemT]]
+
+
+def test__generate_versioned_models__typed_extras_with_typevar_only_in_callable__should_keep_accepting_callables(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    class Hooks(BaseModel, Generic[_TypedExtrasOtherT, _TypedExtrasItemT]):
+        model_config = ConfigDict(extra="allow")
+        other: _TypedExtrasOtherT
+        __pydantic_extra__: dict[str, Callable[[], _TypedExtrasItemT]]  # ty: ignore[incompatible-mutable-override] # Typed extras.
+
+    schemas = create_runtime_schemas(version_change(schema(_TypedExtrasItem).field("name").had(type=int)))
+    old = schemas["2000-01-01"][Hooks[int, _TypedExtrasItemT]]
+
+    # Pydantic only checks that the value can be called, so the bound of the type variable validates nothing
+    assert old.model_validate({"other": 1, "hook": dict}).model_dump() == {"other": 1, "hook": dict}
+    with pytest.raises(ValidationError, match="Input should be callable"):
+        old.model_validate({"other": 1, "hook": {"name": 1}})
 
 
 def test__generate_versioned_models__typed_extras_with_typevar_of_non_generic_model__should_validate_old_model(

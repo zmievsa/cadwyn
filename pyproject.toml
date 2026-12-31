@@ -1,6 +1,6 @@
 [project]
 name = "cadwyn"
-version = "9.1.0"
+version = "9.2.4"
 description = "Production-ready community-driven modern Stripe-like API versioning in FastAPI"
 authors = [{ name = "Stanislav Zmiev", email = "zmievsa@gmail.com" }]
 license = "MIT"
@@ -50,8 +50,8 @@ classifiers = [
 ]
 dependencies = [
     # Exactly the same version, which `cadwyn` and `cadwyn_core` also check at import
-    "cadwyn-core==9.1.0",
-    "fastapi >=0.137.1",
+    "cadwyn-core==9.2.4",
+    "fastapi >=0.168.0",
     "starlette >=0.30.0",
     "pydantic >=2.12.0",
     "jinja2 >=3.1.2",
@@ -61,7 +61,7 @@ dependencies = [
 
 
 [project.optional-dependencies]
-standard = ["fastapi[standard]>=0.137.1", "typer>=0.7.0"]
+standard = ["fastapi[standard]>=0.168.0", "typer>=0.7.0"]
 
 
 [dependency-groups]
@@ -71,7 +71,7 @@ dev = [
     "pytest-sugar ~=1.0.0",
     # tests
     "svcs ~=24.1.0",
-    "httpx >=0.26.0",
+    "httpx >=0.27.1",
     "pytest-fixture-classes >=1.0.3",
     "pytest==9.0.3",
     "pytest-cov >=4.0.0",
@@ -85,7 +85,7 @@ dev = [
     "mkdocs-simple-hooks >=0.1.5",
     "mdx-include ~=1.4.2",
     "mike >=2.1.2, <3",
-    "pdbpp>=0.10.3",
+    "pdbpp>=0.11.5",
     "markdown-include-variants>=0.0.4",
     "inline-snapshot>=0.20.7",
     "pydantic-settings>=2.8.1",
@@ -94,8 +94,10 @@ dev = [
     "prek>=0.4.7",
     "pytest-xdist>=3.8.0",
     "sqlalchemy>=2.0",
+    "sqlalchemy>=2.0.31; python_version >= '3.13'",
     "sqlmodel>=0.0.24",
-    "fastapi-pagination>=0.15.15",
+    "sqlmodel>=0.0.27; python_version >= '3.14'",
+    "fastapi-pagination>=0.15.16",
 ]
 
 [tool.uv]
@@ -179,6 +181,9 @@ filterwarnings = [
 
     # FastAPI imports the logs API that opentelemetry-api 1.46 deprecated: https://github.com/fastapi/fastapi/discussions/16870
     'ignore:The opentelemetry\._logs module is deprecated:DeprecationWarning:fastapi\.telemetry\._api',
+
+    # fastapi-pagination 0.15.16 warns on import with our minimum Pydantic. Show it and run the pagination tests.
+    'default:^Pydantic v2\.12\.5 or higher is required for full compatibility\..*fastapi-pagination v0\.16\.0\.$:UserWarning',
 
     # Older pydantic syntax is currently supported.
     "ignore:Using extra keyword arguments on `Field` is deprecated:DeprecationWarning:pydantic.fields",

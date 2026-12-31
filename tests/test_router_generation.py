@@ -371,6 +371,52 @@ def test__endpoint_had_another_path_variable(
         )
 
 
+@pytest.mark.parametrize(
+    ("path", "old_path", "url", "old_url", "expected"),
+    [
+        ("/v2/{item:path}", "/v1/{item:path}", "/v2/a/b", "/v1/a/b", "a/b"),
+        ("/v2/{item}", "/v1/{item:path}", "/v2/a", "/v1/a/b", "a/b"),
+        ("/v2/{item:int}", "/v1/{item}", "/v2/1", "/v1/a", "a"),
+    ],
+)
+def test__endpoint_had__path_with_convertors__should_serve_old_path(
+    path: str, old_path: str, url: str, old_url: str, expected: str
+):
+    router = VersionedAPIRouter()
+
+    @router.get(path)
+    async def get_item(item: int | str):
+        return item
+
+    app = Cadwyn(
+        versions=VersionBundle(
+            Version("2001-01-01", version_change(endpoint(path, ["GET"]).had(path=old_path))), Version("2000-01-01")
+        )
+    )
+    app.generate_and_include_versioned_routers(router)
+
+    with TestClient(app) as client:
+        assert client.get(url, headers={"x-api-version": "2001-01-01"}).status_code == 200
+        assert client.get(old_url, headers={"x-api-version": "2001-01-01"}).status_code == 404
+        assert client.get(old_url, headers={"x-api-version": "2000-01-01"}).json() == expected
+        assert client.get(url, headers={"x-api-version": "2000-01-01"}).status_code == 404
+
+
+def test__endpoint_had__path_with_convertors_and_another_param__should_raise_error():
+    router = VersionedAPIRouter()
+
+    @router.get("/v2/{item:path}")
+    async def get_item(item: str):  # pragma: no cover
+        return item
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(endpoint("/v2/{item:path}", ["GET"]).had(path="/v1/{file:path}"))),
+        Version("2000-01-01"),
+    )
+    with pytest.raises(RouterPathParamsModifiedError, match=re.escape("""from "['item']" to "['file']".""")):
+        generate_versioned_routers(router, versions=versions)
+
+
 def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise():
     app_router = VersionedAPIRouter(prefix="/{api_version}")
     sub_router = VersionedAPIRouter()
@@ -397,6 +443,8 @@ def test__endpoint_had__path_rename_with_api_version_in_prefix__should_not_raise
     client_v2 = TestClient(cadwyn_app)
     assert client_v2.get("/v2/new-name").json() == 83
     assert client_v2.get("/v1/old-name").json() == 83
+    assert client_v2.get("/v1/new-name").status_code == 404
+    assert client_v2.get("/v2/old-name").status_code == 404
 
 
 def test__versioned_router_generation__uses_routes_added_to_included_router_after_inclusion():
@@ -761,9 +809,10 @@ def test__endpoint_had_dependencies(
 
     assert len(routes_2000) == len(routes_2001) == 2
     assert len(routes_2000[1].dependencies) == 2
-    dependency = routes_2000[1].dependencies[1].dependency
-    assert dependency is not None
-    assert dependency() == "hewwo"
+    dependency = routes_2000[1].dependencies[1]
+    assert isinstance(dependency, fastapi.params.Depends)
+    assert dependency.dependency is not None
+    assert dependency.dependency() == "hewwo"
 
     assert len(routes_2001[1].dependencies) == 1
 
@@ -3513,6 +3562,88 @@ def test__router_generation__updating_callbacks(
     assert isinstance(body_model, type)
     assert issubclass(body_model, BaseModel)
     assert "bar" not in body_model.model_fields
+
+
+def test__router_generation__had_shared_callbacks__should_not_change_other_apps():
+    class Event(BaseModel):
+        id: int
+        source: str
+
+    callbacks = APIRouter()
+
+    @callbacks.post("{$callback_url}")
+    def on_event(event: Event):
+        raise NotImplementedError
+
+    class ChangeEvents(VersionChange):
+        description = ""
+        instructions_to_migrate_to_previous_version = (
+            schema(Event).field("source").didnt_exist,
+            endpoint("/subscribe", ["POST"]).had(callbacks=callbacks.routes),
+        )
+
+    class RemoveId(VersionChange):
+        description = ""
+        instructions_to_migrate_to_previous_version = (schema(Event).field("id").didnt_exist,)
+
+    router = VersionedAPIRouter()
+
+    @router.post("/subscribe")
+    def subscribe():
+        raise NotImplementedError
+
+    app = Cadwyn(
+        versions=VersionBundle(
+            Version("2001-01-01", ChangeEvents),
+            Version("2000-01-01", RemoveId),
+            Version("1999-01-01"),
+        )
+    )
+    app.generate_and_include_versioned_routers(router)
+    test_client = TestClient(app)
+
+    versions_to_fields = {}
+    for version in ("2001-01-01", "2000-01-01", "1999-01-01"):
+        spec = test_client.get("/openapi.json", params={"version": version}).json()
+        if "callbacks" in spec["paths"]["/subscribe"]["post"]:
+            versions_to_fields[version] = list(spec["components"]["schemas"]["Event"]["properties"])
+
+    other_app = FastAPI()
+    other_app.post("/other", callbacks=callbacks.routes)(subscribe)
+
+    assert versions_to_fields == {"2000-01-01": ["id"], "1999-01-01": []}
+    assert list(other_app.openapi()["components"]["schemas"]["Event"]["properties"]) == ["id", "source"]
+
+
+def test__router_generation__had_null_callbacks__should_remove_callbacks():
+    callbacks = APIRouter()
+
+    @callbacks.post("{$callback_url}")
+    def on_event():
+        raise NotImplementedError
+
+    router = VersionedAPIRouter()
+
+    @router.post("/subscribe", callbacks=callbacks.routes)
+    def subscribe():
+        raise NotImplementedError
+
+    app = Cadwyn(
+        versions=VersionBundle(
+            Version(
+                "2001-01-01",
+                version_change(endpoint("/subscribe", ["POST"]).had(callbacks=cast("Any", None))),
+            ),
+            Version("2000-01-01"),
+        )
+    )
+    app.generate_and_include_versioned_routers(router)
+    test_client = TestClient(app)
+
+    old_spec = test_client.get("/openapi.json", params={"version": "2000-01-01"}).json()
+    new_spec = test_client.get("/openapi.json", params={"version": "2001-01-01"}).json()
+    assert "callbacks" not in old_spec["paths"]["/subscribe"]["post"]
+    assert "on_event" in new_spec["paths"]["/subscribe"]["post"]["callbacks"]
 
 
 def test__cascading_router_exists(router: VersionedAPIRouter, api_version_var: ContextVar[Union[str, None]]):

@@ -56,7 +56,7 @@ These follow from how Cadwyn works (see [Architecture](architecture.md)). They a
 | `/changelog`, `generate_changelog()`, and `hidden()` | Removed in 9.0. | Maintenance cost. Apps can generate a better changelog from their version changes themselves, e.g. with a coding agent. |
 | Options and flags | Avoided in 99% of cases, and added only with the maintainer's sign-off. A breaking fix doesn't get one to ship early: it waits for a major release. | Each one doubles the code paths and the tests. |
 | Minimum supported versions | Raising the FastAPI minimum to drop compatibility code is fine. The Pydantic and Python minimums are raised only when unavoidable. | FastAPI moves fast, and Cadwyn depends on its internals. Raising the Pydantic or Python minimum blocks more users. |
-| FastAPI before 0.137.1 | Not supported. | Its router model is different. Supporting both doubles the routing code. |
+| FastAPI before 0.168.0 | Not supported. | Cadwyn relies on FastAPI preserving upload positions and honoring `use_cache` on route dependencies. |
 
 ## Known limitations
 

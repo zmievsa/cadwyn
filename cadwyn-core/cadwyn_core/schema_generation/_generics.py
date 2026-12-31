@@ -19,9 +19,10 @@ from cadwyn_core._utils import (
 )
 
 from ._annotation_evaluation import (
+    _build_models_in_annotation,
     _eval_forward_refs,
     _get_extra_fields_annotation,
-    _is_type_position_in_generic,
+    _get_typevar_fallbacks,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +35,19 @@ if TYPE_CHECKING:
     from ._schema_generator import (
         SchemaGenerator,
     )
+
+
+def _build_models_of_typevar_bounds(model: type[BaseModel]) -> None:  # pragma: no cover # Pydantic < 2.14
+    """Build the models that the generic used without type args validates as the bounds of its TypeVars.
+
+    See _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS.
+    """
+    for param, owners in _get_typevar_uses(model).items():
+        kind, values = _get_typevar_fallbacks(param)
+        if kind == "bound":
+            for owner in owners:
+                for value in values:
+                    _build_models_in_annotation(_eval_forward_refs(value, owner))
 
 
 def _get_typevar_uses(
@@ -86,17 +100,10 @@ def _get_typevar_uses(
                 if alias_key not in visited_aliases:
                     visited_aliases[alias_key] = alias
                     pending.append((_get_type_alias_value(alias), owner, alias_ignored, is_extra))
-            # The args of a type alias replace its parameters in its value
-            pending.extend(
-                reversed(
-                    [
-                        (arg, owner, ignored, is_extra)
-                        for index, arg in enumerate(args)
-                        if alias is origin
-                        or (_is_type_position_in_generic(origin, index) and origin is not collections.abc.Callable)
-                    ]
-                )
-            )
+            # The args of a type alias replace its parameters in its value. Pydantic only checks that the value of
+            # `Callable[[T], T]` can be called. Any other generic, such as a dataclass, can validate with its args
+            if origin is not collections.abc.Callable:
+                pending.extend((arg, owner, ignored, is_extra) for arg in reversed(args))
     return found
 
 

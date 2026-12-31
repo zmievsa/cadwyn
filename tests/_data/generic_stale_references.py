@@ -4,6 +4,7 @@
 copy of this module for every case because defining `Later` changes these models.
 """
 
+import inspect
 from typing import TYPE_CHECKING, ClassVar, Generic, Optional, TypeVar, Union
 
 from pydantic import BaseModel, Field
@@ -44,6 +45,9 @@ if KIND == "lazy_default_factory":
     # Only evaluated lazily since Python 3.14
     def make_later_id() -> Later:
         return 1  # ty: ignore[invalid-explicit-return]
+
+    # Pydantic 2.12.0 uses inspect.signature to count arguments. Keep the return annotation lazy for Cadwyn.
+    make_later_id.__signature__ = inspect.Signature()  # ty: ignore[missing-attribute]
 
 else:
 

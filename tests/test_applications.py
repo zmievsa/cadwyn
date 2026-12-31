@@ -1,11 +1,14 @@
 import asyncio
 import functools
+import html
 import inspect
 import logging
 import re
 import threading
+import time
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Annotated, Any, Literal, cast
@@ -217,6 +220,33 @@ def test__cadwyn__with_dependency_overrides_of_non_function_dependencies__should
             for path in ("/annotated", "/default", "/route"):
                 response = client.get(path, headers={"x-api-version": version})
                 assert response.json() == "overridden"
+
+
+def test__annotated_dependencies__should_run_for_the_app_and_the_selected_version() -> None:
+    calls: list[str] = []
+
+    def app_dependency() -> None:
+        calls.append("app")
+
+    def old_dependency() -> None:
+        calls.append("old")
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    def handler() -> None:
+        pass
+
+    change = version_change(endpoint("/test", ["GET"]).had(dependencies=[Annotated[None, Depends(old_dependency)]]))
+    app = Cadwyn(versions=VersionBundle(*versions(change)), dependencies=[Annotated[None, Depends(app_dependency)]])
+    app.generate_and_include_versioned_routers(router)
+
+    with TestClient(app) as client:
+        assert client.get("/test", headers={"x-api-version": "2001-01-01"}).status_code == 200
+        assert calls == ["app"]
+        calls.clear()
+        assert client.get("/test", headers={"x-api-version": "2000-01-01"}).status_code == 200
+        assert calls == ["app", "old"]
 
 
 def test__unversioned_include_router__route_added_after_inclusion_is_available():
@@ -1284,6 +1314,29 @@ def test__get_openapi__with_mounted_app__should_include_root_path_in_servers():
     assert "/my_api" in [server["url"] for server in servers]
 
 
+def test__get_openapi__with_different_root_paths__should_only_include_root_path_of_request_in_servers():
+    configured_servers = [{"url": "/configured"}]
+    root_app = FastAPI()
+    for mounted_app in (
+        Cadwyn(versions=VersionBundle(Version("2022-11-16"))),
+        Cadwyn(versions=VersionBundle(Version("2022-11-16")), servers=configured_servers),
+        FastAPI(servers=configured_servers),
+    ):
+        name = f"{type(mounted_app).__name__}{len(mounted_app.servers)}"
+        root_app.mount(f"/internal/{name}", mounted_app)
+        root_app.mount(f"/public/{name}", mounted_app)
+    client = TestClient(root_app)
+
+    def get_servers(path: str) -> list[dict[str, str]]:
+        return client.get(f"{path}/openapi.json?version=2022-11-16").json()["servers"]
+
+    for prefix in ("/internal", "/public", "/internal"):
+        assert get_servers(f"{prefix}/Cadwyn0") == [{"url": f"{prefix}/Cadwyn0"}]
+        for name in ("Cadwyn1", "FastAPI1"):
+            assert get_servers(f"{prefix}/{name}") == [{"url": f"{prefix}/{name}"}, {"url": "/configured"}]
+    assert configured_servers == [{"url": "/configured"}]
+
+
 def test__cadwyn__with_openapi_prefix__should_raise_type_error():
     with pytest.raises(TypeError, match=re.escape("unexpected keyword argument 'openapi_prefix'")):
         Cadwyn(versions=VersionBundle(Version("2022-11-16")), openapi_prefix="/my_api")
@@ -1336,6 +1389,19 @@ def test__get_docs__with_root_path__should_link_to_reachable_versioned_docs(
     versioned_docs = client.get(f"{app_url}{docs_url}?version=2022-11-16")
     assert versioned_docs.status_code == 200
     assert f"{server_root_path}{mount_path}/openapi.json?version=2022-11-16" in versioned_docs.text
+
+
+@pytest.mark.parametrize("docs_url", ["/docs", "/redoc"])
+def test__get_docs__with_url_syntax_in_versions__links_should_lead_to_docs_of_versions(docs_url: str):
+    versions = {"2.0+build", "1.5&beta", "1.0#1"}
+    app = Cadwyn(versions=VersionBundle(*map(Version, versions)), api_version_format="string")
+    client = TestClient(app)
+
+    links = re.findall(r'<a href="([^"]*)"', client.get(docs_url).text)
+    docs = [client.get(html.unescape(link)).text for link in links]
+    openapi_urls = [url for page in docs for url in re.findall(r"/openapi\.json\?version=[^\"']*", page)]
+
+    assert {client.get(url).json()["info"]["version"] for url in openapi_urls} == versions
 
 
 def test__mount__static_files__should_serve_file(tmp_path):
@@ -1422,6 +1488,63 @@ def test__background_tasks():
         resp = client.post("/send-notification/test@example.com", headers=BASIC_HEADERS)
         assert resp.status_code == 200, resp.json()
         assert background_task_data == ("test@example.com", "some notification")
+
+
+@pytest.mark.parametrize("passes_its_scope", [False, True])
+def test__current_dependency_solver__cadwyn_app_called_from_endpoint_of_another__should_tell_both_runs(
+    passes_its_scope: bool,
+):
+    solvers: list[tuple[str, str]] = []
+
+    async def dependency(solver: Annotated[str, Depends(current_dependency_solver)]) -> None:
+        # The app of the endpoint must not matter to calls without FastAPI either
+        solvers.append((solver, await current_dependency_solver()))
+
+    inner_router = VersionedAPIRouter()
+
+    @inner_router.get("/test", dependencies=[Depends(dependency)])
+    async def inner_endpoint(): ...
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def endpoint(request: Request) -> str:
+        async def call_inner_app(scope: Any, receive: Any, send: Any) -> None:
+            await inner_app({**request.scope} if passes_its_scope else scope, receive, send)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(call_inner_app), base_url="http://test", headers=BASIC_HEADERS
+        ) as client:
+            assert (await client.get("/test")).status_code == 200
+        return await current_dependency_solver()
+
+    inner_app = _client_of(inner_router).app
+
+    assert _client_of(router).get("/test", headers=BASIC_HEADERS).json() == "cadwyn"
+    assert solvers == [("fastapi", "fastapi"), ("cadwyn", "cadwyn")]
+
+
+@pytest.mark.parametrize("passes_its_scope", [False, True])
+def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_app__should_be_fastapi(
+    passes_its_scope: bool,
+):
+    fastapi_app = FastAPI()
+
+    @fastapi_app.get("/test")
+    async def fastapi_endpoint(solver: Annotated[str, Depends(current_dependency_solver)]) -> str:
+        return solver
+
+    router = VersionedAPIRouter()
+
+    @router.get("/test")
+    async def endpoint(request: Request) -> str:
+        async def call_fastapi_app(scope: Any, receive: Any, send: Any) -> None:
+            await fastapi_app({**request.scope} if passes_its_scope else scope, receive, send)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(call_fastapi_app), base_url="http://test") as client:
+            return (await client.get("/test")).json()
+
+    assert _client_of(router).get("/test", headers=BASIC_HEADERS).json() == "fastapi"
 
 
 def _add_background_task(
@@ -2320,3 +2443,68 @@ def test__cadwyn_router__deleted__should_be_missing():
     del app.router
 
     assert not hasattr(app, "router")
+
+
+def test__cadwyn_initialization__first_request_fails_and_next_one_succeeds__should_have_routes_only_once():
+    class PathChange(VersionChange):
+        description = "The endpoint had another path"
+        instructions_to_migrate_to_previous_version = (endpoint("/new", ["GET"]).had(path="/old"),)
+
+    failures = [RuntimeError("Not ready yet")]
+
+    def generate_unique_id(route: APIRoute) -> str:
+        # The routes of the newer version are added before the ones of the older version
+        if route.path == "/old" and failures:
+            raise failures.pop()
+        return route.name
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2022-02-02", PathChange), Version("2021-01-01")),
+        generate_unique_id_function=generate_unique_id,
+    )
+    router = VersionedAPIRouter()
+    router.get("/new")(lambda: "response")
+    app.generate_and_include_versioned_routers(router)
+
+    client = TestClient(app)
+    with pytest.raises(RuntimeError, match="Not ready yet"):
+        client.get("/old", headers={"x-api-version": "2021-01-01"})
+    assert client.get("/old", headers={"x-api-version": "2021-01-01"}).json() == "response"
+
+    paths = [cast("APIRoute", route).path for route in app.routes]
+    unversioned_paths = ["/docs/oauth2-redirect", "/openapi.json", "/docs", "/redoc"]
+    assert paths == [*unversioned_paths, "/openapi.json", "/new", "/openapi.json", "/old"]
+    assert [cast("APIRoute", route).path for route in app.router.versioned_routers["2022-02-02"].routes] == [
+        "/openapi.json",
+        "/new",
+    ]
+
+
+def test__cadwyn_initialization__first_requests_in_several_threads__should_have_routes_only_once():
+    threads_count = 4
+    are_threads_ready = threading.Barrier(threads_count)
+
+    def generate_unique_id(route: APIRoute) -> str:
+        time.sleep(0.01)  # Lets the other threads run while the app adds its routes
+        return route.name
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2022-02-02"), Version("2021-01-01")),
+        generate_unique_id_function=generate_unique_id,
+    )
+    router = VersionedAPIRouter()
+    router.get("/first")(lambda: "first")
+    router.get("/second")(lambda: "second")
+    app.generate_and_include_versioned_routers(router)
+
+    def send_request(_: int) -> Any:
+        client = TestClient(app)
+        are_threads_ready.wait(timeout=10)
+        return client.get("/second", headers={"x-api-version": "2021-01-01"}).json()
+
+    with ThreadPoolExecutor(threads_count) as executor:
+        assert list(executor.map(send_request, range(threads_count))) == ["second"] * threads_count
+
+    for router_of_version in app.router.versioned_routers.values():
+        paths = [cast("APIRoute", route).path for route in router_of_version.routes]
+        assert paths == ["/openapi.json", "/first", "/second"]

@@ -1,4 +1,5 @@
 import functools
+import threading
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import date
@@ -17,7 +18,7 @@ from fastapi.openapi.docs import (
     get_swagger_ui_oauth2_redirect_html,
 )
 from fastapi.openapi.utils import get_openapi
-from fastapi.params import Depends
+from fastapi.params import Dependency, Depends
 from fastapi.responses import HTMLResponse
 from fastapi.routing import _EffectiveRouteContext, _iter_routes_with_context
 from fastapi.templating import Jinja2Templates
@@ -29,6 +30,7 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import Lifespan, Receive, Scope, Send
 from typing_extensions import override
 
+from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.middleware import (
     APIVersionFormat,
@@ -125,7 +127,7 @@ class Cadwyn(FastAPI):
         openapi_url: Union[str, None] = "/openapi.json",
         openapi_tags: Union[list[dict[str, Any]], None] = None,
         servers: Union[list[dict[str, Union[str, Any]]], None] = None,
-        dependencies: Union[Sequence[Depends], None] = None,
+        dependencies: Union[Sequence[Dependency], None] = None,
         default_response_class: type[Response] = JSONResponse,
         redirect_slashes: bool = True,
         routes: Union[list[BaseRoute], None] = None,
@@ -195,6 +197,7 @@ class Cadwyn(FastAPI):
         self.openapi_customizer = openapi_customizer
         self.run_background_tasks_of_latest_version_dependencies = run_background_tasks_of_latest_version_dependencies
         self._cadwyn_initialized = False
+        self._initialization_lock = threading.Lock()
 
         # FastAPI keeps unknown keyword arguments in app.extra, so a removed argument would be ignored without this
         if "api_version_header_name" in extra:
@@ -352,17 +355,26 @@ class Cadwyn(FastAPI):
     @override
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._cadwyn_initialized:
-            self._cadwyn_initialize()
-        if scope["type"] != "http":
-            await super().__call__(scope, receive, send)
-            return
-        # We close the uploads after everything else, including FastAPI's own closing of them and background tasks
-        uploads = _UploadsToClose()
-        scope[_UPLOADS_TO_CLOSE_SCOPE_KEY] = uploads
+            # Some servers run an event loop per thread, so several first requests can get here at the same time
+            with self._initialization_lock:
+                if not self._cadwyn_initialized:
+                    self._cadwyn_initialize()
+        # The request can start in the context of another one that calls this app
+        solver_of_context = CURRENT_DEPENDENCY_SOLVER_VAR.get("fastapi")
+        CURRENT_DEPENDENCY_SOLVER_VAR.set("fastapi")
         try:
-            await super().__call__(scope, receive, send)
+            if scope["type"] != "http":
+                await super().__call__(scope, receive, send)
+                return
+            # We close the uploads after everything else, including FastAPI's own closing of them and background tasks
+            uploads = _UploadsToClose()
+            scope[_UPLOADS_TO_CLOSE_SCOPE_KEY] = uploads
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await uploads.close()
         finally:
-            await uploads.close()
+            CURRENT_DEPENDENCY_SOLVER_VAR.set(solver_of_context)
 
     def _cadwyn_initialize(self) -> None:
         try:
@@ -380,8 +392,17 @@ class Cadwyn(FastAPI):
             raise ImportError(
                 "You are likely missing an import from typing such as typing.Literal which causes RecursionError"
             ) from e
-        for version, router in generated_routers.endpoints.items():
-            self._add_versioned_routers(router, version=version)
+        routers = [self.router, *self.router.versioned_routers.values()]
+        routes_before = [list(router.routes) for router in routers]
+        try:
+            for version, router in generated_routers.endpoints.items():
+                self._add_versioned_routers(router, version=version)
+        except BaseException:
+            # The next request initializes the app again, so the versions that we've already added must not stay
+            for router, routes in zip(routers, routes_before, strict=True):
+                router.routes[:] = routes
+                router._mark_routes_changed()
+            raise
 
         for version, router in generated_routers.webhooks.items():
             self._versioned_webhook_routers[version] = router
@@ -444,11 +465,12 @@ class Cadwyn(FastAPI):
             )
 
         # Add root path to servers when mounted as sub-app or proxy is used
-        urls = (server_data.get("url") for server_data in self.servers)
-        server_urls = {url for url in urls if url}
+        servers = self.servers
+        server_urls = {server_data.get("url") for server_data in servers}
         root_path = self._extract_root_path(req)
         if root_path and root_path not in server_urls and self.root_path_in_servers:
-            self.servers.insert(0, {"url": root_path})
+            # A new list for each request, like in FastAPI, because the next one can have another root path
+            servers = [{"url": root_path}, *servers]
 
         webhook_routes = None
         if version is not None and version in self._versioned_webhook_routers:
@@ -468,7 +490,7 @@ class Cadwyn(FastAPI):
             routes=routes,
             webhooks=webhook_routes,
             tags=tags,
-            servers=self.servers,
+            servers=servers,
             separate_input_output_schemas=self.separate_input_output_schemas,
         )
         # The API version header dependency of versioned routes defaults to their version so that requests
@@ -555,7 +577,7 @@ class Cadwyn(FastAPI):
     def _render_docs_dashboard(self, req: Request, docs_url: str):
         # req.base_url already contains the app root path, so we only take the scheme and host from it
         base_url = f"{req.url.scheme}://{req.url.netloc}{self._extract_root_path(req)}"
-        table = {version: f"{base_url}{docs_url}?version={version}" for version in self.router.versions}
+        table = {version: f"{base_url}{docs_url}?version={quote(version, safe='')}" for version in self.router.versions}
         if self._there_are_public_unversioned_routes():
             table |= {"unversioned": f"{base_url}{docs_url}?version=unversioned"}
         return self._templates.TemplateResponse(

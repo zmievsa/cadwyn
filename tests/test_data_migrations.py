@@ -2,10 +2,13 @@ import asyncio
 import collections
 import copy
 import dataclasses
+import gc
+import gzip
 import http.cookies
 import inspect
 import itertools
 import json
+import logging
 import pathlib
 import re
 import subprocess
@@ -13,6 +16,7 @@ import sys
 import tempfile
 import time as time_module
 import typing
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine, Generator, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from collections.abc import Set as AbstractSet
@@ -28,6 +32,8 @@ from uuid import UUID
 
 import anyio
 import fastapi
+import fastapi.dependencies.models
+import fastapi.params
 import httpx
 import pytest
 from annotated_types import GroupedMetadata
@@ -126,6 +132,7 @@ from cadwyn_core.structure.schemas import schema
 from cadwyn_core.structure.versions import Version, VersionBundle
 from tests._resources.utils import (
     FASTAPI_DISTINGUISHES_NULL_BODIES,
+    FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES,
     FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES,
     FASTAPI_LOOKS_UP_FORM_MODELS_BY_ALIAS,
     FASTAPI_SUPPORTS_FORM_MODEL_UNIONS,
@@ -7533,11 +7540,15 @@ class _EqualDependency:
     def __eq__(self, other: object) -> bool:
         return True if isinstance(other, _EqualDependency) else NotImplemented
 
-    async def __call__(self, upload: UploadFile = File()) -> None:
-        pass
+    async def __call__(self, request: Request, upload: UploadFile = File()) -> None:
+        await _prepare_upload_in_second_run(request, upload)
 
 
 _shared_dependency = _EqualDependency()
+# Before 0.157.0 the bytes reader consumes the file. From 0.167.0 the extra uncached call moves it to the end.
+_CONTENTS_AFTER_UNCACHED_COPY = (
+    "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES and not FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES else ""
+)
 
 
 @pytest.mark.parametrize(
@@ -7550,19 +7561,18 @@ _shared_dependency = _EqualDependency()
             "",
             id="same_override",
         ),
-        # Only FastAPI before 0.157.0 leaves the file at its end here
         pytest.param(
             Depends(_prepare_upload_in_second_run),
             Depends(_prepare_upload_in_second_run, use_cache=False),
             {},
-            "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else "",
+            _CONTENTS_AFTER_UNCACHED_COPY,
             id="uncached_copy",
         ),
         pytest.param(
             Depends(_shared_dependency, use_cache=False),
             Depends(_EqualDependency(), use_cache=False),
             {},
-            "or" if FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES else "",
+            _CONTENTS_AFTER_UNCACHED_COPY,
             id="equal_callable",
         ),
     ],
@@ -7590,13 +7600,120 @@ def test__request_body_migration__with_bytes_and_old_version_dependency_like_a_h
     app = clients["2000-01-01"].app
     app.dependency_overrides.update(dependency_overrides)
 
-    # The old version runs one more dependency than the head, even though it looks like the head's one
+    # The old version declares one more dependency than the head, even though it looks like the head's one
     assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == expected_in_old_version
+    assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
+
+
+async def _cached_preparation(_: None = Depends(_prepare_upload_in_second_run)) -> None:
+    pass
+
+
+async def _uncached_preparation(_: None = Depends(_prepare_upload_in_second_run, use_cache=False)) -> None:
+    pass
+
+
+async def _prepare_and_yield(request: Request, upload: UploadFile = File()) -> typing.AsyncIterator[None]:
+    await _prepare_upload_in_second_run(request, upload)
+    yield
+
+
+async def _cached_generator(_: None = Depends(_prepare_and_yield)) -> None:
+    pass
+
+
+async def _uncached_generator(_: None = Depends(_prepare_and_yield, scope="request", use_cache=False)) -> None:
+    pass
+
+
+_SCOPED_PREPARATION = Security(_cached_preparation, scopes=["s"])
+
+
+@pytest.mark.parametrize(
+    ("head", "older", "expected"),
+    [
+        # An uncached call fills the cache, so reversing the order adds a call only in the older version.
+        pytest.param(
+            [Depends(_uncached_preparation), Depends(_cached_preparation)],
+            [Depends(_cached_preparation), Depends(_uncached_preparation)],
+            "",
+            id="cached_first",
+        ),
+        pytest.param(
+            [Depends(_uncached_generator), Depends(_cached_generator)],
+            [Depends(_cached_generator), Depends(_uncached_generator)],
+            "",
+            id="implicit_and_explicit_request_scope",
+        ),
+        # The nested dependency ignores the parent's scopes. The direct Security dependency has its own.
+        pytest.param(
+            [_SCOPED_PREPARATION, _SCOPED_PREPARATION],
+            [_SCOPED_PREPARATION, Security(_prepare_upload_in_second_run, scopes=["s"])],
+            "",
+            id="inherited_and_own_security_scopes",
+        ),
+        pytest.param(
+            [Depends(_prepare_upload_in_second_run)] * 2,
+            [Depends(_prepare_upload_in_second_run, use_cache=False)] * 2,
+            "" if FASTAPI_HONORS_USE_CACHE_OF_ROUTE_DEPENDENCIES else "or",
+            id="route_dependencies",
+        ),
+        pytest.param(
+            [Depends(_cached_preparation), Depends(_uncached_preparation)],
+            [Depends(_cached_preparation), Depends(_uncached_preparation)],
+            "or",
+            id="both_call_twice",
+        ),
+        pytest.param(
+            [Depends(_prepare_upload_in_second_run)],
+            [Depends(_prepare_upload_in_second_run, use_cache=False)],
+            "or",
+            id="both_call_once",
+        ),
+    ],
+)
+def test__request_body_migration__with_same_number_of_dependencies__should_preserve_moves_by_extra_calls(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+    head: list[fastapi.params.Depends],
+    older: list[fastapi.params.Depends],
+    expected: str,
+):
+    @router.post(test_path, dependencies=[Depends(_store_upload), *head])
+    async def endpoint(request: Request):
+        return request.state.contents
+
+    clients = create_versioned_clients(
+        version_change(cadwyn_endpoint(test_path, ["POST"]).had(dependencies=[Depends(_store_upload), *older]))
+    )
+
+    assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == expected
     assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
 
 
 async def _skip_nothing(upload: UploadFile = File()) -> None:
     raise NotImplementedError
+
+
+def test__request_body_migration__extra_call_under_override__should_preserve_upload_position(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    store = Depends(_store_upload)
+    uncached = Depends(_uncached_preparation)
+    overridden = Depends(_skip_nothing)
+
+    @router.post(test_path, dependencies=[store, uncached, overridden])
+    async def endpoint(request: Request):
+        return request.state.contents
+
+    clients = create_versioned_clients(
+        version_change(cadwyn_endpoint(test_path, ["POST"]).had(dependencies=[store, overridden, uncached]))
+    )
+    clients["2000-01-01"].app.dependency_overrides[_skip_nothing] = _cached_preparation
+
+    assert clients["2001-01-01"].post(test_path, files={"upload": b"or"}).json() == "or"
+    assert clients["2000-01-01"].post(test_path, files={"upload": b"or"}).json() == ""
 
 
 def test__request_body_migration__with_bytes_moved_by_dependency_of_every_version__should_stay_as_before(
@@ -7765,34 +7882,6 @@ def test__form_migration__with_bytes_upload_stream_swapped_by_migration__should_
     assert clients["2000-01-01"].post(test_path, files={"upload": b"12345"}).json() == "TA"
 
 
-@pytest.mark.skipif(
-    FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES, reason="Since FastAPI 0.157.0, `bytes` params require seekable files"
-)
-@pytest.mark.parametrize(
-    ("migration", "expected"),
-    [(_replace_with_non_seekable_stream, "payload"), (_swap_stream_for_non_seekable_one, "decoded")],
-)
-def test__form_migration__with_non_seekable_stream_for_bytes_param__head_should_read_it_as_is(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-    migration: Callable[[RequestInfo], None],
-    expected: str,
-):
-    @router.post(test_path)
-    async def endpoint(upload: bytes = File()):
-        return upload.decode()
-
-    clients = create_versioned_clients(
-        version_change(migrator=convert_request_to_next_version_for(test_path, ["POST"])(migration))
-    )
-
-    assert clients["2000-01-01"].post(test_path, files={"upload": b"HDR:payload"}).json() == expected
-
-
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.157
-    not FASTAPI_KEEPS_POSITIONS_OF_BYTES_FILES, reason="Before FastAPI 0.157.0, `bytes` params take any stream"
-)
 @pytest.mark.parametrize("migration", [_replace_with_non_seekable_stream, _swap_stream_for_non_seekable_one])
 def test__form_migration__with_non_seekable_stream_for_bytes_param__should_raise_unsupported_operation_in_fastapi(
     create_versioned_clients: CreateVersionedClients,
@@ -8451,6 +8540,74 @@ def test__uploads__file_close_failure__should_propagate_error_and_keep_context(t
     assert context.get() == "original"
 
 
+class _UploadWithFailingClose(UploadFile):
+    @override
+    async def close(self) -> None:
+        self.file.close()
+        raise OSError(f"{self.filename} failed")
+
+
+class _UploadThatIsCancelledTwice(UploadFile):
+    is_cancelled = False
+
+    @override
+    async def close(self) -> None:
+        if self.is_cancelled:
+            await super().close()
+        self.is_cancelled = True
+        task = asyncio.current_task()
+        assert task is not None
+        # Like a timeout or a server that shuts down
+        task.cancel()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    ("upload_classes", "expected_error", "expected_message"),
+    [
+        ((_UploadWithFailingClose, _UploadWithFailingClose), OSError, "0 failed"),
+        (
+            (_UploadThatIsCancelledTwice, _UploadThatIsCancelledTwice),
+            asyncio.CancelledError,
+            "^$",
+        ),
+        ((_UploadWithFailingClose, _UploadThatIsCancelledTwice), asyncio.CancelledError, "^$"),
+        ((_UploadThatIsCancelledTwice, _UploadWithFailingClose), asyncio.CancelledError, "^$"),
+    ],
+)
+def test__form_migration__with_uploads_whose_closing_fails_or_is_cancelled__should_close_the_other_uploads(
+    create_versioned_app: CreateVersionedApp,
+    router: VersionedAPIRouter,
+    upload_classes: tuple[type[UploadFile], ...],
+    expected_error: type[BaseException],
+    expected_message: str,
+):
+    uploads = [
+        upload_class(BytesIO(b"content"), filename=str(index))
+        for index, upload_class in enumerate((*upload_classes, UploadFile))
+    ]
+
+    @router.post("/test")
+    async def endpoint(name: str = Form()):
+        return name
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def add_uploads(request: RequestInfo) -> None:
+        assert request.form is not None
+        request.form.extend(("other", upload) for upload in uploads)
+
+    app = create_versioned_app(version_change(migrator=add_uploads))
+
+    async def send_request() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            await client.post("/test", data={"name": "a"}, headers={"x-api-version": "2000-01-01"})
+
+    with pytest.raises(expected_error, match=expected_message):
+        asyncio.run(send_request())
+
+    assert [upload.file.closed for upload in uploads] == [True, True, True]
+
+
 class _UploadThatNeverCloses(UploadFile):
     @override
     async def close(self) -> None:
@@ -8481,7 +8638,9 @@ def test__form_migration__with_upload_that_never_closes__should_finish_the_reque
     assert reads == [len(_LARGE_UPLOAD)]
     assert [(file.closed, file.close_calls) for file in files] == [(True, 1)]
     assert not upload.file.closed
-    assert [record.getMessage() for record in caplog.records] == [IsStr(regex=".*'stuck.txt'.*")]
+    upload_logs = [record for record in caplog.records if record.name.startswith("cadwyn")]
+    assert [record.levelno for record in upload_logs] == [logging.WARNING]
+    assert "couldn't close the upload 'stuck.txt'" in upload_logs[0].getMessage()
 
 
 async def _close_upload(upload: UploadFile = File()) -> None:
@@ -12487,26 +12646,9 @@ def test__request_body_migration__with_json_container_replaced_by_migration__sho
 
 
 async def _raw_optional_json_body_with_default_endpoint(body: Annotated[Json[Optional[int]], Body()] = 23):
-    return {"body": body}
+    raise AssertionError("The null body should fail validation before reaching the endpoint")
 
 
-@pytest.mark.skipif(  # pragma: no cover # FastAPI < 0.151
-    FASTAPI_DISTINGUISHES_NULL_BODIES, reason="Since FastAPI 0.151.0, a body that is None isn't an omitted one"
-)
-def test__request_body_migration__with_raw_json_body_that_is_null__should_get_its_default_as_before(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
-):
-    router.post(test_path)(_raw_optional_json_body_with_default_endpoint)
-    clients = create_versioned_clients(version_change(), router=router)
-
-    assert clients["2000-01-01"].post(test_path, json="null").json() == {"body": 23}
-
-
-@pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.151
-    not FASTAPI_DISTINGUISHES_NULL_BODIES, reason="Before FastAPI 0.151.0, a body that is None is an omitted one"
-)
 def test__request_body_migration__with_raw_json_body_that_is_null__should_fail_with_json_type_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13884,11 +14026,51 @@ _RESPONSE_KINDS = [
 ]
 
 
-@pytest.mark.parametrize("endpoint", _RESPONSE_KINDS)
+class _IndentedJSONResponse(JSONResponse):
+    @override
+    def render(self, content: Any) -> bytes:
+        return json.dumps(content, indent=2).encode()
+
+
+class _CompressedJSONResponse(JSONResponse):
+    @override
+    def render(self, content: Any) -> bytes:
+        return gzip.compress(super().render(content), mtime=0)
+
+
+class _UTF16Response(Response):
+    charset = "utf-16"
+
+
+_IMAGE = b"\x89PNG\r\n\x1a\n\xff\xd8"
+
+# The bodies that Cadwyn can't decode, or that would change if it encoded them back
+_OPAQUE_RESPONSE_KINDS = [
+    pytest.param(lambda: Response(_IMAGE, media_type="image/png"), id="image"),
+    pytest.param(lambda: Response(memoryview(_IMAGE), media_type="image/png"), id="memoryview"),
+    pytest.param(
+        lambda: _CompressedJSONResponse({"a": 1}, headers={"content-encoding": "gzip"}), id="compressed_json_response"
+    ),
+    pytest.param(lambda: _UTF16Response(b"a\x00"), id="text_without_byte_order_mark"),
+    pytest.param(lambda: _IndentedJSONResponse({"a": [1, float("nan")]}), id="indented_json_with_nan"),
+]
+
+
+def _leave_response_as_is(response: ResponseInfo):
+    pass
+
+
+def _read_body(response: ResponseInfo):
+    assert response.body is not None or not response._response.body
+
+
+@pytest.mark.parametrize("migrate", [_leave_response_as_is, _read_body])
+@pytest.mark.parametrize("endpoint", [*_RESPONSE_KINDS, *_OPAQUE_RESPONSE_KINDS])
 def test__response_migrations__with_migration_that_leaves_response_as_is__should_return_what_fastapi_returns(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
     endpoint: Callable[[], Response],
+    migrate: Callable[[ResponseInfo], None],
 ):
     fastapi_router = APIRouter()
     fastapi_router.post("/test")(endpoint)
@@ -13898,7 +14080,7 @@ def test__response_migrations__with_migration_that_leaves_response_as_is__should
 
     @convert_response_to_previous_version_for("/test", ["POST"], migrate_http_errors=True)
     def response_converter(response: ResponseInfo):
-        pass
+        migrate(response)
 
     router.post("/test")(endpoint)
     clients = create_versioned_clients(version_change(resp=response_converter))
@@ -13914,11 +14096,14 @@ def test__response_migrations__with_migration_that_leaves_response_as_is__should
 @pytest.mark.parametrize(
     ("content_type", "body", "expected_content"),
     [
+        pytest.param("image/png", _IMAGE, _IMAGE, id="bytes"),
         pytest.param("text/plain; charset=utf-8", "id,name\n1,A\n", b"id,name\n1,A\n", id="text"),
         pytest.param("application/json", {"b": "é"}, '{"b":"é"}'.encode(), id="dict"),
     ],
 )
-@pytest.mark.parametrize("endpoint", _RESPONSE_KINDS)
+@pytest.mark.parametrize(
+    "endpoint", [*_RESPONSE_KINDS, pytest.param(lambda: _IndentedJSONResponse({"a": 1}), id="indented_json")]
+)
 def test__response_migrations__with_migration_that_replaces_body__should_return_the_new_body(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -13945,6 +14130,43 @@ def test__response_migrations__with_migration_that_replaces_body__should_return_
     assert resp.headers.get("content-length") in {None, str(len(expected_content))}
 
 
+@pytest.mark.parametrize("migrate", [_leave_response_as_is, _read_body])
+@pytest.mark.parametrize("response_class", [JSONResponse, _IndentedJSONResponse])
+def test__response_migrations__with_json_string_that_becomes_plain_text__should_return_it_without_quotes(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    response_class: type[JSONResponse],
+    migrate: Callable[[ResponseInfo], None],
+):
+    @router.post("/test")
+    async def endpoint():
+        return response_class("abc")
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def response_converter(response: ResponseInfo):
+        migrate(response)
+        response.headers["content-type"] = "text/plain"
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+
+    resp_2000 = clients["2000-01-01"].post("/test")
+    assert (resp_2000.content, resp_2000.headers["content-length"]) == (b"abc", "3")
+    assert clients["2001-01-01"].post("/test").content == b'"abc"'
+
+
+def test__response_migrations__with_json_string_that_has_other_content_type__should_return_it_without_quotes(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+):
+    @router.post("/test")
+    async def endpoint():
+        return JSONResponse("abc", media_type="application/problem+json")
+
+    # Clients can already rely on it
+    for versioned_client in create_versioned_clients(version_change()).values():
+        assert versioned_client.post("/test").content == b"abc"
+
+
 def test__response_migrations__with_migration_that_edits_text_of_plain_json_response__should_return_the_edited_text(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -13964,6 +14186,33 @@ def test__response_migrations__with_migration_that_edits_text_of_plain_json_resp
     assert resp_2000.headers["content-length"] == "8"
 
     assert clients["2001-01-01"].post("/test").content == b'{"a": 1}'
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_content"),
+    [(b"\xff\xd8\xff", b"\xff\xd8\xff"), ("é", "é".encode()), ("", b""), ({"a": 1}, b'{"a":1}')],
+    ids=["bytes", "text", "empty_text", "json"],
+)
+def test__response_migrations__with_migration_that_replaces_body_that_is_not_text__should_get_bytes_and_return_the_new_body(  # noqa: E501
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    body: Any,
+    expected_content: bytes,
+):
+    @router.post("/test")
+    async def endpoint():
+        return Response(_IMAGE, media_type="image/png")
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def response_converter(response: ResponseInfo):
+        assert response.body == _IMAGE
+        response.body = body
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+
+    resp_2000 = clients["2000-01-01"].post("/test")
+    assert (resp_2000.content, resp_2000.headers["content-length"]) == (expected_content, str(len(expected_content)))
+    assert clients["2001-01-01"].post("/test").content == _IMAGE
 
 
 @pytest.mark.parametrize(("path", "method"), [("/NOT_test", "POST"), ("/test", "PUT")])
@@ -15666,6 +15915,40 @@ def test__request_body_migration__with_other_lazy_body_reader__should_give_both_
         assert version_client.post(test_path, json={"values": ["a", "a"]}).json() is True
         # FastAPI's own run gets the client's JSON, and Cadwyn's run gets the dump of the request version's body
         assert seen == ["a", PlainEnum.a]
+
+
+def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_let_app_be_garbage_collected(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+):
+    class Payload(BaseModel):
+        values: Iterable[PlainEnum]
+
+    def dependency(body: dict = Body()):
+        next(iter(body["values"]))
+
+    @router.post(test_path, dependencies=[Depends(dependency)])
+    async def endpoint(body: Payload):
+        return next(iter(body.values)) is PlainEnum.a
+
+    def serve_and_drop() -> "weakref.ref[Cadwyn]":
+        clients = create_versioned_clients(version_change(enum(PlainEnum).didnt_have("b")))
+        for version_client in clients.values():
+            assert version_client.post(test_path, json={"values": ["a", "a"]}).json() is True
+        return weakref.ref(next(iter(clients.values())).app)
+
+    app_ref = serve_and_drop()
+    # FastAPI's own caches of endpoint classifications are bounded, but would keep the last app alive too
+    for cache in (
+        fastapi.dependencies.models._is_gen_callable_cached,
+        fastapi.dependencies.models._is_async_gen_callable_cached,
+        fastapi.dependencies.models._is_coroutine_callable_cached,
+    ):
+        cache.cache_clear()
+    gc.collect()
+
+    assert app_ref() is None
 
 
 @pytest.mark.parametrize("wrap_fields", [False, True])

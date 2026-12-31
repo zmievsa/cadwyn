@@ -1,5 +1,7 @@
+import contextlib
 import functools
 import importlib.util
+import inspect
 import sys
 import threading
 import typing
@@ -322,8 +324,8 @@ class UnchangedItem(BaseModel):
 
 
 class UnchangedPair(BaseModel, Generic[ItemT, BoolT]):
-    left: Optional[ItemT] = None
-    right: Optional[BoolT] = None
+    left: ItemT
+    right: BoolT
 
 
 class KindBase(BaseModel):
@@ -927,7 +929,11 @@ def test__router_generation__generic_args_without_versioned_models__should_be_le
     create_versioned_app: CreateVersionedApp,
 ):
     router = VersionedAPIRouter()
-    body = {"quoted": {"items": [{"name": "a"}]}, "kind_items": {"items": [{"name": "b"}]}}
+    body = {
+        "quoted": {"items": [{"name": "a"}]},
+        "kind_items": {"items": [{"name": "b"}]},
+        "quoted_pair": {"left": {"name": "c"}, "right": 42},
+    }
 
     @router.post("/holders", response_model=UnchangedArgsHolder)
     async def create_holder(holder: UnchangedArgsHolder) -> UnchangedArgsHolder:
@@ -940,7 +946,11 @@ def test__router_generation__generic_args_without_versioned_models__should_be_le
     unversioned_client = TestClient(app)
     for version in ("2000-01-01", "2001-01-01"):
         client = TestClient(app, headers={app.router.api_version_parameter_name: version})
-        assert client.post("/holders", json=body).json()["kind_items"] == {"items": [{"name": "b"}]}
+        response = client.post("/holders", json=body)
+        assert response.status_code == HTTP_200_OK
+        data = response.json()
+        for key, value in body.items():
+            assert data[key] == value
         # The same names as without Cadwyn because none of the args refer to versioned models
         assert sorted(unversioned_client.get(f"/openapi.json?version={version}").json()["components"]["schemas"]) == (
             expected_schema_names
@@ -989,6 +999,74 @@ def test__migrate_response_body__concurrently_for_generics__should_generate_mode
                 future.result()
     finally:
         sys.setswitchinterval(switch_interval)
+
+
+def test__generate_versioned_models__first_called_from_two_threads__should_return_same_models():
+    barriers: list[threading.Barrier] = []
+
+    class WaitsForOtherThread:
+        @classmethod
+        def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+            for barrier in barriers:
+                # It breaks if the other thread doesn't generate the models too
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    barrier.wait(timeout=5)
+
+    class User(WaitsForOtherThread, BaseModel):
+        name: str
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(schema(User).field("name").had(name="old_name"))),
+        Version("2000-01-01"),
+    )
+    barriers.append(threading.Barrier(2))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = executor.map(generate_versioned_models, [versions, versions])
+    barriers.clear()
+
+    assert first["2000-01-01"][User] is second["2000-01-01"][User]
+    assert generate_versioned_models(versions) is first
+    generate_versioned_models.cache_clear()
+    assert generate_versioned_models(versions)["2000-01-01"][User] is not first["2000-01-01"][User]
+
+
+def test__generate_versioned_models__fails_in_one_of_two_threads__should_return_models_of_the_other_one():
+    barriers: list[threading.Barrier] = []
+    failing_threads: list[int] = []
+
+    class FailsInOneThread:
+        @classmethod
+        def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+            for barrier in barriers:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    barrier.wait(timeout=5)
+                if threading.get_ident() in failing_threads:
+                    barrier.abort()
+                    raise RuntimeError("Failed in this thread")
+
+    class User(FailsInOneThread, BaseModel):
+        name: str
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(schema(User).field("name").had(name="old_name"))),
+        Version("2000-01-01"),
+    )
+    barriers.append(threading.Barrier(2))
+
+    def fail() -> None:
+        failing_threads.append(threading.get_ident())
+        generate_versioned_models(versions)
+
+    with ThreadPoolExecutor(max_workers=1) as failing_executor, ThreadPoolExecutor(max_workers=1) as executor:
+        failing = failing_executor.submit(fail)
+        generated = executor.submit(generate_versioned_models, versions).result()
+        with pytest.raises(RuntimeError, match="Failed in this thread"):
+            failing.result()
+        barriers.clear()
+
+        assert "old_name" in generated["2000-01-01"][User].model_fields
+        assert failing_executor.submit(generate_versioned_models, versions).result() is generated
 
 
 def test__router_generation__generic_arg_with_annotations_that_cannot_be_rebuilt__should_use_arg_from_version(
@@ -1057,6 +1135,9 @@ def test__router_generation__generic_args_with_annotations_only_defined_for_type
 
     def get_default_values() -> type_checking_only_list[int]:
         return []
+
+    # Pydantic 2.12.0 uses inspect.signature to count arguments. Keep the return annotation lazy for Cadwyn.
+    get_default_values.__signature__ = inspect.Signature()  # ty: ignore[missing-attribute]
 
     class ItemWithValues(BaseModel):
         values: list[int] = Field(default_factory=get_default_values)

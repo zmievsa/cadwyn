@@ -3,6 +3,7 @@ import os
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import (
+    Hashable,
     Iterable,
     Iterator,
     Sequence,
@@ -104,7 +105,7 @@ def _get_bytes_file_params_of_dependencies(
     dependencies = list(_iter_dependencies(route.dependant, _get_dependency_overrides(route)))
     bytes_file_params = {
         param
-        for _, dependant in dependencies
+        for _, _, dependant in dependencies
         if dependant is not None
         for param in _get_bytes_file_params_of_fields(dependant.body_params)
     }
@@ -113,18 +114,27 @@ def _get_bytes_file_params_of_dependencies(
     head_dependencies = list(_iter_dependencies(head_dependant, _get_dependency_overrides(head_route)))
     bytes_file_params &= {
         param
-        for dependant in [head_dependant, *(dependant for _, dependant in head_dependencies)]
+        for dependant in [head_dependant, *(dependant for _, _, dependant in head_dependencies)]
         if dependant is not None
         for param in _get_bytes_file_params_of_fields(dependant.body_params)
     }
-    # Counted, so that a versioned route that runs a dependency more often than the head also counts as adding it
-    head_call_keys = Counter(call_key for call_key, _ in head_dependencies)
-    # A dependency that only the versioned route has won't run again for the head, so a rewind would undo what it
-    # did with a file. It can reach any file, e.g. through `Request.form()` or a sub-dependency that the head also
-    # has, so we leave the files of all dependencies as they are
-    if Counter(call_key for call_key, _ in dependencies) - head_call_keys:
+    # Keep the check for extra declarations. Even a cached dependency can read a file through its body params.
+    # An extra call can also move a file, even when both versions declare the same number of dependencies.
+    head_call_keys = Counter(call_key for call_key, _, _ in head_dependencies)
+    if (Counter(call_key for call_key, _, _ in dependencies) - head_call_keys) or (
+        _count_calls(dependencies) - _count_calls(head_dependencies)
+    ):
         return set()
     return bytes_file_params
+
+
+def _count_calls(dependencies: Iterable[tuple[Hashable, bool, object]]) -> Counter[Hashable]:
+    """Count calls in FastAPI's solve order. Even an uncached call fills the cache for later dependencies."""
+    calls: Counter[Hashable] = Counter()
+    for call_key, use_cache, _ in dependencies:
+        if not use_cache or call_key not in calls:
+            calls[call_key] += 1
+    return calls
 
 
 def _get_bytes_file_params_of_fields(fields: Sequence[ModelField]) -> list[tuple[str, bool]]:
@@ -210,17 +220,39 @@ class _UploadsToClose:
     async def close(self) -> None:
         # Background tasks and streams have finished by now, so nothing reads the uploads anymore. If FastAPI closes
         # its uploads after us, closing them again does nothing
+        error: Union[Exception, None] = None
+        cancellation: Union[BaseException, None] = None
         for upload in self._uploads.values():
-            if getattr(upload.file, "closed", False):
-                continue
-            with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True) as scope:
-                await upload.close()
-            if scope.cancelled_caught:
-                _logger.warning(
-                    "Cadwyn couldn't close the upload %r within %s seconds after the request, so it may stay open",
-                    upload.filename,
-                    _UPLOAD_CLOSE_TIMEOUT_SECONDS,
-                )
+            # An error or a cancellation must not leave the next uploads open, so we raise it after closing them.
+            # The shield doesn't stop `asyncio.Task.cancel()`, which can come before the file has started to close, so
+            # we try once more after it
+            for _ in range(2):
+                if getattr(upload.file, "closed", False):
+                    break
+                try:
+                    await _close_upload(upload)
+                except anyio.get_cancelled_exc_class() as exc:
+                    cancellation = exc
+                except Exception as exc:  # noqa: BLE001
+                    error = error or exc
+                    break
+                else:
+                    break
+        if cancellation is not None:
+            raise cancellation
+        if error is not None:
+            raise error
+
+
+async def _close_upload(upload: UploadFile) -> None:
+    with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True) as scope:
+        await upload.close()
+    if scope.cancelled_caught:
+        _logger.warning(
+            "Cadwyn couldn't close the upload %r within %s seconds after the request, so it may stay open",
+            upload.filename,
+            _UPLOAD_CLOSE_TIMEOUT_SECONDS,
+        )
 
 
 def _get_uploads_to_close(request: FastapiRequest) -> _UploadsToClose:

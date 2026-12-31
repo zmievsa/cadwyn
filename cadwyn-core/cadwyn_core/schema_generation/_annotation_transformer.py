@@ -543,7 +543,8 @@ class _AnnotationTransformer:
             copied = factory(param.__name__, **{kind: versioned_values[0]}, **variance)
         copied.__module__ = param.__module__
         with contextlib.suppress(TypeError):
-            generator.typevar_copies[key] = copied
+            # Another thread could have copied it meanwhile
+            copied = generator.typevar_copies.setdefault(key, copied)
         return copied
 
     def _change_version_of_typevar_values(self, values: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -903,10 +904,10 @@ class _AnnotationTransformer:
     def _remake_endpoint_dependencies(cls, route: "APIRoute") -> None:
         import fastapi.routing
 
-        # Unlike get_dependant, APIRoute is the public API of FastAPI and it's (almost) guaranteed to be stable.
-
+        # Use FastAPI's public APIRoute API to rebuild the dependencies and body field.
+        # Explicit None keeps FastAPI from inferring and rebuilding the response field we already have.
         route_copy = fastapi.routing.APIRoute(
-            route.path, route.endpoint, dependencies=route.dependencies, response_model=route.response_model
+            route.path, route.endpoint, dependencies=route.dependencies, response_model=None
         )
         route.dependant = route_copy.dependant
         route.body_field = route_copy.body_field

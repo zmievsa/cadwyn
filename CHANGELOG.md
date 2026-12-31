@@ -5,6 +5,60 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [9.2.4]
+
+### Fixed
+
+- `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if a versioned endpoint calls another app in the same process, e.g. with `httpx.ASGITransport` or by passing on its own scope. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
+- Routes no longer get a wrong version of a model for as long as the app lives if another thread asks Cadwyn for models of the same `VersionBundle` while the app starts, e.g. with `migrate_response_body()` or by starting a second app. Mostly generics used without type args, such as `Page` instead of `Page[Item]`, silently validated requests of older versions without the changes of these versions. The same could happen to the models that the other thread asked for.
+- `generate_versioned_models()` returns the same models to every thread, also if several threads call it, `migrate_request()`, `migrate_response()`, or `migrate_response_body()` with a new `VersionBundle` at the same time. Each of them used to generate its own copies, so `migrate_request()` and `migrate_response()` could raise a `CadwynError` for an object of the right version. Now all of them get the copies of the thread that was the first to finish.
+- Versioned endpoints can now return a `Response` whose body is not text, such as an image, a PDF, or compressed data. Before, every version responded with a 500 (`UnicodeDecodeError`). Response migrations get such a body as `bytes`, and can also set `response.body` to `bytes`. If no migration changes the body of a `Response`, clients now get exactly the bytes that the endpoint returned, except for the string of a `JSONResponse` whose content type isn't `application/json`, which they still get without the quotes. Before, Cadwyn decoded and encoded them, which changed e.g. the indentation of a custom `JSONResponse`, and some bodies with a charset such as `utf-16`.
+- The OpenAPI document no longer lists the root paths of earlier requests in `servers`. An app that is reachable under several root paths, e.g. behind two proxies or mounted twice, gave clients servers that don't work for them, and made internal paths public. Cadwyn also no longer changes the list that you pass as `servers`. Now each document only has the root path of its own request, like in FastAPI.
+- The links on `/docs` and `/redoc` now work for string versions with characters such as `+`, `&`, and `#`, e.g. `Version("2.0+build")`. They led to an empty page.
+- A request that sends an API version is no longer answered by unversioned routes when it inherits the context variables of an earlier request that got `api_version_default_value`. If both had a route for the path, the client silently got the response of the unversioned one, or a 200 where there should be a 404. It happened to requests that clients pipeline on one connection to uvicorn, and to requests that an in-process client, such as `httpx.ASGITransport`, sends from one task.
+- If Cadwyn fails to initialize the app after it has added the routes of some versions, it now removes them, because the next request initializes the app again. Before, every try added these routes once more, so an app that failed for every request kept growing, and an app that recovered had duplicate routes in `app.routes`.
+- An app whose first requests arrive in several threads at once, e.g. on a server that runs an event loop per thread and sends no `lifespan` events, now adds the routes of its versions only once. Before, every thread added them again, so `app.routes` had duplicates and generating OpenAPI warned about duplicate operation ids.
+- `endpoint(...).had(path=...)` now accepts paths with convertors, such as `/files/{file_path:path}`, for HTTP routes. It raised a `RouterPathParamsModifiedError` because it took `file_path:path` for the name of another path parameter.
+- If `VersionBundle(...)` raises an error, its version changes can now be used in another `VersionBundle`. Before, some of them stayed bound to the invalid one, so the next bundle, such as in the next test or notebook cell, failed with "You tried to bind version change ... to two different versions".
+- Cadwyn now closes all uploads of a request, including the ones that migrations have added, even if closing one of them raises an error or if `asyncio.Task.cancel()`, e.g. from an `asyncio.timeout()`, arrives meanwhile. Before, the uploads after it stayed open. The error or the cancellation is raised as before, but only after closing all of them.
+- With Pydantic before 2.14, requests and responses of older API versions no longer fail with `TypeError: 'MockValSer' object cannot be converted to 'SchemaSerializer'` when a model with `defer_build=True` is the bound of the `TypeVar` of a generic used without type args, e.g. `Page` with `item: T` and `T = TypeVar("T", bound=Item)`, or is in a `SerializeAsAny` field. Pydantic can only serialize such values once it has built their class. Your code builds the latest `Item` when it uses it, but nothing built the copies that Cadwyn generates for the API versions. Now Cadwyn builds the copies of the models in such fields, and all others stay deferred.
+- Generic models whose typed extra fields only use a type parameter in a `Callable`, such as `__pydantic_extra__: dict[str, Callable[[], T]]`, no longer fail with a `SchemaGenerationError` when a version changes the bound of `T`. Pydantic only checks that such values can be called, so nothing in them depends on the version.
+- `cadwyn render` now names an import string without `:` in its error even if the string has curly braces. Before, it failed with a `KeyError` or a `ValueError`.
+
+## [9.2.3]
+
+### Fixed
+
+- Setting callback routes with `endpoint(...).had(callbacks=...)` no longer changes the routes passed to Cadwyn. Older API versions now use their own copies of those callback routes ([#713](https://github.com/zmievsa/cadwyn/issues/713)).
+
+## [9.2.2]
+
+### Fixed
+
+- On FastAPI 0.168.5, routes renamed with `endpoint(...).had(path=...)` could return 404 at the renamed path. Cadwyn now updates the route's compiled path when it renames the route.
+
+## [9.2.1]
+
+### Fixed
+
+- Cadwyn no longer keeps every route that has migrated a request body, and the app of each, alive for the rest of the process. The results of its body checks were kept in module-level caches that held the routes' dependants and fields, and through their endpoints, the routes and apps. A process that builds many apps, such as a test suite that makes one per test, grew with every app and spent seconds in each garbage collection ([#706](https://github.com/zmievsa/cadwyn/issues/706)).
+
+## [9.2.0]
+
+### Changed
+
+- Cadwyn now requires FastAPI 0.168.0 or newer. If this upgrades FastAPI in your project, its breaking changes may affect existing API versions too. See the [FastAPI release notes](https://fastapi.tiangolo.com/release-notes/).
+
+- Cadwyn avoids copying and rebuilding response fields that route generation would discard. In @akash-algo1's [benchmark with 300 routes and 23 versions](https://github.com/zmievsa/cadwyn/pull/688), initialization took 7.6 seconds instead of 10.2.
+
+### Fixed
+
+- Type checkers now accept `Annotated[T, Depends(f)]` in the dependency lists of `Cadwyn()` and `endpoint(...).had()` ([#697](https://github.com/zmievsa/cadwyn/issues/697)).
+
+- Cadwyn preserves the upload position when an older API version makes an extra dependency call through an override ([#696](https://github.com/zmievsa/cadwyn/issues/696)).
+- With Pydantic before 2.14.3, the unresolved return annotation in [#324](https://github.com/zmievsa/cadwyn/issues/324) no longer causes an `ImportError` on the first request. Cadwyn now responds like FastAPI in that case. Thanks to @akash-algo1 for the original fix and optimization in [#688](https://github.com/zmievsa/cadwyn/pull/688).
+- Cadwyn no longer rewinds a `bytes` upload for HEAD when an older API version calls a dependency more often and that extra call moves the file. This can happen when the versions declare the same number of dependencies but differ in their order, `use_cache` settings, or security scopes ([#695](https://github.com/zmievsa/cadwyn/issues/695), [#696](https://github.com/zmievsa/cadwyn/issues/696)). Thanks to @Beehtrix for the original security scope fix and regression test in [#698](https://github.com/zmievsa/cadwyn/pull/698).
+
 ## [9.1.0]
 
 These are the changes since 9.0.0. The release candidate 9.1.0rc1 had all of them except the last two entries under Changed and the last entry under Fixed.
@@ -115,6 +169,12 @@ These are the changes since 9.0.0. The release candidate 9.1.0rc1 had all of the
 - Models with schema instructions no longer fail to copy annotations such as `Final[int]`, `TypeGuard`, `TypeIs`, or `ClassVar[Final[...]]` ([#576](https://github.com/zmievsa/cadwyn/issues/576)).
 - Versioned mixin enums now support `vars()` and `__dict__`, and enums declaring `__slots__` no longer fail to copy ([#555](https://github.com/zmievsa/cadwyn/issues/555)).
 - In supported request bodies with unchanged schemas, `Json[...]` fields accepting strings or string-enum members no longer fail with a 500 ([#538](https://github.com/zmievsa/cadwyn/issues/538)).
+
+## [8.2.2]
+
+### Fixed
+
+- `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if a versioned endpoint calls another app in the same process, e.g. with `httpx.ASGITransport` or by passing on its own scope. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
 
 ## [8.2.1]
 
@@ -246,6 +306,13 @@ This release fixes many long-standing bugs, most of them reported by users. Most
 - Fixed the deprecated `/changelog` failing with a 500 for self-referencing models, and on every call after the first one for instructions on inherited fields.
 - Fixed type checking with Pydantic 2.14 and ty 0.0.86.
 
+## [7.4.1]
+
+### Fixed
+
+- `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if a versioned endpoint calls another app in the same process, e.g. with `httpx.ASGITransport` or by passing on its own scope. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
+- Fixed apps served with `uvicorn module:app` returning a 500 for every request since 7.1.1.
+
 ## [7.4.0]
 
 ### Fixed
@@ -305,6 +372,12 @@ This release fixes many long-standing bugs, most of them reported by users. Most
 
 - Breaking change if you relied on lifespan running multiple times: Fixed duplicated lifecycle callbacks in Cadwyn routers, see [this issue](https://github.com/zmievsa/cadwyn/issues/372) for more details
 - Fixed `Cadwyn.mount()` routes, including `StaticFiles`, returning 404 instead of being served as unversioned routes (#374)
+
+## [6.2.3]
+
+### Fixed
+
+- `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if a versioned endpoint calls another app in the same process, e.g. with `httpx.ASGITransport` or by passing on its own scope. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
 
 ## [6.2.2]
 
@@ -381,6 +454,12 @@ This release fixes many long-standing bugs, most of them reported by users. Most
 ### Removed
 
 - Support for FastAPI < 0.128.0 and Pydantic v1
+
+## [5.6.3]
+
+### Fixed
+
+- `current_dependency_solver` is now `"fastapi"` in the first run of the dependencies, and in apps without Cadwyn, also if a versioned endpoint calls another app in the same process, e.g. with `httpx.ASGITransport` or by passing on its own scope. It was always `"cadwyn"` there, so the called app silently skipped whatever its dependencies only do for `"fastapi"`, such as checking a token. In a FastAPI app with the routers of `generate_versioned_routers()`, clients could cause the same by pipelining two requests on one connection to uvicorn.
 
 ## [5.6.2]
 

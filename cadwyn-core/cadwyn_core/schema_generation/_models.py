@@ -49,6 +49,8 @@ from cadwyn_core.structure.versions._core_schema import (
 
 from ._annotation_evaluation import (
     _NO_REDEFINED_FIELDS,
+    _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS,
+    _build_models_serialized_as_any,
     _eval_forward_refs,
     _get_annotation_with_metadata,
     _get_model_annotations,
@@ -476,6 +478,8 @@ class _PydanticModelWrapper(Generic[_T_PYDANTIC_MODEL]):
             and generator.schema_generator is generator
         ):
             typed_model_copy.model_rebuild(raise_errors=False, _types_namespace={})
+        if _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS:  # pragma: no cover # Pydantic < 2.14
+            _build_models_serialized_as_any(typed_model_copy)
         _set_keys_renamed_by_alias(typed_model_copy, field_attributes, keys_renamed_by_alias)
         return typed_model_copy
 

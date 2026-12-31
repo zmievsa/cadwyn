@@ -35,6 +35,7 @@ from cadwyn_core.structure.versions import (  # noqa: TC001 # Needed by runtime 
 )
 
 from ._annotation_evaluation import (
+    _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS,
     _contains_forward_refs,
     _eval_forward_refs,
     _get_annotations_without_evaluating,
@@ -61,6 +62,7 @@ from ._enums import (
     _EnumWrapper,
 )
 from ._generics import (
+    _build_models_of_typevar_bounds,
     _change_version_of_generic_metadata,
     _get_typevar_uses,
     _is_parametrization,
@@ -177,6 +179,7 @@ class SchemaGenerator:
         parent_renames: "tuple[_ParentRename, ...]",
         version: str,
     ) -> None:
+        # Only for code that holds the lock (see versioning_routes)
         self.annotation_transformer = _AnnotationTransformer(self)
         self._bare_models: dict[type[BaseModel], type[BaseModel]] = {}
         # The TypeVars whose bounds, constraints, or defaults validate this version's models, by the original TypeVar
@@ -235,8 +238,13 @@ class SchemaGenerator:
         original = _unwrap_model(model)
         if not original.__pydantic_generic_metadata__["parameters"]:
             return self._get_template(model)
+        with self._lock:
+            is_new = original not in self._bare_models
+            model_copy = self._get_bare_model(original)
+            if is_new and _PYDANTIC_SERIALIZES_ONLY_BUILT_MODELS:  # pragma: no cover # Pydantic < 2.14
+                _build_models_of_typevar_bounds(model_copy)
         # The cache preserves the original class relationship, like concrete_models below.
-        return cast("type[_T_ANY_MODEL]", self._get_bare_model(original))
+        return cast("type[_T_ANY_MODEL]", model_copy)
 
     def _get_bare_model(self, original: type[BaseModel]) -> type[BaseModel]:
         """Return this version's copy of a generic model used without type args, e.g. `Page` instead of `Page[Item]`.
@@ -637,13 +645,17 @@ class SchemaGenerator:
     @contextlib.contextmanager
     def versioning_routes(
         self, route_models: "collections.abc.Iterable[type[Union[BaseModel, Enum]]]"
-    ) -> Generator[None, None, None]:
-        """Register the models of the routes of the version while its routes are versioned (see _add_route_models)"""
+    ) -> Generator[_AnnotationTransformer, None, None]:
+        """Register the models of the routes of the version while its routes are versioned (see _add_route_models)
+
+        Yield the transformer to version them with. A transformer keeps what it's doing in its attributes, and other
+        threads can copy models with the generator's own one meanwhile, so the routes get one of their own.
+        """
         self._add_route_models(route_models)
         with self._lock:
             self._route_versioning_thread = threading.get_ident()
         try:
-            yield
+            yield _AnnotationTransformer(self)
         finally:
             with self._lock:
                 self._route_versioning_thread = None
