@@ -58,6 +58,11 @@ from cadwyn_core.structure.versions._migrations import (
     _prepare_response_content,
     _run_request_migrations,
 )
+from cadwyn_core.structure.versions._returned_values import (
+    _RESPONSE_SCHEMA_OF_ANYTHING,
+    _find_returned_values,
+    _ResponseSchema,
+)
 
 from ._annotation_transformer import (
     _ReferencedModelCollector,
@@ -277,10 +282,24 @@ def migrate_response(
             content = _to_head_values(
                 content, replace_enum_members=True, replay_lazy_iterators=False, walk_lazy_item=None
             )
+        response_schema = _ResponseSchema(
+            cast(
+                "_CoreSchema",
+                generate_versioned_models(versions)[version][latest_response_model].__pydantic_core_schema__,
+            )
+        )
+        # Migrations can turn the response into an error, whose body has no type
+        replacements = _find_returned_values(body, content, response_schema, can_lose_type=True, exclude_unset=False)
+        target = _get_schema_migration_target(latest_response_model)
+        if replacements and _has_newer_migrations(versions, version, target, None, "response"):
+            content = replacements.track(content)
         response_info = _get_standalone_response_info(content, status_code, headers)
         versioned_response_model, migrated_body = _run_response_migrations(
             versions, latest_response_model, response_info, version, from_version=from_version
         )
+        if response_info.status_code >= 300:
+            response_schema = _RESPONSE_SCHEMA_OF_ANYTHING
+        migrated_body = replacements.replace(migrated_body, lambda: response_schema.place)
         migrated_headers = _get_items_of_headers(response_info.headers)
         if response_info.status_code >= 300:
             return MigratedResponse(body=migrated_body, status_code=response_info.status_code, headers=migrated_headers)

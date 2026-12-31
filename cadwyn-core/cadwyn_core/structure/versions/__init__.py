@@ -36,6 +36,9 @@ from . import (
 from . import (
     _replacements as _replacements,
 )
+from . import (
+    _returned_values as _returned_values,
+)
 from ._bundle import VersionBundle as VersionBundle
 from ._changes import APIVersionVarType as APIVersionVarType
 from ._changes import HeadVersion as HeadVersion

@@ -1,9 +1,12 @@
 from collections.abc import (
     Callable,
+    Generator,
     Iterable,
     Iterator,
     Mapping,
 )
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import (
@@ -94,13 +97,13 @@ def _iter_nested_schemas(schemas: Iterable[dict[str, Any]]) -> Iterator[dict[str
         _register_core_schema_definitions(node)
         yield node
         if node["type"] == "definition-ref":
-            stack.append(_CORE_SCHEMA_DEFINITIONS[node["schema_ref"]])
+            stack.append(_get_core_schema_definition(node["schema_ref"]))
         stack.extend(value for key, value in node.items() if key in _KEYS_OF_SCHEMAS)
 
 
 def _get_referred_schema(schema: dict[str, Any]) -> dict[str, Any]:
     schema = _register_core_schema_definitions(schema)
-    return _CORE_SCHEMA_DEFINITIONS[schema["schema_ref"]] if schema["type"] == "definition-ref" else schema
+    return _get_core_schema_definition(schema["schema_ref"]) if schema["type"] == "definition-ref" else schema
 
 
 def _get_unchanging_model_core_schema(model: type[BaseModel]) -> Union[dict[str, Any], None]:
@@ -165,6 +168,10 @@ _CHILD_SCHEMA_KEYS: dict[str, tuple[tuple[str, bool, bool], ...]] = {
 # and models by their class. This keeps the reading of core schemas linear in their size.
 _CoreSchemaUnit: TypeAlias = tuple[str, object]
 _CORE_SCHEMA_DEFINITIONS: dict[str, dict[str, Any]] = {}
+# The definitions of a class that we look at only once
+_TEMPORARY_DEFINITIONS: ContextVar[Union[dict[str, dict[str, Any]], None]] = ContextVar(
+    "_TEMPORARY_DEFINITIONS", default=None
+)
 _FIELDS_SCHEMA_TYPES = frozenset(("model-fields", "typed-dict", "dataclass-args"))
 # The keys of the child schemas that validate the same value as their parent, e.g. as a validator or a nullable does
 _KEYS_OF_SCHEMAS_OF_SAME_VALUE = ("schema", "lax_schema", "json_schema", "python_schema")
@@ -180,9 +187,29 @@ def _register_core_schema_definitions(schema: dict[str, Any]) -> dict[str, Any]:
     """Remember the definitions of a "definitions" core schema and return the schema that refers to them"""
     if schema["type"] != "definitions":
         return schema
+    temporary_definitions = _TEMPORARY_DEFINITIONS.get()
+    definitions = _CORE_SCHEMA_DEFINITIONS if temporary_definitions is None else temporary_definitions
     for definition in schema["definitions"]:
-        _CORE_SCHEMA_DEFINITIONS.setdefault(definition["ref"], definition)
+        definitions.setdefault(definition["ref"], definition)
     return schema["schema"]
+
+
+def _get_core_schema_definition(ref: str) -> dict[str, Any]:
+    temporary_definitions = _TEMPORARY_DEFINITIONS.get() or {}
+    return temporary_definitions[ref] if ref in temporary_definitions else _CORE_SCHEMA_DEFINITIONS[ref]
+
+
+@contextmanager
+def _forgetting_definitions() -> Generator[None]:
+    """Don't keep the definitions that the code in the context finds.
+
+    An endpoint can make a new class for each request, which would stay in memory with its definitions forever.
+    """
+    token = _TEMPORARY_DEFINITIONS.set({})
+    try:
+        yield
+    finally:
+        _TEMPORARY_DEFINITIONS.reset(token)
 
 
 def _do_compiled_aliases_match(field: FieldInfo, field_schema: object) -> bool:
@@ -526,20 +553,24 @@ def _get_head_model(model: type[BaseModel]) -> type[BaseModel]:
 def _iter_schemas_of_value(schema: Any) -> Iterator[_CoreSchema]:
     """Yield the schemas that validate the value itself, without the ones around them that pass it on"""
     # Types can refer to the same type many times, also through other ones, so we look into each of them only once
-    seen: set[str] = set()
-    to_visit: list[_CoreSchema] = [schema]
+    seen: set[tuple[str, bool]] = set()
+    to_visit: list[tuple[_CoreSchema, Any]] = [(schema, None)]
     while to_visit:
-        schema = _register_core_schema_definitions(to_visit.pop())
+        schema, serialization = to_visit.pop()
+        schema = _register_core_schema_definitions(schema)
+        if _is_serialized_as_any(schema):
+            # `SerializeAsAny` can be on a reference to a model, but it matters for the model
+            serialization = schema["serialization"]
         if schema["type"] == "definition-ref":
-            ref = schema["schema_ref"]
+            ref = schema["schema_ref"], serialization is not None
             if ref not in seen:
                 seen.add(ref)
-                to_visit.append(_CORE_SCHEMA_DEFINITIONS[ref])
+                to_visit.append((_get_core_schema_definition(schema["schema_ref"]), serialization))
             continue
         children = _get_schemas_of_same_value(schema)
         if not children:
-            yield schema
-        to_visit.extend(reversed(children))
+            yield schema if serialization is None else {**schema, "serialization": serialization}
+        to_visit.extend((child, serialization) for child in reversed(children))
 
 
 def _get_schemas_of_same_value(schema: _CoreSchema) -> list[_CoreSchema]:
@@ -554,6 +585,11 @@ def _get_schemas_of_same_value(schema: _CoreSchema) -> list[_CoreSchema]:
     ]
     # Union choices can be `(schema, label)` tuples
     return [child[0] if isinstance(child, tuple) else child for child in children]
+
+
+def _is_serialized_as_any(schema: _CoreSchema) -> bool:
+    """Whether pydantic serializes the value by its own type instead of the one that has validated it"""
+    return schema.get("serialization", {}).get("type") == "any"
 
 
 def _get_extras_schema(schema: _CoreSchema) -> Union[_CoreSchema, None]:

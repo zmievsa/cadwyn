@@ -175,7 +175,7 @@ def _dump_client_body(body: BaseModel, sent_body: Any) -> tuple[Any, _Replacemen
     if _can_dump_change_values(type(body)):
         schema = cast("_CoreSchema", body.__pydantic_core_schema__)
         _ClientValueFinder().add(node, _Item(0, dump, body, sent_body, schema, {}, is_validated_before=False))
-    return dump, _Replacements(node)
+    return dump, _Replacements(node, only_by_identity=True)
 
 
 def _hide_client_values(errors: list[Any], body: Any, path_of_body: tuple[str, ...]) -> list[Any]:

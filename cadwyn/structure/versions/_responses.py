@@ -30,19 +30,28 @@ from cadwyn_core.structure.data import (
 )
 from cadwyn_core.structure.versions._aliases import _rescue_body
 from cadwyn_core.structure.versions._common import _CADWYN_RESPONSE_PARAM_NAME
+from cadwyn_core.structure.versions._core_schema import _ANY_SCHEMA
 from cadwyn_core.structure.versions._migration_targets import (
     _get_closest_union_member,
     _no_union_member,
     _SchemaMigrationTarget,
 )
 from cadwyn_core.structure.versions._migrations import (
+    _has_newer_migrations,
     _keep_restored_dumps_of_head_models,
     _may_migrate_http_exception,
     _prepare_response_content,
 )
+from cadwyn_core.structure.versions._replacements import _Replacements
+from cadwyn_core.structure.versions._returned_values import (
+    _RESPONSE_SCHEMA_OF_ANYTHING,
+    _find_returned_values,
+    _ResponseSchema,
+)
 
 if TYPE_CHECKING:
     from cadwyn_core.structure.versions._bundle import VersionBundle
+    from cadwyn_core.structure.versions._core_schema import _CoreSchema
 
 
 def _rescue_response(response_field: ModelField, head_response_model: object, content: Any, data: Any) -> Any:
@@ -358,6 +367,9 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     if api_version is None:
         return response_or_response_body
 
+    # What to do with the values that the endpoint has returned, after the migrations have got them
+    replacements = _Replacements()
+    response_schema = _RESPONSE_SCHEMA_OF_ANYTHING
     if isinstance(response_or_response_body, FastapiResponse):
         if raised_exception is not None:
             response_info = ResponseInfo(response_or_response_body, json.loads(bytes(response_or_response_body.body)))
@@ -371,15 +383,17 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
         else:
             status_code = 200
         fastapi_response_dependency.status_code = status_code
-        response_info = ResponseInfo(
-            fastapi_response_dependency,
-            _prepare_response_content(
-                response_or_response_body,
-                exclude_unset=head_route.response_model_exclude_unset,
-                exclude_defaults=head_route.response_model_exclude_defaults,
-                exclude_none=head_route.response_model_exclude_none,
-            ),
-        )
+        exclude_settings = {
+            "exclude_unset": head_route.response_model_exclude_unset,
+            "exclude_defaults": head_route.response_model_exclude_defaults,
+            "exclude_none": head_route.response_model_exclude_none,
+        }
+        body = _prepare_response_content(response_or_response_body, **exclude_settings)
+        response_schema = _get_response_schema(route)
+        replacements = _find_returned_values(response_or_response_body, body, response_schema, **exclude_settings)
+        if replacements and _has_newer_migrations(versions, api_version, response_target, head_route, "response"):
+            body = replacements.track(body)
+        response_info = ResponseInfo(fastapi_response_dependency, body)
 
     response_info = versions._migrate_response(
         response_info,
@@ -426,11 +440,27 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
 
             raise raised_exception
         return response_info._response
+    body = replacements.replace(response_info.body, lambda: response_schema.place)
     if route.response_field is None:
-        return response_info.body
-    return _rescue_response(
-        route.response_field, head_route.response_model, response_or_response_body, response_info.body
-    )
+        return body
+    return _rescue_response(route.response_field, head_route.response_model, response_or_response_body, body)
+
+
+_RESPONSE_SCHEMA_ATTR = "_cadwyn_response_schema"
+
+
+def _get_response_schema(route: APIRoute) -> _ResponseSchema:
+    """Return what the version validates and serializes the response with.
+
+    We keep it on the route, so that it goes away with it (see `_get_body_checks`), until it remembers too much.
+    """
+    response_schema: Union[_ResponseSchema, None] = getattr(route, _RESPONSE_SCHEMA_ATTR, None)
+    if response_schema is None or response_schema.is_full:
+        response_field = route.response_field
+        core_schema = _ANY_SCHEMA if response_field is None else response_field._type_adapter.core_schema
+        response_schema = _ResponseSchema(cast("_CoreSchema", core_schema))
+        setattr(route, _RESPONSE_SCHEMA_ATTR, response_schema)
+    return response_schema
 
 
 def _get_union_member_of_response(

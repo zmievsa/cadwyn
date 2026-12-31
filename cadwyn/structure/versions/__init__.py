@@ -28,5 +28,6 @@ from . import _json as _json
 from . import _migration_targets as _migration_targets
 from . import _migrations as _migrations
 from . import _replacements as _replacements
+from . import _returned_values as _returned_values
 
 keep_names_of_moved_package(__name__, cadwyn_core.structure.versions)

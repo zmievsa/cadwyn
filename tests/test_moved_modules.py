@@ -65,6 +65,7 @@ _MOVED_MODULES = [
             "_migration_targets",
             "_migrations",
             "_replacements",
+            "_returned_values",
         )
     ),
 ]

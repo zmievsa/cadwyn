@@ -8,7 +8,7 @@ e.g. the endpoint must get the password that the client has sent instead of the 
 import copy
 import dataclasses
 import functools
-from collections import deque
+from collections import Counter, deque
 from collections.abc import (
     Callable,
     Iterable,
@@ -145,6 +145,8 @@ class _Record:
     container: Any
     values: dict[Any, Any]
     node: _Node
+    # The records of its items
+    records: "dict[Any, _Record]"
 
 
 class _Replacements:
@@ -153,17 +155,18 @@ class _Replacements:
     A migration can move a value to another key, or copy a dict and change the copy. So the migrations get values that
     nothing else has, as far as Python lets us copy them, and we find these by their identity afterwards.
 
-    If a migration rebuilds everything, e.g. from JSON, or sets a value that Python shares, e.g. None, we could only
-    compare the values. A mask is the same for all users, so it doesn't tell whose value belongs there, and such values
-    stay as they are.
+    If a migration rebuilds everything, e.g. from JSON, or sets a value that Python shares, e.g. None, we can only
+    compare the values. A mask is the same for all users, so it doesn't tell whose value belongs there: with
+    `only_by_identity`, such values stay as they are.
     """
 
-    def __init__(self, node: Union[_Node, None] = None) -> None:
+    def __init__(self, node: Union[_Node, None] = None, *, only_by_identity: bool = False) -> None:
         """`node` is for a list that has the body as its only item, because the body itself can have a replacement"""
         super().__init__()
         self._node = node or _Node()
         # The list with the body as the migrations have got it, if they needed to
         self._root: Union[_Record, None] = None
+        self._only_by_identity = only_by_identity
         # The dicts and lists with changes, by their ids
         self._records: dict[int, _Record] = {}
         # What the other dicts and lists in replaced values have looked like, by their ids
@@ -183,7 +186,10 @@ class _Replacements:
     def _track(self, value: Any, node: _Node, *, is_replaced: bool = False) -> _Record:
         """Return the record of a copy of the dict or list, whose values nothing else has"""
         items = dict(_iter_items(value))
-        keys = list(items) if is_replaced else [key for key in {**node.changes, **node.nodes} if key in items]
+        # If a migration copies a dict, the values without replacements tell where it comes from too
+        is_whole = is_replaced or (node.changes and not self._only_by_identity)
+        keys = list(items) if is_whole else [key for key in {**node.changes, **node.nodes} if key in items]
+        records: dict[Any, _Record] = {}
         copied_keys: list[Any] = []
         for key in keys:
             item = items[key]
@@ -191,7 +197,8 @@ class _Replacements:
             if not _is_container(item):
                 items[key] = _copy_scalar(item)
             elif key in node.nodes:
-                items[key] = self._track(item, node.nodes[key], is_replaced=is_item_replaced).container
+                records[key] = self._track(item, node.nodes[key], is_replaced=is_item_replaced)
+                items[key] = records[key].container
             elif is_item_replaced:
                 items[key] = _copy_with_items(item, {})
                 self._copies[id(items[key])] = _copy_containers(item)
@@ -201,7 +208,7 @@ class _Replacements:
         container = (
             dict(items) if type(value) is dict else _copy_with_items(value, {key: items[key] for key in copied_keys})
         )
-        record = _Record(container, items, node)
+        record = _Record(container, items, node, records)
         self._records[id(container)] = record
         if node.changes:
             self._owners.update((id(items[key]), (record, key)) for key in copied_keys)
@@ -217,7 +224,7 @@ class _Replacements:
         root = _RootPlace(get_place())
         if is_untouched or self._root is None:
             return self._replace_all([body], self._node, root)[0]
-        return self._replace([body], self._root, root)[0]
+        return self._replace([body], self._root, self._root, root)[0]
 
     def _replace_all(self, value: Any, node: _Node, place: "Union[_ValuePlace, _RootPlace]") -> Any:
         new_items: dict[Any, Any] = {}
@@ -235,9 +242,14 @@ class _Replacements:
         self,
         value: Any,
         record: Union[_Record, None],
+        record_of_place: Union[_Record, None],
         place: "Union[_ValuePlace, _RootPlace]",
     ) -> Any:
-        """Return the dict or list with its replacements"""
+        """Return the dict or list with its replacements.
+
+        `record` is of the dict or list that a migration has made it from, and `record_of_place` of the one that was
+        here before the migrations.
+        """
         changes = record.node.changes if record is not None else {}
         new_items: dict[Any, Any] = {}
         for key, item in _iter_items(value):
@@ -255,9 +267,17 @@ class _Replacements:
             if new_item is _KEPT and id(item) in self._owners:
                 new_item = self._get_value_of_moved(item, place.at(key))
             if new_item is _KEPT and is_container:
-                new_item = self._replace(item, self._records.get(id(item)), place.at(key))
+                nested = record_of_place.records.get(key) if record_of_place is not None else None
+                new_item = self._replace(item, self._find_record(item, nested), nested, place.at(key))
             if new_item is not _KEPT and new_item is not item:
                 new_items[key] = new_item
+        # A migration that has picked some of the values into a new dict doesn't want the missing ones
+        if record is not None and isinstance(value, dict) and record.values.keys() <= value.keys():
+            for key, change in changes.items():
+                if key not in record.values and key not in value:
+                    new_item = place.at(key).get_value(change)
+                    if new_item is not _KEPT:
+                        new_items[key] = new_item
         return _copy_with_items(value, new_items) if new_items else value
 
     def _get_value_of_moved(self, item: Any, place: _ValuePlace) -> Any:
@@ -269,9 +289,28 @@ class _Replacements:
         # The migration wants something to be here
         return None if new_item is _LEFT_OUT else new_item
 
+    def _find_record(self, value: Any, record_of_place: Union[_Record, None]) -> Union[_Record, None]:
+        """Return the record of the dict or list, or of the one that a migration has made it from"""
+        record = self._records.get(id(value))
+        if record is not None or not isinstance(value, dict) or self._only_by_identity:
+            return record
+        owners = [self._owners.get(id(item)) for item in value.values()]
+        originals = Counter(id(owner[0].container) for owner in owners if owner is not None)
+        if originals:
+            return self._records[originals.most_common(1)[0][0]]
+        # The migrations might have moved the dicts, so another one might be at the place now
+        if record_of_place is None:
+            return None
+        values = record_of_place.values
+        common_keys = value.keys() & values.keys()
+        is_same = common_keys and all(self._is_unchanged(value[key], values[key]) for key in common_keys)
+        return record_of_place if is_same else None
+
     def _is_left(self, value: Any, original: Any) -> bool:
         """Whether a migration has left the value where it was"""
-        return value is original and id(value) in self._owners and self._is_unchanged(value, original)
+        if self._only_by_identity and (value is not original or id(value) not in self._owners):
+            return False
+        return self._is_unchanged(value, original)
 
     def _is_unchanged(self, value: Any, original: Any) -> bool:
         """Whether the value is still, or again, the original one"""
