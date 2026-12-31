@@ -282,11 +282,13 @@ def migrate_response(
             content = _to_head_values(
                 content, replace_enum_members=True, replay_lazy_iterators=False, walk_lazy_item=None
             )
+        newest_models = generate_versioned_models(versions)[versions.version_values[0]]
         response_schema = _ResponseSchema(
             cast(
                 "_CoreSchema",
                 generate_versioned_models(versions)[version][latest_response_model].__pydantic_core_schema__,
-            )
+            ),
+            newest_models.__getitem__,
         )
         # Migrations can turn the response into an error, whose body has no type
         replacements = _find_returned_values(body, content, response_schema, can_lose_type=True, exclude_unset=False)

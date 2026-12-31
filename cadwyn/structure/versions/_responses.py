@@ -389,7 +389,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
             "exclude_none": head_route.response_model_exclude_none,
         }
         body = _prepare_response_content(response_or_response_body, **exclude_settings)
-        response_schema = _get_response_schema(route)
+        response_schema = _get_response_schema(versions, route)
         replacements = _find_returned_values(response_or_response_body, body, response_schema, **exclude_settings)
         if replacements and _has_newer_migrations(versions, api_version, response_target, head_route, "response"):
             body = replacements.track(body)
@@ -449,16 +449,19 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
 _RESPONSE_SCHEMA_ATTR = "_cadwyn_response_schema"
 
 
-def _get_response_schema(route: APIRoute) -> _ResponseSchema:
+def _get_response_schema(versions: "VersionBundle", route: APIRoute) -> _ResponseSchema:
     """Return what the version validates and serializes the response with.
 
     We keep it on the route, so that it goes away with it (see `_get_body_checks`), until it remembers too much.
     """
+    from cadwyn_core.schema_generation import generate_versioned_models
+
     response_schema: Union[_ResponseSchema, None] = getattr(route, _RESPONSE_SCHEMA_ATTR, None)
     if response_schema is None or response_schema.is_full:
+        newest_models = generate_versioned_models(versions)[versions.version_values[0]]
         response_field = route.response_field
         core_schema = _ANY_SCHEMA if response_field is None else response_field._type_adapter.core_schema
-        response_schema = _ResponseSchema(cast("_CoreSchema", core_schema))
+        response_schema = _ResponseSchema(cast("_CoreSchema", core_schema), newest_models.__getitem__)
         setattr(route, _RESPONSE_SCHEMA_ATTR, response_schema)
     return response_schema
 

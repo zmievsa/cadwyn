@@ -2,12 +2,16 @@
 
 Cadwyn dumps the models that the endpoint has returned for the migrations and validates the migrated dumps with the
 response model of the client's version. So that response model gets data instead of the objects that it gets in
-FastAPI. Where the response has no model, e.g. in an `Any` field, FastAPI dumps the objects as JSON themselves, but the
-dumps for the migrations are python ones. So a serializer that hides a value in JSON only, i.e. `when_used="json"`,
-wouldn't run.
+FastAPI, and two things of the objects would be lost:
 
-The migrations still get these values, because users have written them against the dumps. We replace the ones that the
-migrations have left as they are.
+* Their serializers for JSON. Where the response has no model, e.g. in an `Any` field, FastAPI dumps the objects as JSON
+  themselves, but the dumps for the migrations are python ones. So a serializer that hides a value in JSON only, i.e.
+  `when_used="json"`, wouldn't run.
+* Their classes. An object of a subclass of the response model has more fields, which FastAPI leaves out. But in data,
+  they look like the extra keys that a response model with `extra="allow"` takes.
+
+The migrations still get these values, because users have written them against the dumps. We take care of the values
+that the migrations have left as they are.
 """
 
 import contextlib
@@ -34,12 +38,16 @@ from ._core_schema import (
     _FIELDS_SCHEMA_TYPES,
     _NO_FIELDS,
     _SCALAR_TYPES,
+    _UNION_SCHEMA_TYPES,
     _CoreSchema,
     _forgetting_definitions,
     _get_dumped_key,
     _get_extras_schema,
     _get_fields_schema,
+    _get_head_model,
     _get_referred_schema,
+    _get_validation_paths,
+    _is_serialized_as_any,
     _is_serializer_of_pydantic,
     _iter_nested_schemas,
     _iter_schemas_of_value,
@@ -81,6 +89,19 @@ _JSON_FORMATS = {
 }
 
 
+@dataclasses.dataclass(slots=True)
+class _ReturnedValue:
+    """A value in the dump of what the endpoint has returned"""
+
+    # What it is in JSON, if a serializer has changed it there
+    json: Any
+    # Whether FastAPI only knows it as an attribute of the object, so that it isn't an extra key for a response model
+    is_attribute: bool
+
+
+_ATTRIBUTE = _ReturnedValue(_KEPT, is_attribute=True)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Failure:
     """What we have instead of the JSON of a value whose serializer raises"""
@@ -95,15 +116,34 @@ class _PartialJson(dict[Any, Any]):
 class _ResponseSchema:
     """What the client's version validates and serializes the response with"""
 
-    def __init__(self, schema: _CoreSchema) -> None:
+    def __init__(self, schema: _CoreSchema, get_newest_model: Callable[[type[BaseModel]], type[BaseModel]]) -> None:
         super().__init__()
+        self._get_newest_model = get_newest_model
         self.places: dict[frozenset[int], _ValuePlace] = {}
+        self._declared_keys: dict[type[Any], frozenset[Any]] = {}
         self.place = _ResponsePlace(self, [schema])
         nested_schemas = list(_iter_nested_schemas([schema]))
-        self.has_places_without_type = any(
-            nested["type"] == "any" or (nested["type"] in _CLASSES_OF_FIELDS and _get_extras_schema(nested) is not None)
+        # The models that take extra keys. In a union, anything that takes other keys than a model can get its data.
+        self.models_with_extras = {
+            _get_class_of_objects(nested["cls"])
             for nested in nested_schemas
+            if nested["type"] in _CLASSES_OF_FIELDS and _get_extras_schema(nested) is not None
+        }
+        self.has_places_without_type = bool(self.models_with_extras) or any(
+            nested["type"] == "any" for nested in nested_schemas
         )
+        self._classes = {nested["cls"] for nested in nested_schemas if nested["type"] in _CLASSES_OF_FIELDS}
+        self._classes_with_extras = {
+            cls
+            for nested in nested_schemas
+            if nested["type"] in (*_CLASSES_OF_FIELDS, *_UNION_SCHEMA_TYPES)
+            for place in [_ResponsePlace(self, [nested])]
+            if place.takes_extras
+            for cls in place.classes
+        }
+        self.has_places_for_extras = bool(self._classes_with_extras)
+        self._keys_that_stay: dict[type, frozenset[Any]] = {}
+        self._can_hide_attributes: dict[type, bool] = {}
         # Whether objects of a class have nothing to replace, except for their extra keys
         self.plain_classes: dict[type, bool] = {}
         # The classes of values that never have anything to replace
@@ -116,7 +156,52 @@ class _ResponseSchema:
 
         An endpoint can make new classes for each request, and data in unions can lead to more and more places.
         """
-        return len(self.places) + len(self.plain_classes) > self._max_remembered
+        return len(self.places) + len(self.plain_classes) + len(self._can_hide_attributes) > self._max_remembered
+
+    def get_keys_that_stay(self, owner: type) -> frozenset[Any]:
+        """Return the keys that no place in the response hides if they are attributes of an object of the class"""
+        if owner not in self._keys_that_stay:
+            classes = {cls for cls in self._classes if issubclass(owner, _get_class_of_objects(cls))}
+            all_keys = map(self.get_declared_keys, classes | self._classes_with_extras)
+            self._keys_that_stay[owner] = frozenset.intersection(*all_keys)
+        return self._keys_that_stay[owner]
+
+    def can_hide_attributes_of(self, value: Any) -> bool:
+        """Whether the dump of the object can have keys that a place in the response hides, except for nested ones"""
+        return self.can_hide_attributes_of_class(type(value)) or (
+            self.has_places_for_extras
+            and bool(_get_extras(value))
+            and not issubclass(_describe_class(type(value)).head_model, tuple(self.models_with_extras))
+        )
+
+    def can_hide_attributes_of_class(self, cls: type) -> bool:
+        if cls not in self._can_hide_attributes:
+            description = _describe_class(cls)
+            self._can_hide_attributes[cls] = self.has_places_for_extras and (
+                dataclasses.is_dataclass(cls)
+                # It can add keys
+                or description.has_own_serializer
+                or description.overrides_dumping
+                or not description.names.keys() <= self.get_keys_that_stay(description.head_model)
+            )
+        return self._can_hide_attributes[cls]
+
+    def get_declared_keys(self, cls: type[Any]) -> frozenset[Any]:
+        """Return the keys that a model of the version, or its copy in the newest version, has fields for.
+
+        A client of an older version also gets the fields that newer versions have added to a model with extra keys.
+        """
+        if cls not in self._declared_keys:
+            keys: set[Any] = (
+                {field.name for field in dataclasses.fields(cls)} if dataclasses.is_dataclass(cls) else set()
+            )
+            models = (cls, self._get_newest_model(_get_head_model(cls))) if issubclass(cls, BaseModel) else ()
+            for model in models:
+                for name, field in model.model_fields.items():
+                    keys |= {_get_dumped_key(name, field), *(p[0] for p in _get_validation_paths(model, name, field))}
+                keys |= {field.alias or name for name, field in model.model_computed_fields.items()}
+            self._declared_keys[cls] = frozenset(keys)
+        return self._declared_keys[cls]
 
 
 class _ResponsePlace(_ValuePlace):
@@ -126,6 +211,15 @@ class _ResponsePlace(_ValuePlace):
         super().__init__(schemas, response_schema.places)
         self._response_schema = response_schema
         self._has_no_type = any(schema["type"] == "any" for schema in self._schemas)
+        self.classes = [schema["cls"] for schema in self._schemas if schema["type"] in _CLASSES_OF_FIELDS]
+        # Pydantic serializes the objects of subclasses with all of their fields then
+        self._keeps_fields_of_subclasses = any(
+            _is_serialized_as_any(schema) or schema.get("config", {}).get("polymorphic_serialization")
+            for schema in self._schemas
+        )
+        self.takes_extras = bool(self.classes) and any(
+            schema["type"] in ("any", "dict") or _get_extras_schema(schema) is not None for schema in self._schemas
+        )
 
     @override
     def _make_place(self, schemas: list[_CoreSchema]) -> _ValuePlace:
@@ -136,13 +230,31 @@ class _ResponsePlace(_ValuePlace):
         return self if self._has_no_type else super().at(key)
 
     @override
-    def get_value(self, change: Any) -> Any:
+    def get_value(self, change: _ReturnedValue) -> Any:
         if not self._has_no_type:
             return _KEPT
-        if isinstance(change, _Failure):
+        if isinstance(change.json, _Failure):
             # FastAPI fails here too, and we don't know what the serializer hides
-            raise change.error
-        return change
+            raise change.json.error
+        return change.json
+
+    @override
+    def get_item(self, key: Any, change: _ReturnedValue, owner: Union[type, None]) -> Any:
+        if change.is_attribute and owner is not None and self._hides(key, owner):
+            return _LEFT_OUT
+        return super().get_item(key, change, owner)
+
+    def _hides(self, key: Any, owner: type) -> bool:
+        """Whether FastAPI wouldn't send this attribute of the object, because no model that the object has has it"""
+        if not self.takes_extras or self._keeps_fields_of_subclasses:
+            return False
+        classes = [cls for cls in self.classes if issubclass(owner, _get_class_of_objects(cls))]
+        if not classes:
+            # E.g. `dict[str, Any]` in a union takes objects that aren't of its models
+            if self._has_no_type or any(schema["type"] == "dict" for schema in self._schemas):
+                return False
+            classes = self.classes
+        return not any(key in self._response_schema.get_declared_keys(cls) for cls in classes)
 
 
 def _find_returned_values(
@@ -170,6 +282,7 @@ class _Class(NamedTuple):
     Most objects have nothing to replace, and their classes already tell us so.
     """
 
+    head_model: type[Any]
     # The names of the fields and the computed fields by their keys in the dump
     names: dict[str, str]
     # Whether a serializer can change the JSON of the whole object
@@ -202,6 +315,7 @@ def _make_description(cls: type[Any]) -> _Class:
         names = ["root"] if schema is not None else [field.name for field in dataclasses.fields(cls)]
         has_serializers = schema is not None and _has_json_serializers(schema)
         return _Class(
+            _get_head_model(cls),
             dict(zip(names, names, strict=True)),
             has_serializers,
             frozenset(),
@@ -236,6 +350,7 @@ def _make_description(cls: type[Any]) -> _Class:
             ):
                 keys_with_serializers.add(key)
     return _Class(
+        _get_head_model(cls),
         names,
         _has_own_json_serializer(schema),
         frozenset(keys_with_serializers),
@@ -284,6 +399,8 @@ class _Collector:
         self._response_schema = response_schema
         self._exclude_settings = exclude_settings
         self._classes_to_skip = response_schema.classes_to_skip
+        self._collects_attributes = response_schema.has_places_for_extras
+        self._models_with_extras = tuple(response_schema.models_with_extras)
         # Whether serializers can change the JSON of the objects and containers, by their ids
         self._has_other_json: dict[int, bool] = {}
         self._comparer = _Comparer()
@@ -304,7 +421,7 @@ class _Collector:
                 node.add_node(key, self._compare_items(content, dump, json_items, {}))
 
     def _add_change(
-        self, node: _Node, key: Any, dump: Any, json: Any, json_format: dict[str, Any]
+        self, node: _Node, key: Any, dump: Any, json: Any, json_format: dict[str, Any], *, is_attribute: bool = False
     ) -> Union[dict[Any, Any], None]:
         """Compare the value in the dump with its JSON, if we have it.
 
@@ -318,8 +435,14 @@ class _Collector:
             json_items is None
             and (json is _LEFT_OUT or isinstance(json, _Failure) or not _is_json_of(dump, json, json_format))
         ):
-            node.changes[key] = json
-        return json_items if json is not _UNKNOWN and _is_container(dump) else None
+            node.changes[key] = _ReturnedValue(json, is_attribute)
+        elif is_attribute:
+            node.changes[key] = _ATTRIBUTE
+        if not _is_container(dump):
+            return None
+        if self._collects_attributes and json_items is None:
+            return _PartialJson()
+        return json_items if self._collects_attributes or json is not _UNKNOWN else None
 
     def _compare_items(self, value: Any, dump: Any, json_items: dict[Any, Any], json_format: dict[str, Any]) -> _Node:
         while isinstance(value, RootModel):
@@ -327,14 +450,25 @@ class _Collector:
         node = _Node()
         # The keys of the values that we have to look at
         keys: Any = dump if isinstance(dump, dict) else range(len(dump))
+        # Only objects have attributes, and only response models with extra keys hide them
+        attributes: Any = ()
         # The values that the ones in the dump are made of, if we need them
         get_values: Callable[[], dict[Any, Any]] = dict
         if isinstance(dump, dict) and _is_model_or_dataclass(value):
             get_values = functools.partial(_get_values_by_key, value)
             description = _describe_class(type(value))
             json_format = description.json_format
+            node.owner = description.head_model
+            extras: Any = _get_extras(value)
+            if self._response_schema.can_hide_attributes_of(value):
+                attributes = dump.keys() - self._response_schema.get_keys_that_stay(node.owner)
+                # The object can also be of a response model that takes its extra keys
+                if extras and issubclass(node.owner, self._models_with_extras):
+                    attributes -= extras.keys()
             if type(json_items) is _PartialJson:
-                keys = json_items.keys()
+                keys = json_items.keys() | attributes
+                if self._collects_attributes:
+                    keys |= (description.keys_of_objects | extras.keys()) & dump.keys()
         elif type(value) is type(dump) and len(value) == len(dump):
             get_values = functools.partial(dict, _iter_items(value))
         elif type(json_items) is _PartialJson:
@@ -344,6 +478,7 @@ class _Collector:
         for key in keys:
             item = dump[key]
             json = json_items.get(key, default)
+            is_attribute = key in attributes
             item_value = _UNKNOWN
             if type(item) not in _SCALAR_TYPES:
                 values = get_values() if values is None else values
@@ -353,13 +488,13 @@ class _Collector:
                 is_same = json is _UNKNOWN or (
                     type(item) is type(json) and type(item) in _TYPES_IN_JSON and item == json
                 )
-            if not is_same:
-                nested_items = self._add_change(node, key, item, json, json_format)
+            if is_attribute or not is_same:
+                nested_items = self._add_change(node, key, item, json, json_format, is_attribute=is_attribute)
                 if nested_items is not None:
                     node.add_node(key, self._compare_items(item_value, item, nested_items, json_format))
         if isinstance(dump, dict) and type(json_items) is not _PartialJson:
             for key in json_items.keys() - dump.keys():
-                node.changes[key] = json_items[key]
+                node.changes[key] = _ReturnedValue(json_items[key], is_attribute=False)
         return node
 
     def _is_plain(self, value: Any) -> bool:
@@ -367,7 +502,13 @@ class _Collector:
         cls = type(value)
         is_plain = self._is_plain_class(cls)
         extras = value.__pydantic_extra__ if is_plain else None
-        return is_plain and (not extras or all(type(item) in _SCALAR_TYPES for item in extras.values()))
+        return is_plain and (
+            not extras
+            or (
+                (not self._collects_attributes or issubclass(_describe_class(cls).head_model, self._models_with_extras))
+                and all(type(item) in _SCALAR_TYPES for item in extras.values())
+            )
+        )
 
     def _is_plain_class(self, cls: type[Any]) -> bool:
         plain_classes = self._response_schema.plain_classes
@@ -384,6 +525,7 @@ class _Collector:
             or description.overrides_dumping
             or description.keys_with_serializers
             or description.keys_of_objects
+            or (self._collects_attributes and self._response_schema.can_hide_attributes_of_class(cls))
         )
 
     def _can_have_other_json(self, value: Any) -> bool:
@@ -489,6 +631,13 @@ def _get_names(description: _Class, keys: Iterable[str]) -> set[str]:
 
 def _get_extras(value: Any) -> dict[str, Any]:
     return getattr(value, "__pydantic_extra__", None) or {}
+
+
+def _get_class_of_objects(cls: type[Any]) -> type[Any]:
+    """Return the class whose objects pydantic takes for the model of a version, with their extra keys"""
+    head_model = _get_head_model(cls)
+    # E.g. it also takes a `Page[Admin]` for `Page[User]`
+    return getattr(head_model, "__pydantic_generic_metadata__", {}).get("origin") or head_model
 
 
 def _is_model_or_dataclass(value: Any) -> bool:
@@ -665,4 +814,4 @@ def _is_json_of(value: Any, json: Any, json_format: dict[str, Any]) -> bool:
 
 
 # For the responses that have no type
-_RESPONSE_SCHEMA_OF_ANYTHING = _ResponseSchema(_ANY_SCHEMA)
+_RESPONSE_SCHEMA_OF_ANYTHING = _ResponseSchema(_ANY_SCHEMA, lambda model: model)

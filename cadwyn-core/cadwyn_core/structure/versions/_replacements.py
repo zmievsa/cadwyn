@@ -116,6 +116,13 @@ class _ValuePlace:
         """Return a place for the values that one of the schemas validates"""
         raise NotImplementedError
 
+    def get_item(self, key: Any, change: Any, owner: Union[type, None]) -> Any:
+        """Return what to put at the key, or what else to do with the value there
+
+        `owner` is the class of the object that the migrations have got as this dict.
+        """
+        return self.at(key).get_value(change)
+
     def get_value(self, change: Any) -> Any:
         """Return what to put at this place, or what else to do with the value there"""
         raise NotImplementedError
@@ -124,14 +131,16 @@ class _ValuePlace:
 class _Node:
     """What to do with the items of a dict or list in a body"""
 
-    __slots__ = ("changes", "nodes")
+    __slots__ = ("changes", "nodes", "owner")
 
-    def __init__(self) -> None:
+    def __init__(self, owner: Union[type, None] = None) -> None:
         super().__init__()
         # The replacements by the keys of the items. The places of the body know what they mean.
         self.changes: dict[Any, Any] = {}
         # The dicts and lists with replacements anywhere in them
         self.nodes: dict[Any, _Node] = {}
+        # The class of the object that the migrations get as this dict
+        self.owner = owner
 
     def add_node(self, key: Any, node: "_Node") -> None:
         if node.changes or node.nodes:
@@ -233,7 +242,7 @@ class _Replacements:
             if new_item is not value[key]:
                 new_items[key] = new_item
         for key, change in node.changes.items():
-            new_item = place.at(key).get_value(change)
+            new_item = place.get_item(key, change, node.owner)
             if new_item is not _KEPT:
                 new_items[key] = new_item
         return _copy_with_items(value, new_items) if new_items else value
@@ -263,7 +272,7 @@ class _Replacements:
                 and key in record.values
                 and self._is_left(item, record.values[key])
             ):
-                new_item = place.at(key).get_value(changes[key])
+                new_item = place.get_item(key, changes[key], record.node.owner)
             if new_item is _KEPT and id(item) in self._owners:
                 new_item = self._get_value_of_moved(item, place.at(key))
             if new_item is _KEPT and is_container:
@@ -275,7 +284,7 @@ class _Replacements:
         if record is not None and isinstance(value, dict) and record.values.keys() <= value.keys():
             for key, change in changes.items():
                 if key not in record.values and key not in value:
-                    new_item = place.at(key).get_value(change)
+                    new_item = place.get_item(key, change, record.node.owner)
                     if new_item is not _KEPT:
                         new_items[key] = new_item
         return _copy_with_items(value, new_items) if new_items else value
@@ -340,6 +349,9 @@ class _RootPlace:
 
     def at(self, _key: Any) -> _ValuePlace:
         return self._place
+
+    def get_item(self, _key: Any, change: Any, _owner: Union[type, None]) -> Any:
+        return self._place.get_value(change)
 
 
 def _is_container(value: Any) -> bool:

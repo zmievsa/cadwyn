@@ -217,7 +217,7 @@ In order to solve this issue, Cadwyn uses a concept of **internal representation
 
 So all your requests get migrated to HEAD, which is the internal representation of latest, rather than the latest itself. Its data is very similar to that of latest. The same applies to your responses: instead of responding with and migrating from the latest version of your data, you use its **internal representation** which is pretty similar to the actual latest schemas.
 
-For responses, returning the internal representation is simple: return your database model or a dictionary with everything you need for all your versions. In the user address example, it is recommended to continue storing the list of addresses in the database and include a single address in a response. The latest schemas will strip it while previous schemas will be able to use it.
+For responses, returning the internal representation is simple: return your database model or a dictionary with everything you need for all your versions. In the user address example, it is recommended to continue storing the list of addresses in the database and include a single address in a response. The latest schemas will strip it while previous schemas will be able to use it. If a schema has `extra="allow"`, Cadwyn leaves out the additional fields of a returned model where the schema of the client's version doesn't have them, like FastAPI does. Dictionaries keep all of their keys then.
 
 ```python
 {! ./docs_src/concepts/version_changes/block009.py [ln:18-] !}

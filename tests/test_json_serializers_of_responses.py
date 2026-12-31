@@ -781,7 +781,7 @@ def test__response_with_json_serializers__one_item_has_many_keys_and_many_items_
     }
 
 
-@pytest.mark.parametrize("response_model", [None])
+@pytest.mark.parametrize("response_model", [None, list[Extendable]])
 def test__response__endpoint_makes_new_classes_for_each_request__they_should_not_stay_in_memory(
     response_model: Any, create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
