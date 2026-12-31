@@ -289,7 +289,7 @@ Whenever a request reaches Cadwyn, it is first validated against the requested v
 
 This means that a dependency executed during request validation **will be executed twice**. For example, consider a dependency that checks whether a user exists in the database. This dependency will be executed twice. This is not an issue if the dependency is idempotent, but it becomes one if it is not.
 
-To avoid this, you can use the `cadwyn.current_dependency_solver` dependency which tells you whether your dependency is called before or after the request is migrated. If you want your dependency to run at the very beginning of handling the request, execute it only when `current_dependency_solver` equals `"fastapi"`. If you want to run it after Cadwyn has migrated the request to the HEAD version, ensure that `current_dependency_solver` is set to `"cadwyn"`. 
+To avoid this, you can use the `cadwyn.current_dependency_solver` dependency which tells you whether your dependency is called before or after the request is migrated. If you want your dependency to run at the very beginning of handling the request, execute it only when `current_dependency_solver` equals `"fastapi"`. If you want to run it after Cadwyn has migrated the request to the HEAD version, ensure that `current_dependency_solver` is set to `"cadwyn"`.
 
 ```python
 {! ./docs_src/concepts/version_changes/block014.py !}
