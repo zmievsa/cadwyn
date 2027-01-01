@@ -2052,7 +2052,7 @@
 
 <span class="n">app</span><span class="o">.</span><span class="n">generate_and_include_versioned_routers</span><span class="p">(</span><span class="n">router</span><span class="p">)</span>
 </code></pre></div>
-<p>Return the edited dict or a replacement dict. Any other return value, including <code>None</code>, raises a <code>TypeError</code> naming the callback; exceptions raised by the callback propagate. Each request gets a freshly generated dict, and Cadwyn does not cache customized schemas. Omitting the callback or passing <code>None</code> preserves the existing output.</p>
+<p>Return the edited dict or a replacement dict. Any other return value, including <code>None</code>, raises a <code>TypeError</code> naming the callback; exceptions raised by the callback propagate. Cadwyn calls the callback for each request with a new copy of the generated dict, and does not cache customized schemas. Omitting the callback or passing <code>None</code> preserves the existing output.</p>
 <h2 id="custom-docs-static-assets">Custom docs static assets<a class="headerlink" href="#custom-docs-static-assets" title="Permanent link">&para;</a></h2>
 <p>By default, Swagger UI and ReDoc load JavaScript and CSS from CDNs. You can override these URLs to serve assets locally:</p>
 <div class="highlight"><pre><span></span><code><span class="n">app</span> <span class="o">=</span> <span class="n">Cadwyn</span><span class="p">(</span>
