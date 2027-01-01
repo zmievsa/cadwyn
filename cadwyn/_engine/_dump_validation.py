@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import functools
 import warnings
+from collections.abc import Set as AbstractSet
 from typing import Any, Union
 
 from fastapi._compat import ModelField
@@ -66,10 +67,20 @@ class FieldsOfDumps:
             self._fields[key] = field_of_dump, validation, field, source
         return self._fields[key][:2]
 
-    def get_json_encoding(self, route: APIRoute, head_dependant: Dependant, *, embed_body_fields: bool) -> JsonEncoding:
+    def get_json_encoding(
+        self,
+        route: APIRoute,
+        head_dependant: Dependant,
+        *,
+        embed_body_fields: bool,
+        # See `_has_other_body_readers`
+        readers_of_client_json: AbstractSet[int] = frozenset(),
+    ) -> JsonEncoding:
         """Return whether Cadwyn encodes the `Json[...]` values of the dump for the head, which decodes them itself"""
         return get_json_encoding(
-            functools.partial(_can_encode_json_values, route, head_dependant, embed_body_fields),
+            functools.partial(
+                _can_encode_json_values, route, head_dependant, embed_body_fields, readers_of_client_json
+            ),
             [field._type_adapter.core_schema for field in (*head_dependant.body_params, *route.dependant.body_params)],
             decodes_once=self._decode_json_fields_once,
         )
@@ -129,7 +140,11 @@ class FieldsOfDumps:
 
 
 def _can_encode_json_values(
-    route: APIRoute, head_dependant: Dependant, embed_body_fields: bool, decodes_once: bool
+    route: APIRoute,
+    head_dependant: Dependant,
+    embed_body_fields: bool,
+    readers_of_client_json: AbstractSet[int],
+    decodes_once: bool,
 ) -> bool:
     plans = _get_route_json_values_plan(
         head_dependant,
@@ -142,9 +157,12 @@ def _can_encode_json_values(
     return (
         plans is not None
         and plans.encodes_strings_of_models
-        and all(
-            _has_same_type(field, head_dependant.body_params[0])
-            for dependant in iter_dependants(head_dependant)
-            for field in dependant.body_params
+        and (
+            decodes_once
+            or all(
+                id(field.field_info) in readers_of_client_json or _has_same_type(field, head_dependant.body_params[0])
+                for dependant in iter_dependants(head_dependant)
+                for field in dependant.body_params
+            )
         )
     )

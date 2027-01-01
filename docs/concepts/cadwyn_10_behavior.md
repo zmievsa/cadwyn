@@ -173,25 +173,29 @@ async def create_order(order: Order) -> int:
     ...
 ```
 
-Your migrations have a single `request.body`, and the HEAD endpoint and dependencies all read what is in it after the migrations. If the endpoint declares the body, its own model decides what that is, as in Cadwyn 9. So nothing that a dependency declares can change what your endpoint gets: clients can't use a dependency to set a field that their version hides, or to get around a validator of their version.
+Your migrations have a single `request.body`, and the HEAD endpoint and dependencies all read what is in it after the migrations. If the endpoint declares the body, its own model decides what that is, as in Cadwyn 9. So if the route has a single JSON body, clients can't use the model of a dependency to set a field that their version hides, or to get around a validator of their version.
 
-But then `check_coupon` loses the coupon as soon as a migration runs for the route, or a version changes its model. With `run_dependencies_only_once`, the app refuses to start in this case. Declare the larger model in the endpoint too:
+But then `check_coupon` loses the coupon as soon as a migration runs for the route, or a version changes its model. With `run_dependencies_only_once`, the app refuses to start in this case. Declare the larger model in the endpoint too, and in the [migrations by schema](./version_changes.md#data-migrations) of the smaller one, which wouldn't run for this route otherwise:
 
 ```python
 @router.post("/orders", dependencies=[Depends(check_coupon)])
 async def create_order(order: OrderWithCoupon) -> int:
     ...
+
+
+class RenameCountToQuantity(VersionChange):
+    ...
+
+    @convert_request_to_next_version_for(Order, OrderWithCoupon)
+    def rename_count(request: RequestInfo):
+        request.body["quantity"] = request.body.pop("count")
 ```
 
-A dependency that declares a smaller model than the endpoint, or the same one, has no such problem. If a dependency declares a `dict`, it doesn't get the keys that the endpoint's model doesn't have, if migrations run for the route.
+A dependency can also declare only the fields that it needs, such as `class OrderOwner(BaseModel): owner_id: str`. It loses nothing if the endpoint's model has these fields with the same names and types. If a dependency declares a `dict`, it doesn't get the keys that the endpoint's model doesn't have, if migrations run for the route.
 
 Cadwyn compares the names that the fields have in the JSON, also in nested models, in lists and dicts of models, and in root models. The models don't have to inherit from each other. If it can't tell whether a dependency loses something, it only [warns](#warnings-about-lost-fields).
 
-With `migrate_bodies_of_dependencies_by_schema`, the app also refuses to start if:
-
-* a migration by schema would run for a model of a dependency that has more fields than the endpoint's one
-* a version change has different migrations by schema for two of the models
-* only dependencies declare the body, as different models, and a migration by schema would run for one of them
+With `migrate_bodies_of_dependencies_by_schema`, only the migrations by schema of the endpoint's model run if it has one. If only dependencies declare the body, as different models, the app refuses to start if a migration by schema would run for one of them.
 
 ### Warnings about lost fields
 
@@ -199,6 +203,8 @@ Cadwyn warns at startup if a parameter can lose fields that the client has sent,
 
 * `run_dependencies_only_once` is off, and a dependency declares a field that the endpoint's model doesn't have, like `check_coupon` above. The dependency loses it in its second run. Declare its model in the endpoint too.
 * A dependency can get another value than the client has sent for its field: the value of another one of its `AliasChoices`, the value of another field, or, in a list or dict, the default of the endpoint's model. Declare the body as the same type everywhere.
+* The version has another name for a field that a dependency reads, or doesn't have it, and the endpoint's model has it. The dependency only gets it if a migration sets it. Ignore the warning if one does.
+* A dependency reads a field as another type that can reject the value of the endpoint's model with a 500, e.g. as `str` instead of `UUID`. Declare the same type for the field.
 * Cadwyn can't tell whether one type has everything that the others read. That's the case for unions of different models, for a `dict`, a dataclass, or usually a `TypedDict` next to a model, for a dependency's model with `extra="allow"`, and for fields with `AliasChoices`, `AliasPath`, a separate `serialization_alias`, or `exclude=True`. Declare the body as the same type everywhere.
 * A model has a field that Cadwyn can't pass on. See below.
 
@@ -247,6 +253,7 @@ With `decode_json_fields_once=True`, your endpoints also get the same values as 
 * in lists and dicts of models, such as `list[Event]`, also if the value is a string
 * if a migration runs and the value is `null`, an empty string, or a string of one character, such as `"5"`
 * if a migration moves a string to another `Json[...]` field of the same type, e.g. because the version has another name for the field
+* if a dependency reads the same body as another type, such as a `dict`. In this field, it then gets a JSON string, like the client has sent
 * together with `pass_on_fields_with_aliases`, in models with [different keys](#fields-with-different-keys), also if one field is read from the key that another one is dumped to
 
 `migrate_request()` has the same argument.
@@ -268,7 +275,7 @@ Some routes can't work with the new behavior, so the app refuses to start and na
 * The endpoint is a generator that streams its response, and a version changes it. Cadwyn can't migrate streams. Return a `StreamingResponse` instead.
 * A dependency declares `current_dependency_solver`, and `run_dependencies_only_once` is on.
 * A migration by schema would run because of `migrate_bodies_of_dependencies_by_schema`, but the same version change also migrates the route by path.
-* The endpoint and its dependencies declare [several models for the same body](#several-models-for-the-same-body), and a dependency would lose fields, or two of the models have different migrations in the same version change.
+* The endpoint and its dependencies declare [several models for the same body](#several-models-for-the-same-body), and a dependency would lose fields, or only dependencies declare them and a migration by schema would run.
 
 Cadwyn 10 will also refuse to start if a route uses a [type that isn't versioned](./schema_generation.md#types-that-arent-versioned) with a model that a version changes. Cadwyn 9 only warns about it, with any settings.
 

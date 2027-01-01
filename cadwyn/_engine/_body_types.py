@@ -9,11 +9,13 @@ import collections
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from decimal import Decimal
 from enum import Enum, auto
+from itertools import permutations, starmap
 from types import NoneType
 from typing import Any, Literal, NamedTuple, TypeAlias, Union, get_args, get_origin
 
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, EmailStr, RootModel
 from typing_extensions import get_type_hints, is_typeddict
 from typing_inspection.introspection import AnnotationSource, inspect_annotation
 from typing_inspection.typing_objects import is_newtype
@@ -69,6 +71,22 @@ def keeps_everything_of(source: object, reader: object) -> Union[bool, None]:
     return _compare(source, reader, None, frozenset())
 
 
+def _takes_values_of(reader: Any, source: Any) -> bool:
+    """Whether the scalar type takes what Pydantic has made of a JSON value for the other one, e.g. a `UUID`"""
+    is_literal = get_origin(reader) is Literal
+    if get_origin(source) is Literal or source is EmailStr:
+        return True
+    if lenient_issubclass(source, Enum):
+        return not is_literal or issubclass(source, (str, int))
+    if lenient_issubclass(source, (int, float, Decimal)):
+        takes_strings = lenient_issubclass(reader, (str, bytes)) or any(
+            isinstance(arg, str) for arg in get_args(reader)
+        )
+        return not takes_strings
+    # E.g. a `datetime` and a `date`, or URLs
+    return issubclass(source, (str, bytes)) or any(starmap(lenient_issubclass, permutations((source, reader))))
+
+
 def has_models(type_: object) -> bool:
     """Whether the type is a model or has models as its arguments, e.g. `list[Order]`"""
     type_ = _resolve(type_)
@@ -87,6 +105,8 @@ def _compare(
         return None
     if _get_head_type(source) == _get_head_type(reader) or (source, reader, reads_objects) in compared:
         return True
+    if is_scalar(source) and is_scalar(reader):
+        return _takes_values_of(reader, source) or None
     if source is Any or is_scalar(source) or is_scalar(reader):
         return True
     if reader is _Unknown:

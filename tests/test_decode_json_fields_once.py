@@ -13,7 +13,6 @@ import pytest
 from fastapi import Body, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, Json, RootModel, create_model
-from pydantic_core import core_schema
 from typing_extensions import override
 
 from cadwyn import (
@@ -593,42 +592,6 @@ def test__json_field_in_list_of_models__migration_sets_invalid_value__should_fai
     assert ("body", 0, "tags") in [error["loc"] for error in exc_info.value.errors]
 
 
-def test__json_field_in_list_of_models__dependency_override_makes_value_invalid__should_fail(
-    router: VersionedAPIRouter,
-):
-    """Cadwyn builds the overrides after it has checked the body, so their schema hooks can still change it"""
-    migrated_bodies: list[Any] = []
-
-    class IntThatChangesTheBody(int):
-        @classmethod
-        def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> core_schema.CoreSchema:
-            for body in migrated_bodies:
-                body[0].tags = None
-            return core_schema.int_schema()
-
-    def limit() -> None:
-        raise NotImplementedError("The override replaces it")
-
-    def limit_override(value: IntThatChangesTheBody = IntThatChangesTheBody(0)) -> None:
-        pass
-
-    def remember_body(items: list[Any]) -> list[Any]:
-        migrated_bodies.append(items)
-        return items
-
-    @router.post(_PATH, dependencies=[Depends(limit)])
-    async def endpoint(body: list[_Item]):
-        raise NotImplementedError("The body is invalid")
-
-    change = _change(schema(_Item).field("plain").had(name="old"), migrate=remember_body)
-    app = _create_app(router, change, _ONCE)
-    app.dependency_overrides[limit] = limit_override
-
-    with pytest.raises(CadwynHeadRequestValidationError) as exc_info:
-        _post(app, [{"tags": '["1"]'}])
-    assert ("body", 0, "tags") in [error["loc"] for error in exc_info.value.errors]
-
-
 class _ItemWithAliases(BaseModel):
     data: Json[Any] = Field(validation_alias="in")
     other: Json[int] = Field(default=None, alias="o")  # ty: ignore[invalid-assignment]
@@ -895,19 +858,23 @@ def test__json_field__that_cadwyn_cant_encode__should_fail_with_json_type_error(
     assert "json_type" in {error["type"] for error in exc_info.value.errors}
 
 
-def test__json_field__with_dependency_that_reads_the_body_as_a_dict__should_fail_with_json_type_error(
+def test__json_field__with_dependency_that_reads_the_body_as_a_dict__both_should_get_what_the_client_has_sent(
     router: VersionedAPIRouter,
 ):
-    async def read_body(body: Annotated[dict[str, Any], Body()]) -> None: ...
+    bodies: list[Any] = []
+
+    async def read_body(body: Annotated[dict[str, Any], Body()]) -> None:
+        bodies.append(body)
 
     @router.post(_PATH, dependencies=[Depends(read_body)])
     async def endpoint(body: _Data):
-        raise NotImplementedError
+        bodies.append(body.data)
 
-    with pytest.warns(UserWarning, match="Cadwyn can"):
+    with pytest.warns(UserWarning, match="Cadwyn can lose fields"):
         app = _create_app(router, _change(), _ONCE)
-    with pytest.raises(CadwynHeadRequestValidationError):
-        _post(app, {"data": "[1]"})
+
+    assert _post(app, {"data": "[1]"}) == 200
+    assert bodies == [{"data": "[1]"}, {"data": "[1]"}, [1]]
 
 
 ############

@@ -86,8 +86,15 @@ class BodyReader(NamedTuple):
     def keeps_everything_of(self, other: "BodyReader") -> Union[bool, None]:
         """Whether the data of this param has everything that the other one reads, or None if we can't tell"""
         # The version can have other names of fields than an outer param, which has the types of the head
-        fields = (self.head_field, other.head_field) if other.is_outer else (self.field, other.field)
-        return keeps_everything_of(*(field.field_info.annotation for field in fields))
+        source, reader = (self.head_field, other.head_field) if other.is_outer else (self.field, other.field)
+        answer = keeps_everything_of(source.field_info.annotation, reader.field_info.annotation)
+        if answer is False and (
+            keeps_everything_of(self.head_field.field_info.annotation, other.head_field.field_info.annotation)
+            is not False
+        ):
+            # Migrations can make the field of what the version has instead, e.g. under its old name
+            return None
+        return answer
 
 
 class ValidBody(NamedTuple):
@@ -187,10 +194,19 @@ def get_body_schemas_of_dependencies(
             _add_outer_dependencies(route.dependant, outer_dependencies), head_route.dependant, alias
         )
         if not _is_embedded(readers):
+            readers = _get_readers_with_migrations(readers)
             has_own_readers = bool(_get_body_readers(route.dependant, head_route.dependant))
             for reader in readers:
                 (schemas if has_own_readers else schemas_of_app).update(reader.target.keys, reader.target.union_members)
     return schemas, schemas_of_app
+
+
+def _get_readers_with_migrations(readers: list[BodyReader]) -> list[BodyReader]:
+    """Return the params whose migrations by schema run: only the endpoint's one if it declares the body as a model.
+
+    If it declares it e.g. as a `dict`, only the dependencies tell which model it is.
+    """
+    return [reader for reader in readers if reader.is_of_endpoint and reader.has_models] or readers
 
 
 class _Match(NamedTuple):
@@ -255,12 +271,24 @@ class LostFields(NamedTuple):
         readers = list(filter(is_affected, self.readers))
         return LostFields(self.source, readers) if readers else None
 
+    def validate(self) -> None:
+        """Fail if dependencies that only run once would certainly lose fields"""
+        if self.is_certain:
+            lost_by = [reader for reader in self.readers if self.source.keeps_everything_of(reader) is False]
+            source, others = _describe_types([self.source]), _describe_types(lost_by)
+            raise CadwynStructureError(
+                f"its dependencies declare the same body as {others}, which has fields that {source} of the endpoint "
+                "doesn't have. The endpoint's type decides what request converters and dependencies get, so they would "
+                f"lose these fields. Declare a type that has all of them in the endpoint too, e.g. {others}. If "
+                f"request converters by schema migrate {source}, pass this type to them too."
+            )
+
     def describe(self, route: str) -> str:
-        verb = "loses" if self.is_certain else "can lose"
+        verb, or_fails = ("loses", "") if self.is_certain else ("can lose", ", and can reject the values with a 500")
         return (
             f"Cadwyn {verb} fields of the request body of {route} without an error. Its params declare the body as "
             f"{_describe_types([self.source])} and as {_describe_types(self.readers)}, but the latter only get what "
-            f"{_describe_types([self.source])} keeps of it. Declare the body as the same type in all of them."
+            f"{_describe_types([self.source])} keeps of it{or_fails}. Declare the body as the same type in all of them."
         )
 
 
@@ -402,7 +430,7 @@ class BodyTargets:
     def _add_target(self, version_change: "type[VersionChange]", readers: list[BodyReader]) -> None:
         matches = [
             match
-            for reader in readers
+            for reader in _get_readers_with_migrations(readers)
             if (self._migrates_bodies_of_dependencies or reader.is_of_endpoint)
             and (match := _find_match(reader, version_change)) is not None
         ]
@@ -441,19 +469,6 @@ class BodyTargets:
                 f"its dependencies declare the same body as {_describe_types(self._readers)}. Request converters by "
                 "schema get the data of one of them, so the others could lose fields or get other values. Declare the "
                 "body as the same model in all of them, or in the endpoint."
-            )
-
-    def validate_lost_fields(self, lost_fields: LostFields, *, runs_dependencies_only_once: bool) -> None:
-        """Fail if dependencies lose fields that they or their converters by schema can't do without"""
-        matched_readers = {id(reader.field) for reader in self._matched_readers.values()}
-        if lost_fields.is_certain and (
-            runs_dependencies_only_once or any(id(reader.field) in matched_readers for reader in lost_fields.readers)
-        ):
-            source, others = _describe_types([lost_fields.source]), _describe_types(lost_fields.readers)
-            raise CadwynStructureError(
-                f"its dependencies declare the same body as {others}, which has fields that {source} of the endpoint "
-                "doesn't have. The endpoint's type decides what request converters and dependencies get, so they would "
-                f"lose these fields. Declare the body as {others} in the endpoint too."
             )
 
     async def of_request(self, request: Request, route: APIRoute, body: Union[ValidBody, None]) -> "_TargetsOfRequest":

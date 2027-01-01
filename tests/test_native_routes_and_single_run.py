@@ -16,8 +16,10 @@ import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Callable, Coroutine, Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NewType, NotRequired, Optional, Self, Union, cast, get_args
+from uuid import UUID
 
 import httpx
 import pydantic
@@ -52,6 +54,7 @@ from pydantic import (
     AliasPath,
     BaseModel,
     ConfigDict,
+    EmailStr,
     Field,
     GetCoreSchemaHandler,
     Json,
@@ -3404,11 +3407,9 @@ def test__bodies_of_dependencies__with_several_changes__should_only_validate_the
     assert events == ["validator"] * 3
 
 
-@pytest.mark.parametrize(
-    ("is_other_one_of_endpoint", "has_other_converter"), [(False, False), (False, True), (True, False)]
-)
+@pytest.mark.parametrize("has_other_converter", [False, True])
 def test__bodies_of_dependencies__with_different_models_for_the_same_body__should_raise_error(
-    router: VersionedAPIRouter, *, is_other_one_of_endpoint: bool, has_other_converter: bool
+    router: VersionedAPIRouter, *, has_other_converter: bool
 ):
     async def get_refund(order: _Refund):
         raise NotImplementedError
@@ -3417,30 +3418,17 @@ def test__bodies_of_dependencies__with_different_models_for_the_same_body__shoul
     def convert_refund(request: RequestInfo):
         raise NotImplementedError
 
-    if is_other_one_of_endpoint:
+    @router.post(_PATH, dependencies=[Depends(_get_order), Depends(get_refund)])
+    async def post():
+        raise NotImplementedError
 
-        @router.post(_PATH, dependencies=[Depends(_get_order)])
-        async def post(order: _Refund):
-            raise NotImplementedError
-
-        change = _rename_amount(_Order)
-        error = "as _Order, which has fields that _Refund of the endpoint doesn't have"
-    else:
-
-        @router.post(_PATH, dependencies=[Depends(_get_order), Depends(get_refund)])
-        async def post():
-            raise NotImplementedError
-
-        change = _rename_amount(_Order, **({"refund": convert_refund} if has_other_converter else {}))
-        error = (
-            "as _Order and as _Refund, and MyVersionChange has different request converters by schema"
-            if has_other_converter
-            else "as _Order and as _Refund. Request converters by schema get the data of one of them"
-        )
-
-    # The newest version, which has no converters, only warns about the fields that the dependency loses
-    warning = pytest.warns(UserWarning, match=_LOSES) if is_other_one_of_endpoint else _no_warnings()
-    with warning, pytest.raises(CadwynStructureError, match=f"declare the same body {error}"):
+    change = _rename_amount(_Order, **({"refund": convert_refund} if has_other_converter else {}))
+    error = (
+        "as _Order and as _Refund, and MyVersionChange has different request converters by schema"
+        if has_other_converter
+        else "as _Order and as _Refund. Request converters by schema get the data of one of them"
+    )
+    with pytest.raises(CadwynStructureError, match=f"declare the same body {error}"):
         _create_clients(_create_app(router, change, {_BY_SCHEMA: True}))
 
 
@@ -3833,7 +3821,7 @@ def test__body_with_several_models__with_one_that_has_all_fields__endpoint_shoul
         for client in _create_clients(app):
             assert client.post(_PATH, json=body).json() == [body, narrow_body]
     elif "run_dependencies_only_once" in flags:
-        with pytest.raises(CadwynStructureError, match=r"they would lose these fields\. Declare the body as .* too\."):
+        with pytest.raises(CadwynStructureError, match=r"lose these fields\. Declare a type that has all of them"):
             _create_clients(app)
     else:
         with pytest.warns(UserWarning, match="Cadwyn loses fields"):
@@ -3982,6 +3970,20 @@ class _OrderTypedDictWithGeneratedAlias(TypedDict):
 
 
 _OrderNewType = NewType("_OrderNewType", _Order)
+
+
+class _StringEnum(StrEnum):
+    A = "a"
+
+
+class _PlainEnum(Enum):
+    A = "a"
+
+
+def _create_model_of_value(type_: Any) -> type[BaseModel]:
+    return create_model("_Value", value=(type_, ...))
+
+
 _LOSES, _CAN_LOSE = "Cadwyn loses fields", "Cadwyn can lose fields"
 
 
@@ -4021,6 +4023,86 @@ def test__keeps_everything_of__recursive_union__should_distinguish_reading_dumps
         pytest.param(Union[_Order, _Refund], Union[_Refund, _Order], _DETAILED, None, id="same union"),
         pytest.param(Union[_Order, _DetailedOrder], _DetailedOrder, _DETAILED, _CAN_LOSE, id="union"),
         pytest.param(_Order, Union[_Order, _Refund], _DETAILED, _CAN_LOSE, id="union in dependency"),
+        pytest.param(
+            _create_model_of_value(UUID),
+            _create_model_of_value(str),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            _CAN_LOSE,
+            id="uuid as string",
+        ),
+        pytest.param(
+            _create_model_of_value(UUID | None),
+            _create_model_of_value(str | None),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            _CAN_LOSE,
+            id="optional uuid as string",
+        ),
+        pytest.param(
+            _create_model_of_value(str),
+            _create_model_of_value(UUID),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            None,
+            id="string as uuid",
+        ),
+        pytest.param(_create_model_of_value(int), _create_model_of_value(float), {"value": 5}, None, id="int as float"),
+        pytest.param(
+            _create_model_of_value(int), _create_model_of_value(str), {"value": "5"}, _CAN_LOSE, id="int as string"
+        ),
+        pytest.param(
+            _create_model_of_value(int),
+            _create_model_of_value(Literal["5"]),
+            {"value": "5"},
+            _CAN_LOSE,
+            id="int as literal string",
+        ),
+        pytest.param(
+            _create_model_of_value(int), _create_model_of_value(Literal[5]), {"value": 5}, None, id="int as literal"
+        ),
+        pytest.param(
+            _create_model_of_value(EmailStr),
+            _create_model_of_value(str),
+            {"value": "a@example.com"},
+            None,
+            id="email as string",
+        ),
+        pytest.param(
+            _create_model_of_value(_StringEnum),
+            _create_model_of_value(Literal["a"]),
+            {"value": "a"},
+            None,
+            id="string enum as literal",
+        ),
+        pytest.param(
+            _create_model_of_value(_PlainEnum),
+            _create_model_of_value(Literal["a"]),
+            {"value": "a"},
+            _CAN_LOSE,
+            id="enum as literal",
+        ),
+        pytest.param(
+            _create_model_of_value(_PlainEnum), _create_model_of_value(str), {"value": "a"}, None, id="enum as string"
+        ),
+        pytest.param(
+            _create_model_of_value(Literal["a"]),
+            _create_model_of_value(_PlainEnum),
+            {"value": "a"},
+            None,
+            id="literal as enum",
+        ),
+        pytest.param(
+            _create_model_of_value(datetime),
+            _create_model_of_value(date),
+            {"value": "2027-01-01T00:00:00"},
+            None,
+            id="datetime as date",
+        ),
+        pytest.param(
+            _create_model_of_value(date),
+            _create_model_of_value(datetime),
+            {"value": "2027-01-01"},
+            None,
+            id="date as datetime",
+        ),
         pytest.param(_StrictOrder, _DetailedOrder, {"amount": 5}, None, id="strict model"),
         pytest.param(_StrictOrder, dict[str, Any], {"amount": 5}, None, id="strict model and dict"),
         pytest.param(_Order, _OpenOrder, _DETAILED, _CAN_LOSE, id="open model"),
@@ -5098,7 +5180,7 @@ def test__body_with_several_models__with_nullable_one_of_endpoint__should_be_mig
 
 
 @settings_that_keep_fields
-def test__body_with_several_models__with_converters_for_two_of_them__should_raise_error_if_both_would_run(
+def test__body_with_several_models__with_converters_for_two_of_them__should_only_run_the_one_of_the_endpoint(
     router: VersionedAPIRouter, flags: _Flags
 ):
     _add_route_with_two_readers(router, _DetailedOrder, _Order)
@@ -5116,13 +5198,55 @@ def test__body_with_several_models__with_converters_for_two_of_them__should_rais
         request.body["amount"] += 1
 
     app = _create_app(router, version_change(order=convert_order, detailed=convert_detailed_order), flags)
-    if flags.get(_BY_SCHEMA):
-        with pytest.raises(CadwynStructureError, match="has different request converters by schema for them"):
-            _create_clients(app)
-        return
     old, _ = _create_clients(app)
 
     assert old.post(_PATH, json=_DETAILED).json() == [{"amount": 6, "detail": "d"}, {"amount": 6}]
+
+
+@settings_that_keep_fields
+def test__body_with_several_models__with_converter_for_the_one_of_the_dependency__should_not_change_endpoint(
+    router: VersionedAPIRouter, flags: _Flags
+):
+    _add_route_with_two_readers(router, _DetailedOrder, _Order)
+
+    @router.post("/other")
+    async def post_order(body: _Order) -> Any:
+        return body
+
+    @convert_request_to_next_version_for(_Order)
+    def convert_order(request: RequestInfo):
+        request.body["amount"] += 1
+
+    old, _ = _create_clients(_create_app(router, version_change(order=convert_order), flags))
+
+    assert old.post(_PATH, json=_DETAILED).json() == [_DETAILED, {"amount": 5}]
+    assert old.post("/other", json={"amount": 5}).json()["amount"] == 6
+
+
+class _OrderAmount(BaseModel):
+    """What only some dependencies need. It isn't a base class of the model, so versions don't change it"""
+
+    amount: int | None = None
+
+
+@settings_that_keep_fields
+def test__body_with_several_models__version_renames_field_that_dependency_reads__app_should_start_with_a_warning(
+    router: VersionedAPIRouter, flags: _Flags
+):
+    amounts: list[Any] = []
+
+    async def check_amount(body: _OrderAmount):
+        amounts.append(body.amount)
+
+    @router.post(_PATH, dependencies=[Depends(check_amount)])
+    async def post(body: _Order) -> Any:
+        return body.amount
+
+    with pytest.warns(UserWarning, match=_CAN_LOSE):
+        old, _ = _create_clients(_create_app(router, _rename_amount(_Order), flags))
+
+    assert old.post(_PATH, json={"qty": 5}).json() == 5
+    assert amounts[-1] == 5
 
 
 @pytest.mark.parametrize(

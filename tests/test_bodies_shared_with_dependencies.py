@@ -1,5 +1,6 @@
 """What the endpoint gets must only depend on its own version's model, whoever else reads the same body"""
 
+import json
 from datetime import date
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -12,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    Json,
     PlainSerializer,
     SecretStr,
     create_model,
@@ -412,3 +414,38 @@ def test__dependency_has_serializers_that_the_endpoint_does_not_have__both_shoul
     response = client.post("/payments", json={"pin": 5, "password": "hunter2"})
 
     assert response.json() == [{"pin": 5, "password": "hunter2"}, [5, "hunter2"]]
+
+
+class Event(BaseModel):
+    kind: str
+    data: Json[Any]
+
+
+class EventKind(BaseModel):
+    kind: str
+
+
+@with_all_settings
+@pytest.mark.parametrize("type_of_dependency", [EventKind, dict[str, Any]])
+@ignores_lost_fields
+@ignores_app_dependencies
+def test__json_field__app_dependency_reads_another_type__endpoint_should_get_what_the_client_has_sent(
+    settings: dict[str, Any], type_of_dependency: Any
+):
+    router = VersionedAPIRouter()
+
+    async def audit(event: type_of_dependency) -> None:
+        pass
+
+    @router.post("/events")
+    async def receive(event: Event) -> Any:
+        return [event.data]
+
+    @convert_request_to_next_version_for(Event)
+    def migrate(request: RequestInfo) -> None:
+        request.body["kind"] += "!"
+
+    client = create_client(router, settings, migrate=migrate, dependencies=[Depends(audit)])
+
+    for data in ("123", {"a": 1}):
+        assert client.post("/events", json={"kind": "a", "data": json.dumps(data)}).json() == [data]

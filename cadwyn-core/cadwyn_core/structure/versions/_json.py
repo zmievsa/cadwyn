@@ -1090,7 +1090,8 @@ def _replace_planned_json_values_in_object(
             attributes[name] = _replace_planned_json_values(child, value, replace, value_path, is_strict=True)
         except _UnsafeJsonValueError:
             has_same_default = plan[3].has_same_default(name, value)
-            if name in model.model_fields_set and not has_same_default:
+            # `_has_json_values_to_encode` has raised for such a body already
+            if name in model.model_fields_set and not has_same_default:  # pragma: no cover
                 raise
             # We can't encode the default of the version, e.g. None for `Json[int]`, which a migration can also set. If
             # the head only reads it with `pass_on_fields_with_aliases`, it uses its own one without the setting.

@@ -2,8 +2,9 @@ import dataclasses
 import functools
 import json
 from collections.abc import (
-    Callable,  # noqa: TC003 # Needed by runtime annotation introspection.
+    Callable,  # Needed by runtime annotation introspection.
 )
+from collections.abc import Set as AbstractSet
 from contextlib import AsyncExitStack
 from typing import (
     TYPE_CHECKING,
@@ -159,6 +160,7 @@ async def _migrate_request(
     bodies_of_request: Union[_BodiesOfRequest, None],
     finds_dumped_keys: bool,
     decode_json_fields_once: bool,
+    readers_of_client_json: AbstractSet[int],
     replacements: "_Replacements",
 ) -> dict[str, Any]:
     # Migrations can put new uploads into the form or the form model, which FastAPI doesn't know about
@@ -238,6 +240,7 @@ async def _migrate_request(
             embed_body_fields=embed_body_fields,
             finds_dumped_keys=finds_dumped_keys,
             decode_json_fields_once=decode_json_fields_once,
+            readers_of_client_json=readers_of_client_json,
         )
         body_for_solving = _rescue_body(head_dependant.body_params[0], body_for_solving)
         form_model_lookup = await _get_form_model_lookup(
@@ -274,6 +277,7 @@ async def _migrate_request(
             embed_body_fields=embed_body_fields,
             finds_dumped_keys=finds_dumped_keys,
             decode_json_fields_once=decode_json_fields_once,
+            readers_of_client_json=readers_of_client_json,
         )
 
     # Remember this: if len(body_params) == 1, then route.body_schema == route.dependant.body_params[0]
@@ -366,6 +370,8 @@ async def _convert_endpoint_kwargs_to_version(
     decode_json_fields_once: bool = False,
     # The route with all params that read what the client has sent, if `route` doesn't have them (see above)
     route_of_client: Union[APIRoute, None] = None,
+    # The ids of the infos of the params that don't keep us from encoding `Json[...]` fields, whatever their type is
+    readers_of_client_json: AbstractSet[int] = frozenset(),
 ) -> dict[str, Any]:
     request: FastapiRequest = kwargs[request_param_name]
     if request_param_name == _CADWYN_REQUEST_PARAM_NAME:
@@ -488,6 +494,7 @@ async def _convert_endpoint_kwargs_to_version(
         bodies_of_request=bodies_of_request,
         finds_dumped_keys=finds_dumped_keys,
         decode_json_fields_once=decode_json_fields_once,
+        readers_of_client_json=readers_of_client_json,
         replacements=replacements,
     )
     # Because we re-added it into our kwargs when we did solve_dependencies
@@ -571,13 +578,15 @@ async def _encode_json_values(
     embed_body_fields: bool,
     finds_dumped_keys: bool,
     decode_json_fields_once: bool,
+    readers_of_client_json: AbstractSet[int],
 ) -> Any:
     """Return a copy of the migrated body with the parsed values of the head's `Json[...]` fields encoded as JSON.
 
     We dump bodies in Python mode, so `Json[...]` fields get their parsed values, which they reject because they only
     accept strings and bytes, or decode once more if they are strings. Request migrations see these parsed values,
     so we encode them only for the head. We only encode the values that we can find for sure: anything else stays as
-    it is and fails as before.
+    it is and fails as before. With `decode_json_fields_once`, all other params that read the body get JSON there too,
+    like the client has sent it.
     """
     plans = _get_route_json_values_plan(
         head_dependant,
@@ -590,6 +599,12 @@ async def _encode_json_values(
     # the default might not have the types that the request's version validates them into
     if plans is not None and not await _fastapi_got_no_body(request, route, embed_body_fields=embed_body_fields):
         body = _encode_planned_json_values(
-            plans, body, client_json_strings, functools.partial(_has_other_body_readers, head_dependant, head_route)
+            plans,
+            body,
+            client_json_strings,
+            lambda: (
+                not decode_json_fields_once
+                and _has_other_body_readers(head_dependant, head_route, readers_of_client_json)
+            ),
         )
     return client_json_strings.unmark(body)

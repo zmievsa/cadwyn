@@ -44,6 +44,7 @@ from ._dependants import (
     get_parameterless_dependants,
     is_body_embedded,
     is_versioned,
+    iter_dependants,
     merge_head_dependant,
     override_dependencies,
     unwrap_versioned_callable,
@@ -264,10 +265,8 @@ class RouteEngine:
                 lost_fields = lost_fields.only_of(
                     lambda reader: self.comparison.is_param_different(reader.field.field_info.annotation)
                 )
-        if lost_fields is not None:
-            targets.validate_lost_fields(
-                lost_fields, runs_dependencies_only_once=self.settings.run_dependencies_only_once
-            )
+        if lost_fields is not None and self.settings.run_dependencies_only_once:
+            lost_fields.validate()
         engine = copy.copy(self)
         engine._lost_fields = lost_fields
         engine.body_reader = targets.body_reader
@@ -549,13 +548,24 @@ class RouteEngine:
             # FastAPI has made one field of all bodies
             body_field_alias = route_with_body.dependant.body_params[0].name
         head_dependant_with_client_body = head_dependant
+        # Without the settings, the outer dependencies only get the client's body, so they don't keep us from encoding
+        # the endpoint's `Json[...]` fields
+        readers_of_client_json = frozenset(
+            id(field.field_info)
+            for outer_dependency in self._get_outer_dependencies(route.dependant)
+            for dependant in (outer_dependency, *iter_dependants(outer_dependency))
+            for field in dependant.body_params
+        )
         source = None if reader is None else reader.head_field
         if reader is None and is_body_dumped(self._dependant, route, alias):
             source = next(iter(self.head_route.dependant.body_params), None)
         json_encoding = JsonEncoding()
         if source is not None:
             json_encoding = self._fields_of_dumps.get_json_encoding(
-                route_with_body, head_dependant_with_body, embed_body_fields=route._embed_body_fields and alias is None
+                route_with_body,
+                head_dependant_with_body,
+                embed_body_fields=route._embed_body_fields and alias is None,
+                readers_of_client_json=readers_of_client_json,
             )
             self._fields_of_dumps.warn_about_lost_fields(
                 self.head_route,
@@ -622,6 +632,7 @@ class RouteEngine:
                 finds_dumped_keys=finds_dumped_keys,
                 decode_json_fields_once=self.settings.decode_json_fields_once,
                 route_of_client=route_of_client,
+                readers_of_client_json=readers_of_client_json,
             )
 
         return convert
