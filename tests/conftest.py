@@ -36,6 +36,23 @@ from cadwyn_core.structure.versions import HeadVersion
 CURRENT_DIR = Path(__file__).parent
 Undefined = object()
 
+# The settings of `Cadwyn()` and `generate_versioned_routers()` that give the behavior of Cadwyn 9 and of Cadwyn 10
+CADWYN_9_BEHAVIOR: dict[str, Any] = {}
+CADWYN_10_BEHAVIOR: dict[str, Any] = {
+    "serve_unchanged_routes_natively": True,
+    "run_dependencies_only_once": True,
+    "migrate_bodies_of_dependencies_by_schema": True,
+    "run_background_tasks_of_latest_version_dependencies": True,
+    "pass_on_fields_with_aliases": True,
+    "decode_json_fields_once": True,
+}
+# Tests that use `behavior_settings`, directly or through the app fixtures, run with the behavior of Cadwyn 9. This is
+# for the ones that describe what must be true with both behaviors.
+in_both_behaviors = pytest.mark.parametrize(
+    "behavior_settings",
+    [pytest.param(CADWYN_9_BEHAVIOR, id="cadwyn_9"), pytest.param(CADWYN_10_BEHAVIOR, id="cadwyn_10")],
+)
+
 
 # The models whose copies are being generated on this thread, with what reference discovery found in them
 _copying_state = threading.local()
@@ -283,8 +300,15 @@ class CreateRuntimeSchemas:
         return generate_versioned_models(VersionBundle(*versions(*version_changes)))
 
 
+@pytest.fixture
+def behavior_settings() -> dict[str, Any]:
+    """Return the arguments of `Cadwyn()` that choose the behavior"""
+    return CADWYN_9_BEHAVIOR
+
+
 @fixture_class(name="create_versioned_app")
 class CreateVersionedApp:
+    behavior_settings: dict[str, Any]
     api_version_var: ContextVar[Union[str, None]]
     router: VersionedAPIRouter
 
@@ -300,7 +324,8 @@ class CreateVersionedApp:
                 HeadVersion(*head_version_changes),
                 *versions(*version_changes),
                 api_version_var=self.api_version_var,
-            )
+            ),
+            **self.behavior_settings,
         )
         app.generate_and_include_versioned_routers(router)
         app._cadwyn_initialize()

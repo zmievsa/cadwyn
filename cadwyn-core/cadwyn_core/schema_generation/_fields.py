@@ -4,6 +4,7 @@ import functools
 import inspect
 import itertools
 import reprlib
+import warnings
 from collections.abc import Callable
 from typing import (
     TYPE_CHECKING,
@@ -383,6 +384,17 @@ def _change_field(
                 f'You tried to change the name of field "{alter_schema_instruction.name}" '
                 f'from "{model.name}" in "{version_change_name}" '
                 "but it already has that name.",
+            )
+        # The class variables and the computed fields of the model, and the fields that it inherits aren't in here
+        if alter_schema_instruction.new_name in model.fields:
+            warnings.warn(
+                f'"{version_change_name}" renames the field "{alter_schema_instruction.name}" of "{model.name}" to '
+                f'"{alter_schema_instruction.new_name}", but "{model.name}" already has a field '
+                f'"{alter_schema_instruction.new_name}", which gets lost. Rename or delete '
+                f'"{alter_schema_instruction.new_name}" first in the same version change, before you rename '
+                f'"{alter_schema_instruction.name}". Cadwyn 10 will raise an error instead.',
+                FutureWarning,
+                stacklevel=1,
             )
         model.fields[alter_schema_instruction.new_name] = model.fields.pop(alter_schema_instruction.name)
         model.annotations[alter_schema_instruction.new_name] = model.annotations.pop(

@@ -12,13 +12,13 @@ import types
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
-from typing import Annotated, Any, ClassVar, Generic, Optional, TypeVar, Union
+from typing import Annotated, Any, ClassVar, Generic, Literal, Optional, TypeVar, Union
 
 import pytest
 from fastapi import Body, Depends
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, ValidationError, create_model
-from typing_extensions import TypeAliasType, override
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, ValidationError, computed_field, create_model
+from typing_extensions import TypeAliasType, TypedDict, override
 from typing_extensions import TypeVar as ExtensionsTypeVar
 
 from cadwyn import (
@@ -915,6 +915,49 @@ def test__generate_versioned_models__typevar_bound_keeps_recursive_generic_args_
     for _ in range(2):
         with pytest.raises(SchemaGenerationError, match=r"type parameter BoundT.*latest.*Node"):
             generator[Payload]
+
+
+@pytest.mark.parametrize("name", ["data", "metadata", "default", "default_factory", "expected", "type"])
+@pytest.mark.parametrize("kind", ["model", "typed_dict", "tagged_union"])
+def test__generate_versioned_models__bound_uses_latest_model_under_name_of_core_schema_key__should_raise(
+    create_runtime_schemas: CreateRuntimeSchemas,
+    kind: str,
+    name: str,
+):
+    """The names of fields and the tags of unions are keys in pydantic's core schemas, next to pydantic's own keys"""
+
+    class Item(BaseModel):
+        name: str
+
+    class Other(BaseModel):
+        kind: Literal["other"]
+
+    page_types: dict[str, Any] = {
+        "model": create_model("Page", **{name: (Item, ...)}),  # ty: ignore[no-matching-overload] # Dynamic name
+        "typed_dict": TypedDict("Page", {name: Item}),  # ty: ignore[invalid-argument-type] # Dynamic name
+        "tagged_union": Annotated[
+            Union[create_model("Page", kind=(Literal[name], ...), item=(Item, ...)), Other],  # ty: ignore[invalid-type-form]
+            Field(discriminator="kind"),
+        ],
+    }
+
+    class Shelf(BaseModel):
+        first: Optional[Item] = None
+
+        @computed_field
+        @property
+        def page(self) -> page_types[kind]:  # ty: ignore[invalid-type-form]
+            raise NotImplementedError
+
+    ShelfT = TypeVar("ShelfT", bound=Shelf)
+
+    class Box(BaseModel, Generic[ShelfT]):
+        shelf: ShelfT
+
+    generator = create_runtime_schemas(version_change(schema(Item).field("name").had(name="title")))["2000-01-01"]
+
+    with pytest.raises(SchemaGenerationError, match=r"type parameter ShelfT.*latest .*Item"):
+        generator[Box]
 
 
 def test__generate_versioned_models__bare_generic_overriding_parametrization__should_not_parametrize_it(

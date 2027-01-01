@@ -18,7 +18,7 @@ from typing import (
 from uuid import UUID
 
 from pydantic import AliasChoices, AliasPath, BaseModel, RootModel
-from pydantic.fields import FieldInfo
+from pydantic.fields import ComputedFieldInfo, FieldInfo
 from pydantic_core import (
     PydanticCustomError,
 )
@@ -28,6 +28,7 @@ _CoreSchema: TypeAlias = dict[str, Any]
 _Path: TypeAlias = tuple[Union[str, int], ...]
 # Most values are of these types, so we don't look any further to be faster
 _SCALAR_TYPES = frozenset((str, int, float, bool, bytes, type(None), datetime, date, time, timedelta, UUID, Decimal))
+_TYPES_WITH_FIELDS = frozenset(("model", "dataclass", "typed-dict"))
 _UNION_SCHEMA_TYPES = frozenset(("union", "tagged-union"))
 # All keys of core schemas that have other schemas, or lists or dicts of them. Everything else is data that can look
 # like a schema, e.g. defaults, literal values, metadata, or the context of an error.
@@ -55,10 +56,27 @@ def _get_schema_shape(schema: dict[str, Any]) -> object:
     return None
 
 
-def _has_core_schema_of_types(schema: dict[str, Any], types: frozenset[str]) -> bool:
+def _is_core_schema(node: dict[Any, Any]) -> bool:
+    """Whether a dict in a core schema is a schema, and not e.g. a dict of fields, which can have any names.
+
+    The type of a schema is a string, while a field with the name "type" has a schema there.
+    """
+    return isinstance(node.get("type"), str)
+
+
+def _has_core_schema_of_types(
+    schema: dict[str, Any],
+    types: frozenset[str],
+    *,
+    allows_every_field_name: bool = False,
+    skips_fields_named_type: bool = False,
+) -> bool:
     """Whether the core schema, its definitions, or the ones it refers to have a schema of one of the types.
 
-    It's found without recursion.
+    It's found without recursion. Unless it `allows_every_field_name`, it takes the fields with the names "type",
+    "default", "expected", and "metadata" for keys of schemas: it fails for the first one and skips the others. Cadwyn
+    only decodes the `Json[...]` fields next to them once with `decode_json_fields_once`, because that changes requests
+    that pass today. If it `skips_fields_named_type`, it skips the first one too.
     """
     stack: list[Any] = [schema]
     seen: set[int] = set()
@@ -68,6 +86,12 @@ def _has_core_schema_of_types(schema: dict[str, Any], types: frozenset[str]) -> 
             seen.add(id(node))
             if not isinstance(node, dict):
                 stack.extend(node)
+            elif allows_every_field_name and not _is_core_schema(node):
+                stack.extend(node.values())
+            elif skips_fields_named_type and not _is_core_schema(node):
+                stack.extend(
+                    value for key, value in node.items() if key not in ("type", "default", "expected", "metadata")
+                )
             elif node.get("type") in types:
                 return True
             elif node.get("type") == "definition-ref" and node.get("schema_ref") in _CORE_SCHEMA_DEFINITIONS:
@@ -128,6 +152,10 @@ def _get_unchanging_model_core_schema(model: type[BaseModel]) -> Union[dict[str,
 def _get_dumped_key(name: str, field: FieldInfo) -> str:
     # An empty alias is an alias too
     return name if field.serialization_alias is None else field.serialization_alias
+
+
+def _get_dumped_key_of_computed_field(name: str, field: ComputedFieldInfo) -> str:
+    return name if field.alias is None else field.alias
 
 
 # Reading a core schema of an unexpected shape fails with one of these. We leave such models and fields as on main.
@@ -528,7 +556,8 @@ def _get_validation_settings(model: type[BaseModel]) -> tuple[bool, bool, str]:
 def _is_validate_by_alias_ignored(model: type[BaseModel]) -> bool:
     """Whether the model sets `validate_by_alias=False`, but pydantic ignores it because of `populate_by_name`.
 
-    Cadwyn used to treat the settings of such models as unknown. We still do where that didn't make requests fail, so
+    Cadwyn used to treat the settings of such models as unknown. Without `pass_on_fields_with_aliases`, and for
+    `Json[...]` values also without `decode_json_fields_once`, we still do where that didn't make requests fail, so
     that endpoints don't get other values than before.
     """
     return model.model_config.get("validate_by_alias") is False and _get_validation_settings(model)[0]

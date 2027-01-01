@@ -1,4 +1,5 @@
 import functools
+import itertools
 from collections.abc import (
     Callable,  # Needed by runtime annotation introspection.
     Iterator,
@@ -11,6 +12,10 @@ from typing import (
 )
 
 from pydantic import BaseModel  # noqa: TC002 # Needed by runtime annotation introspection.
+from pydantic.plugin._schema_validator import (
+    PluggableSchemaValidator,  # noqa: TC002 # Needed by runtime annotation introspection.
+)
+from pydantic_core import SchemaValidator  # noqa: TC002 # Needed by runtime annotation introspection.
 
 from cadwyn_core._utils import is_enum_looked_up_by_value
 from cadwyn_core.exceptions import (
@@ -29,6 +34,8 @@ from ._migrations import _migrate_response
 
 if TYPE_CHECKING:
     from fastapi.routing import APIRoute
+
+    from cadwyn_core._dump_validation import JsonEncoding
 else:
     from cadwyn_core._stand_ins import APIRoute  # noqa: TC001 # For runtime annotation introspection
 
@@ -62,6 +69,10 @@ class VersionBundle:
             version_change: version.value for version in self.versions for version_change in version.changes
         }
         self._version_values_set: set[str] = set()
+        # The validators with which `migrate_request()` validates the dumps of models
+        self._validators_of_dumps: dict[
+            tuple[type[BaseModel], bool, JsonEncoding], Union[SchemaValidator, PluggableSchemaValidator]
+        ] = {}
         version_changes: set[type[VersionChange]] = set()
         for version in self.versions:
             if version.value not in self._version_values_set:
@@ -135,6 +146,19 @@ class VersionBundle:
         the members of their copies.
         """
         return any(not is_enum_looked_up_by_value(enum) for enum in self.versioned_enums.values())
+
+    def _is_version_applied(self, version: VersionType, api_version: VersionType) -> bool:
+        """Whether a request with this api_version gets the behavior that the version of the bundle has introduced"""
+        if api_version in self._version_values_set:
+            return self.version_values.index(version) >= self.version_values.index(api_version)
+        # E.g. a middleware can run before Cadwyn picks the closest older version. Only if the versions are sorted, as
+        # dates are, a comparison can tell where a version that the bundle doesn't have belongs among them
+        if any(newer < older for newer, older in itertools.pairwise(self.version_values)):
+            raise CadwynError(
+                f"Version '{api_version}' is not in the {VersionBundle.__name__}, and Cadwyn can't tell which versions "
+                "are older than it, because the versions in the bundle are not sorted as strings."
+            )
+        return version <= api_version
 
     def _get_closest_lesser_version(self, version: VersionType):
         for defined_version in self.version_values:

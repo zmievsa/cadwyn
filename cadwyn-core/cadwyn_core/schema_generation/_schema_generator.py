@@ -44,6 +44,7 @@ from ._annotation_evaluation import (
 from ._annotation_transformer import (
     _AnnotationTransformer,
     _GenerationAnalysis,
+    _get_models_of_dependency,
     _get_models_validated_by_fields,
     _ModelReferences,
     _ReferencedModelCollector,
@@ -422,8 +423,14 @@ class SchemaGenerator:
         """
         if not self._instructions_that_differ_from_head:
             return False
+        return self.validates_models_that_differ_from_head(_get_models_of_dependency(dependency))
+
+    def param_differs_from_head(self, annotation: Any) -> bool:
+        """Whether this version validates the type of a param differently, like dependency_differs_from_head"""
+        if not self._instructions_that_differ_from_head:
+            return False
         collector = _ReferencedModelCollector(expands_type_aliases=True)
-        collector.annotation_transformer.record_dependency(dependency)
+        collector.annotation_transformer.change_version_of_annotation(annotation)
         return self.validates_models_that_differ_from_head(collector.models | collector.arg_models)
 
     def validates_models_that_differ_from_head(
@@ -449,6 +456,40 @@ class SchemaGenerator:
                     return True
                 models_to_visit.extend(_get_models_validated_by_fields(model))
         return False
+
+    def response_could_differ_from_head(self, annotation: Any) -> bool:
+        """Whether this version's copy of a response model could validate or serialize anything differently.
+
+        An endpoint can return objects of the subclasses of the models too, and pydantic also uses models that no field
+        names (e.g. the return types of computed fields). So unlike dependency_differs_from_head, we say yes whenever
+        the model could reach anything that differs, or whenever we can't tell.
+        """
+        if annotation is None or not self._instructions_that_differ_from_head:
+            return False
+        collector = _ReferencedModelCollector(expands_type_aliases=True)
+        collector.annotation_transformer.change_version_of_annotation(annotation)
+        questions = [
+            _VersioningQuestion(model, includes_subclasses=True) for model in collector.models | collector.arg_models
+        ]
+        # The answers use references that other threads can be finding right now
+        with self._lock:
+            visited_questions: set[_VersioningQuestion] = set()
+            while questions:
+                question = questions.pop()
+                if question in visited_questions:
+                    continue
+                visited_questions.add(question)
+                dependent_questions, are_all_known = self._get_dependent_questions(question)
+                if not are_all_known or (
+                    not question.includes_subclasses
+                    and (
+                        question.model in self._instructions_that_differ_from_head
+                        or not self._get_references(question.model).is_complete
+                    )
+                ):
+                    return True
+                questions.extend(dependent_questions)
+            return False
 
     def _base_differs_from_head(self, model: type[BaseModel], base_index: int) -> bool:
         instructions = self._instructions_that_differ_from_head.get(model.__mro__[base_index])
@@ -854,12 +895,11 @@ class SchemaGenerator:
         """Raise if the copy validates, serializes, or defaults to head models that it should not use.
 
         Cadwyn only versions what it can see, so the copies would silently keep the head models wherever pydantic
-        finds them on its own, e.g. in the return types of computed fields and serializers, in quoted names within
-        other annotations (`list["Model"]`), or in generics whose args stay the head models. We look at what
-        pydantic has actually built so we do not have to know every such place. We do not look into the schemas of
-        skipped_classes, which are checked on their own. We check the defaults of the fields whose schemas use
-        the classes for which is_checked_field_model is true, and the default values of all other fields for the
-        head models for which is_latest_cycle_model (is_latest_model by default) is true.
+        finds them on its own, e.g. in the return types of computed fields and serializers, or in generics whose args
+        stay the head models. We look at what pydantic has actually built so we do not have to know every such place.
+        We do not look into the schemas of skipped_classes, which are checked on their own. We check the defaults of
+        the fields whose schemas use the classes for which is_checked_field_model is true, and the default values of
+        all other fields for the head models for which is_latest_cycle_model (is_latest_model by default) is true.
         """
         if not model_copy.__pydantic_complete__:
             # E.g. defer_build=True. We only check the copies in the versions that copy cycles, where main failed
@@ -880,9 +920,8 @@ class SchemaGenerator:
             raise SchemaGenerationError(
                 f"Cadwyn cannot generate the versioned copy of {model_copy.__qualname__} because it would use the "
                 f"latest {_get_cycle_name(latest_models)}, which need versioning, where pydantic resolves them on its "
-                "own: e.g. in the return types of computed fields or serializers, in names quoted within other "
-                'annotations (`list["Model"]`, which you can write as `"list[Model]"` instead), or in the type args '
-                "of generics that keep the latest models."
+                "own: e.g. in the return types of computed fields or serializers, or in the type args of generics that "
+                "keep the latest models."
             )
         self._check_defaults(model_copy, core_schema, is_checked_field_model, is_latest_cycle_model or is_latest_model)
 

@@ -35,6 +35,7 @@ from cadwyn_core._utils import (
     Sentinel,
     lenient_issubclass,
 )
+from cadwyn_core.exceptions import SchemaGenerationError
 from cadwyn_core.structure.schemas import (
     FieldDidntExistInstruction,
     FieldDidntHaveInstruction,
@@ -58,6 +59,7 @@ from ._annotation_evaluation import (
     _get_rebuilt_model_fields,
     _has_undefined_names_in_lazy_annotations,
     _rebuild_model,
+    _rename_quoted_name,
 )
 from ._annotation_transformer import (
     _ModelReferences,
@@ -396,8 +398,9 @@ class _PydanticModelWrapper(Generic[_T_PYDANTIC_MODEL]):
             parent = _get_parent_that_renamed_field(self.cls, name, field, schemas)
             if parent is not None:
                 renamed_fields[name] = field
-                # The annotation that the model would inherit
-                renamed_field_annotations[name] = schemas[parent].annotations[name]
+                # The annotation that the model would inherit. The parent can refer to itself by its quoted name,
+                # which only pydantic's copy of the parent resolves
+                renamed_field_annotations[name] = _eval_forward_refs(schemas[parent].annotations[name], parent)
         fields = renamed_fields | self.fields
         field_attributes = {name: field.get_field_attributes(self.cls) for name, field in fields.items()}
         annotations = renamed_field_annotations | self.annotations
@@ -416,7 +419,23 @@ class _PydanticModelWrapper(Generic[_T_PYDANTIC_MODEL]):
                         ),
                         functools.partial(_delete_metadata_attribute, attr_name=other_attr_name),
                     )
+        if self.name != self.cls.__name__:
+            annotations = {name: self._follow_own_rename(annotation) for name, annotation in annotations.items()}
         return field_attributes, annotations
+
+    def _follow_own_rename(self, annotation: Any) -> Any:
+        """Quote the new name of the renamed model, as pydantic finds the copy only by it (see _resolve_quoted_names)"""
+        old_name = self.cls.__name__
+        # Any valid name shows whether the model quotes its own name
+        if _rename_quoted_name(annotation, old_name, f"_{old_name}") is annotation:
+            return annotation
+        if not self.name.isidentifier():
+            raise SchemaGenerationError(
+                f'Cadwyn cannot rename {self.cls.__qualname__} to "{self.name}", which is not a valid Python name, '
+                "because the model refers to itself by its name quoted inside another annotation. Please quote the "
+                f'whole annotation instead, e.g. `"list[{self.cls.__name__}]"`.'
+            )
+        return _rename_quoted_name(annotation, old_name, self.name)
 
     def generate_model_copy(
         self, generator: "Union[SchemaGenerator, _CycleCopier, _BareGenericCopier]"

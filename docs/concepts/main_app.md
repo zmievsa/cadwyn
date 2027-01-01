@@ -3,6 +3,8 @@
 Cadwyn's standard usage involves a single customized FastAPI app: `cadwyn.Cadwyn`. It accepts the same arguments as `fastapi.FastAPI` plus several additional keyword-only arguments. The most important ones are:
 
 * Required `versions: VersionBundle` describes [all versions](./version_changes.md#versionbundle) of your app
+* Optional `serve_unchanged_routes_natively: bool = False`, `run_dependencies_only_once: bool = False`, `migrate_bodies_of_dependencies_by_schema: bool = False`, and `pass_on_fields_with_aliases: bool = False` turn on the [Cadwyn 10 behavior](./cadwyn_10_behavior.md)
+* Optional `decode_json_fields_once: bool = False` gives your endpoints the values of [`Json[...]` fields](./cadwyn_10_behavior.md#json-fields) that clients have sent, in more request bodies
 * Optional `api_version_parameter_name: str = "x-api-version"` is the parameter that Cadwyn uses for [routing](#routing) to different API versions of your app
 
 After you have defined the main app, you can add versioned API routers to it using `Cadwyn.generate_and_include_versioned_routers(*routers)`
@@ -22,6 +24,18 @@ Header-based routing is only the default. Cadwyn can also take the version from 
 ### VersionedAPIRouter
 
 Cadwyn has its own API Router class: `cadwyn.VersionedAPIRouter`. You are free to use a regular `fastapi.APIRouter` but `cadwyn.VersionedAPIRouter` has a special decorator `only_exists_in_older_versions(route)` which allows you to define routes that have been previously deleted. First you define the route and then add this decorator to it.
+
+### Startup and shutdown
+
+Pass `lifespan`, `on_startup`, and `on_shutdown` to `Cadwyn()`. Cadwyn never runs the ones of the routers that you pass to `generate_and_include_versioned_routers()`, or of the routers that these include, and warns about them at startup. Cadwyn 10 will run them once per app, like FastAPI does for `app.include_router()`. The hooks of unversioned routers already run.
+
+### Serving a frontend
+
+`app.frontend("/", directory="dist")` serves a static frontend like in FastAPI: only if no route matches and no redirect applies. Browsers don't send the version header when they open a page, so frontends follow the rules of the routes around them:
+
+* The frontends of the app and of routers that you add with `app.include_router()` are unversioned, so they only serve requests without a version. A request with a version for an unknown path still gets a 404 instead of your `index.html`.
+* The frontends of routers that you pass to `generate_and_include_versioned_routers()` only serve requests with a version. They are the same in every version, because version changes can't change them.
+* Requests that get `api_version_default_value` can use both.
 
 ### Using fastapi-pagination
 

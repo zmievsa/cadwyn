@@ -729,10 +729,10 @@ def test__response_with_json_serializers__deep_tree_with_a_long_text__should_not
         reply = {"replies": [], "text": "b", "email": "***", "tags": []}
         expected = {**comment, "replies": [expected, reply], "tags": []}
 
-    started = time.perf_counter()
+    started = time.process_time()
     response = client.post("/comments", json=comment)
     # This takes milliseconds, so it only fails if we look at the same data at every level
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
     assert response.json() == {**expected, **({"likes": 1} if migrates else {})}
 
 
@@ -766,10 +766,10 @@ def test__response_with_json_serializers__one_item_has_many_keys_and_many_items_
     rows: list[Any] = [wide_row, *({} for _ in range(3000))]
     numbered_rows: list[Any] = [wide_row, *({"key0": -index} for index in range(1, 3000))]
 
-    started = time.perf_counter()
+    started = time.process_time()
     response = client.post("/tables", json={"rows": rows, "reversed_rows": numbered_rows})
     # This takes milliseconds, so it only fails if we look at every key in every row
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
     expected_rows, expected_numbered_rows = rows, numbered_rows[::-1]
     if migrates:
         first_row = {**wide_row, "is_first": True}

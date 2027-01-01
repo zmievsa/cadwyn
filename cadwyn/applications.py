@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import fastapi
 from fastapi import APIRouter, FastAPI, HTTPException, routing
-from fastapi.datastructures import Default
+from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.openapi.docs import (
     get_redoc_html,
     get_swagger_ui_html,
@@ -23,7 +23,7 @@ from fastapi.openapi.docs import (
 from fastapi.openapi.utils import get_openapi
 from fastapi.params import Dependency, Depends
 from fastapi.responses import HTMLResponse
-from fastapi.routing import _EffectiveRouteContext, _iter_routes_with_context
+from fastapi.routing import APIRoute, _EffectiveRouteContext, _iter_routes_with_context
 from fastapi.templating import Jinja2Templates
 from fastapi.utils import generate_unique_id
 from starlette.middleware import Middleware
@@ -33,6 +33,8 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import Lifespan, Receive, Scope, Send
 from typing_extensions import override
 
+from cadwyn._engine._router_hooks import find_hooks
+from cadwyn._engine._routes import EngineSettings, RouteHandlerFactory, postpone_handlers
 from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_VAR
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.middleware import (
@@ -41,7 +43,12 @@ from cadwyn.middleware import (
     VersionPickingMiddleware,
     _generate_api_version_dependency,
 )
-from cadwyn.route_generation import _restore_endpoint_of_limited_route, copy_route, generate_versioned_routers
+from cadwyn.route_generation import (
+    _generate_versioned_routers,
+    _refresh_route_app,
+    _restore_endpoint_of_limited_route,
+    copy_route,
+)
 from cadwyn.routing import _RootCadwynAPIRouter
 from cadwyn.structure.versions._uploads import _UPLOADS_TO_CLOSE_SCOPE_KEY, _UploadsToClose
 from cadwyn_core.structure import VersionBundle
@@ -151,6 +158,11 @@ class Cadwyn(FastAPI):
         api_version_description: Optional[str] = None,
         versioning_middleware_class: type[VersionPickingMiddleware] = VersionPickingMiddleware,
         run_background_tasks_of_latest_version_dependencies: bool = False,
+        serve_unchanged_routes_natively: bool = False,
+        run_dependencies_only_once: bool = False,
+        migrate_bodies_of_dependencies_by_schema: bool = False,
+        pass_on_fields_with_aliases: bool = False,
+        decode_json_fields_once: bool = False,
         openapi_customizer: Union[Callable[[dict[str, Any], Union[str, None]], dict[str, Any]], None] = None,
         debug: bool = False,
         title: str = "FastAPI",
@@ -161,7 +173,7 @@ class Cadwyn(FastAPI):
         openapi_tags: Union[list[dict[str, Any]], None] = None,
         servers: Union[list[dict[str, Union[str, Any]]], None] = None,
         dependencies: Union[Sequence[Dependency], None] = None,
-        default_response_class: type[Response] = JSONResponse,
+        default_response_class: type[Response] = Default(JSONResponse),  # noqa: B008
         redirect_slashes: bool = True,
         routes: Union[list[BaseRoute], None] = None,
         docs_url: Union[str, None] = "/docs",
@@ -229,6 +241,11 @@ class Cadwyn(FastAPI):
         self.versions = versions
         self.openapi_customizer = openapi_customizer
         self.run_background_tasks_of_latest_version_dependencies = run_background_tasks_of_latest_version_dependencies
+        self.serve_unchanged_routes_natively = serve_unchanged_routes_natively
+        self.run_dependencies_only_once = run_dependencies_only_once
+        self.migrate_bodies_of_dependencies_by_schema = migrate_bodies_of_dependencies_by_schema
+        self.pass_on_fields_with_aliases = pass_on_fields_with_aliases
+        self.decode_json_fields_once = decode_json_fields_once
         self._cadwyn_initialized = False
         self._initialization_lock = threading.Lock()
 
@@ -258,6 +275,11 @@ class Cadwyn(FastAPI):
                 "This is not currently supported by Cadwyn. "
                 "Please, open an issue on our github if you'd like to have it."
             )
+
+        if isinstance(default_response_class, DefaultPlaceholder) and not serve_unchanged_routes_natively:
+            # Cadwyn has always chosen a response class for all routes, while FastAPI streams generators as JSON lines
+            # and lets Pydantic encode responses only if nobody has chosen one
+            default_response_class = JSONResponse
 
         super().__init__(
             debug=debug,
@@ -362,6 +384,7 @@ class Cadwyn(FastAPI):
             api_version_location=api_version_location,
             api_version_default_value=api_version_default_value,
         )
+        self.router.versioned_frontends_router.include_router(self._latest_version_router)
         unversioned_router = APIRouter(**self._kwargs_to_router)
         self._add_utility_endpoints(unversioned_router)
         self._add_default_versioned_routers()
@@ -412,17 +435,28 @@ class Cadwyn(FastAPI):
             CURRENT_DEPENDENCY_SOLVER_VAR.set(solver_of_context)
 
     def _cadwyn_initialize(self) -> None:
+        self._warn_about_hooks_of_versioned_routers()
         try:
-            generated_routers = generate_versioned_routers(
-                self._latest_version_router,
-                webhooks=self.webhooks,
-                versions=self.versions,
-                api_version_parameter_name=self.api_version_parameter_name,
-                api_version_location=self._api_version_location,
-                run_background_tasks_of_latest_version_dependencies=(
-                    self.run_background_tasks_of_latest_version_dependencies
-                ),
-            )
+            # `_add_versioned_routers` copies the routes, and the copies get handlers
+            with postpone_handlers():
+                generated_routers = _generate_versioned_routers(
+                    self._latest_version_router,
+                    webhooks=self.webhooks,
+                    versions=self.versions,
+                    api_version_parameter_name=self.api_version_parameter_name,
+                    api_version_location=self._api_version_location,
+                    engine_settings=EngineSettings(
+                        serve_unchanged_routes_natively=self.serve_unchanged_routes_natively,
+                        run_dependencies_only_once=self.run_dependencies_only_once,
+                        migrate_bodies_of_dependencies_by_schema=self.migrate_bodies_of_dependencies_by_schema,
+                        run_background_tasks_of_latest_version_dependencies=(
+                            self.run_background_tasks_of_latest_version_dependencies
+                        ),
+                        pass_on_fields_with_aliases=self.pass_on_fields_with_aliases,
+                        decode_json_fields_once=self.decode_json_fields_once,
+                    ),
+                    app_dependencies=self._kwargs_to_router["dependencies"] or (),
+                )
         except RecursionError as e:
             raise ImportError(
                 "You are likely missing an import from typing such as typing.Literal which causes RecursionError"
@@ -442,6 +476,20 @@ class Cadwyn(FastAPI):
         for version, router in generated_routers.webhooks.items():
             self._versioned_webhook_routers[version] = router
         self._cadwyn_initialized = True
+
+    def _warn_about_hooks_of_versioned_routers(self) -> None:
+        # A router also has the hooks of the routers that it includes
+        hooks = dict.fromkeys(find_hooks(self._latest_version_router.lifespan_context))
+        if hooks:
+            names = ", ".join(f"`{name}` ({kind})" for kind, name in hooks)
+            warnings.warn(
+                f"Cadwyn doesn't run the startup and shutdown hooks of versioned routers: {names}. Cadwyn 10 will run "
+                "them once per app, like FastAPI does for included routers. To run them now, pass them to `Cadwyn()` "
+                "instead of the router. If the app already runs them, or doesn't need them, remove them from the "
+                "router.",
+                FutureWarning,
+                stacklevel=1,
+            )
 
     def _add_default_versioned_routers(self) -> None:
         for version in self.versions:
@@ -680,9 +728,12 @@ class Cadwyn(FastAPI):
         )
         # Route generation flattens FastAPI's include trees, so there is no nested tree to preserve here, and
         # Cadwyn can materialize the routes to keep the root router's version bookkeeping stable
-        newly_added_routes = _materialize_routes(versioned_router.routes[route_count_before_include:])
+        with postpone_handlers():
+            newly_added_routes = _materialize_routes(versioned_router.routes[route_count_before_include:])
         for route in newly_added_routes:
             _restore_endpoint_of_limited_route(route)
+            if isinstance(route, APIRoute) and isinstance(route.get_route_handler, RouteHandlerFactory):
+                _refresh_route_app(route)
         versioned_router.routes[route_count_before_include:] = newly_added_routes
         versioned_router._mark_routes_changed()
         added_routes.extend(newly_added_routes)

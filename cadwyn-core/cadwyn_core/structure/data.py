@@ -1,6 +1,7 @@
 import functools
 import inspect
 import types
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeAlias, Union, cast, overload
@@ -10,7 +11,7 @@ from typing_extensions import TypeVar
 
 from cadwyn_core._stand_ins import _HeadersWithoutStarlette, _ResponseWithoutStarlette
 from cadwyn_core._utils import UnionType, _callable_name
-from cadwyn_core.exceptions import CadwynError
+from cadwyn_core.exceptions import CadwynError, LintingError
 from cadwyn_core.structure.common import _validate_schema_is_versionable
 from cadwyn_core.structure.endpoints import _validate_that_strings_are_valid_http_methods
 
@@ -64,6 +65,13 @@ class RequestInfo:
 
     @body.setter
     def body(self, value: Any) -> None:
+        if self._form is not None:
+            warnings.warn(
+                "This assignment to `request.body` has no effect: the endpoint takes its form as separate `Form()` or "
+                "`File()` parameters, so the HEAD version gets `request.form`. Change that list in place instead.",
+                UserWarning,
+                stacklevel=2,
+            )
         self._body = value
         self._body_is_assigned = True
 
@@ -412,6 +420,11 @@ def _validate_decorator_args(
     if isinstance(schema_or_path, str):
         if not isinstance(methods_or_second_schema, list):
             raise TypeError("If path was provided as a first argument, methods must be provided as a second argument")
+        if not methods_or_second_schema:
+            raise LintingError(
+                f'The migration of "{schema_or_path}" has no HTTP methods, so it would never run. '
+                'Pass the methods of the endpoint, e.g. ["GET"].'
+            )
         _validate_that_strings_are_valid_http_methods(methods_or_second_schema)
         if additional_schemas:
             raise TypeError("If path was provided as a first argument, then additional schemas cannot be added")

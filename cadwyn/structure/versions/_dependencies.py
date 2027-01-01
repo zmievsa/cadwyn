@@ -8,6 +8,7 @@ from typing import (
     cast,
 )
 
+from fastapi._compat import ModelField
 from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_dependant
 from fastapi.routing import APIRoute
@@ -89,17 +90,20 @@ def _has_other_body_readers(head_dependant: Dependant, head_route: APIRoute) -> 
     the same type validates it as the body param does. FastAPI builds the dependants of the overrides from what they
     are on each request (e.g. their signatures), so we check them on each request that we encode as well.
     """
-    field_info = head_dependant.body_params[0].field_info
     return any(
-        field.field_info.annotation is not field_info.annotation
-        or len(field.field_info.metadata) != len(field_info.metadata)
-        or any(
-            item is not body_item
-            for item, body_item in zip(field.field_info.metadata, field_info.metadata, strict=True)
-        )
+        not _has_same_type(field, head_dependant.body_params[0])
         for dependant in _iter_dependants_that_fastapi_solves(head_dependant, head_route)
         if dependant is not head_dependant
         for field in dependant.body_params
+    )
+
+
+def _has_same_type(field: ModelField, other_field: ModelField) -> bool:
+    field_info, other_field_info = field.field_info, other_field.field_info
+    return (
+        field_info.annotation is other_field_info.annotation
+        and len(field_info.metadata) == len(other_field_info.metadata)
+        and all(item is other for item, other in zip(field_info.metadata, other_field_info.metadata, strict=True))
     )
 
 

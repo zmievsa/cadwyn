@@ -106,13 +106,16 @@ Suppose you need to know what your code looked like two weeks ago. You would use
 
 ### Data migrations
 
+!!! note
+    In Cadwyn 10, most dependencies run once, before migrations, so migrations can't change the headers, cookies, and query parameters that these dependencies read. You can already turn it on: see [Cadwyn 10 behavior](./cadwyn_10_behavior.md).
+
 Consider a scenario where you rename the `creation_date` field to `created_at`. You have updated your schemas, but clients using previous versions of the API will continue to send requests containing `creation_date` instead of `created_at`. How do you handle this? Well, in Cadwyn your business logic never receives requests from the previous versions. Instead, it receives only the requests of the HEAD version. So whenever you define a version change that renames a field, you also need to specify how to convert the request body from the previous version to the new one. For example:
 
 ```python
 {! ./docs_src/concepts/version_changes/block004.py !}
 ```
 
-The migration above names the `InvoiceCreateRequest` schema, so Cadwyn applies it to all routes that use this schema as their request body.
+The migration above names the `InvoiceCreateRequest` schema, so Cadwyn applies it to all routes whose endpoint declares this schema as the request body. If only a dependency of the route declares it, migrate the route [by path](#path-based-migration-specification), or turn on [`migrate_bodies_of_dependencies_by_schema`](./cadwyn_10_behavior.md#bodies-that-only-dependencies-declare).
 
 At this point, you have described not only how the schemas have changed, but also how to migrate a request from the previous version to the new one. When Cadwyn receives a request targeting a specific API version, it first validates the request against the schema for that version. Then Cadwyn applies each request migration in sequence up to the latest version. As a result, your business logic always receives the HEAD version of the request, while from your clients’ perspective, multiple API versions are available.
 
@@ -185,7 +188,7 @@ Cadwyn can migrate more than just request bodies.
 * `headers: starlette.datastructures.MutableHeaders`
 * `cookies: dict[str, str]`
 * `query_params: dict[str, str]`
-* `form: list[tuple[str, UploadFile | str]] | None` for requests to endpoints that declare their form fields as separate `Form()` or `File()` parameters. Otherwise it is `None`. For example, an endpoint that takes a single model through `Form()` gets the model's fields as a dict in `body` instead
+* `form: list[tuple[str, UploadFile | str]] | None` for requests to endpoints that declare their form fields as separate `Form()` or `File()` parameters. Otherwise it is `None`. For example, an endpoint that takes a single model through `Form()` gets the model's fields as a dict in `body` instead. Change this list in place, because the HEAD version gets its form from it: assigning `request.body` has no effect for these requests and emits a warning
 
 If a migration reads an uploaded file from `form`, it must `seek` the file back to where the HEAD version should start reading it, usually `upload.file.seek(0)`. Otherwise, the HEAD version gets the file as the migration left it, e.g. empty.
 
@@ -199,7 +202,11 @@ Uploads stay open for background tasks, including the uploads that migrations ad
 * [set_cookie](https://starlette.dev/responses/#set-cookie)
 * [delete_cookie](https://starlette.dev/responses/#delete-cookie)
 
-If the endpoint returns a `Response` object, `body` is the decoded JSON of a `JSONResponse`, and the text of any other response. If the body can't be decoded, e.g. because it's an image, a PDF, or compressed, `body` is `bytes`. Migrations can also set it to `bytes`, which clients get as they are. If no migration changes the body, clients get exactly the bytes that the endpoint returned. The exception is a `JSONResponse` with a string, such as `JSONResponse("OK")`: if its `Content-Type` isn't exactly `application/json`, clients get the string without the quotes.
+If the endpoint returns a `Response` object, `body` is the decoded JSON of a `JSONResponse`, and the text of any other response. If the body can't be decoded, e.g. because it's an image, a PDF, or compressed, `body` is `bytes`. Migrations can also set it to `bytes`, which clients get as they are. If no migration changes the body, clients get exactly the bytes that the endpoint returned.
+
+If a migration replaces the body of a `JSONResponse` with a string, Cadwyn encodes it as JSON, unless it or the endpoint has set a `Content-Type` that isn't JSON, such as `text/plain`. With a JSON `Content-Type` other than exactly `application/json`, such as `application/problem+json`, a string that already is valid JSON, including `"1"` and `"null"`, stays as it is. To be sure what clients get, set `bytes`, e.g. `json.dumps("1").encode()`.
+
+`response.body = None` removes the body of such a `Response` object. Its other headers stay, including `Content-Type`. If the endpoint returns anything else, clients get what `return None` would give them, usually `null`. Migrations can't see or change the bodies of a `StreamingResponse` and a `FileResponse`.
 
 #### Internal representations
 
@@ -269,6 +276,14 @@ An app can return the same `Response` object, or raise the same `HTTPException` 
 
 Return or raise a new object of any other class for each request, such as `StreamingResponse` and all subclasses, including those from libraries. Otherwise, the changes that migrations make for one client can reach other clients, so one user could get the session cookie of another.
 
+The same applies to data. In `response.body`, migrations get copies of the Pydantic models, lists, and dicts that your endpoint returns, so you can cache these. But they get everything else as it is: dataclasses, tuples, named tuples, deques, objects of other classes such as ORM ones, and all that is in them, even models and dicts. If your endpoint returns such an object from a cache, and a migration changes it in place, e.g. with `response.body.name = ...` or `response.body[0]["name"] = ...`, all later clients get the changed data or a 500, also the ones of the latest version. Do one of these:
+
+* Return Pydantic models, lists, and dicts from the endpoint. A dataclass in a Pydantic model is fine too.
+* Return `copy.deepcopy(cached)` from the endpoint.
+* Don't change the object in the migration. Give the response a new one, e.g. with `response.body = dataclasses.replace(response.body, name=...)`.
+
+`migrate_response()` treats the `body` that you pass it in the same way.
+
 #### StreamingResponse and FileResponse migrations
 
 Migrations for the bodies of `fastapi.responses.StreamingResponse` and `fastapi.responses.FileResponse` are not directly supported yet ([1](https://github.com/zmievsa/cadwyn/issues/125), [2](https://github.com/zmievsa/cadwyn/issues/126)). However, you can use `ResponseInfo._response` attribute to get access to the `StreamingResponse` or `FileResponse` and modify it as needed within your migrations. It can be the object that the endpoint has returned or a copy of it, so return a new object for each request (see [above](#objects-that-you-return-or-raise-several-times)). If the endpoint returns the same object again, tasks that you add to its `BackgroundTasks` in `background` also run for the later requests, even if `_response` is a copy, because the copy has the same `BackgroundTasks` object.
@@ -291,6 +306,9 @@ or to specify migrations using [endpoint path](#path-based-migration-specificati
 
 ## Dependency re-execution warning
 
+!!! note
+    This changes in Cadwyn 10, where dependencies run once. You can already turn it on: see [Cadwyn 10 behavior](./cadwyn_10_behavior.md).
+
 Whenever a request reaches Cadwyn, it is first validated against the request's version of the schema, then it is migrated to the HEAD version, and then validated again to prevent migrations from creating invalid requests.
 
 This means that if you have a dependency that is executed during the request validation, **it will be executed twice**. For example, if you have a dependency that checks whether a user exists in the database, it will be executed twice. This is not an issue if the dependency is idempotent, but it becomes one if it is not.
@@ -305,7 +323,42 @@ but the majority of your dependencies will not need this as most dependencies sh
 
 Dependencies that read uploaded files or move their position (e.g. to skip a header) need care: both runs see the same files. Do such work in the run that gives your endpoint its arguments, i.e. when `current_dependency_solver` is `"cadwyn"`, or `"fastapi"` for requests that Cadwyn doesn't migrate (requests without an API version). Before the `"cadwyn"` run, Cadwyn moves the files that FastAPI has read for `bytes` params back to their start, so a file that a dependency has moved only in the `"fastapi"` run can be moved back.
 
-Dependencies in `Cadwyn(dependencies=[...])` are different: they run once, before the migrations, and they read the client's body with your HEAD schemas in every version. If an older version has another key for a field, they get another value than your endpoint, or none. So don't check the body there, e.g. whether an account belongs to the user. Do it in the endpoint, in `@router.post(..., dependencies=[...])`, or in `VersionedAPIRouter(dependencies=[...])`, whose second run gets the migrated body. If an older version has the field under another name, a check that reads the field fails with a 500 in the first run, which gets the model of that version. So let the dependency return if `current_dependency_solver` is `"fastapi"`, but never do that in `Cadwyn(dependencies=[...])`, where it would turn the check off.
+### Dependencies of the app
+
+Dependencies in `Cadwyn(dependencies=[...])` are different: they run once, before the migrations, and they read the client's body with your HEAD schemas in every version. If an older version has another key for a field, or a request migration changes its value, they get another value than your endpoint, or none:
+
+```python
+async def check_account(transfer: Transfer, user: CurrentUser) -> None:
+    if transfer.account_id not in user.account_ids:
+        raise HTTPException(403)
+
+
+app = Cadwyn(versions=versions, dependencies=[Depends(check_account)])
+
+
+class RenameAccount(VersionChange):
+    description = "Rename `account` to `account_id`"
+    instructions_to_migrate_to_previous_version = (
+        schema(Transfer).field("account_id").had(name="account"),
+    )
+
+    @convert_request_to_next_version_for(Transfer)
+    def rename_account(request: RequestInfo):
+        request.body["account_id"] = request.body.pop("account")
+```
+
+A client of the older version can send `{"account": "of someone else", "account_id": "their own"}`: `check_account` reads `account_id`, and the endpoint gets `account`. So don't check the body there, e.g. whether an account belongs to the user. Do one of these instead:
+
+* Check it in the endpoint.
+* Check it in `@router.post(..., dependencies=[...])` or in `VersionedAPIRouter(dependencies=[...])`. The second run of these dependencies gets the migrated body. If an older version has the field under another name, a check that reads the field fails with a 500 in the first run, which gets the model of that version. So let the dependency return if `current_dependency_solver` is `"fastapi"`, but never do that in `Cadwyn(dependencies=[...])`, where it would turn the check off.
+* Turn on [`run_dependencies_only_once`](./cadwyn_10_behavior.md). Then the dependencies of the app get the migrated body too, if a request migration can run or if a version changes the model that they declare.
+
+Cadwyn warns at startup if a dependency of the app reads something of a body that an endpoint, or another dependency of its route, reads differently in some version. There is no warning about fields that the dependency doesn't read. Cadwyn can't run your migrations to see what they change, so it looks at the names in their code:
+
+* If the version change changes the schema of the body too, there is only a warning if the migration mentions a field that the dependency reads.
+* Otherwise, there is a warning about every migration of the body, unless it uses the headers, cookies, or query parameters and never the body.
+
+So there can be a warning about a migration that doesn't change what the dependency reads. There is none if a migration gets the name of the field from somewhere else, if only a validator of the version changes the value, if the dependency takes the `Request` and reads the body itself, or if you add the dependency with `include_router()` after `generate_versioned_routers()`.
 
 ### Background tasks added by dependencies
 

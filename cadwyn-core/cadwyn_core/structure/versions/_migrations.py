@@ -4,9 +4,12 @@ Routes, `migrate_request()`, `migrate_response()`, and `migrate_response_body()`
 through these, so the migrations give the same body either way. Only routes run migrations by path.
 """
 
+import dataclasses
 from collections.abc import (
     Callable,  # Needed by runtime annotation introspection.
     Iterable,  # Needed by runtime annotation introspection.
+    Iterator,  # Needed by runtime annotation introspection.
+    Mapping,  # Needed by runtime annotation introspection.
 )
 from typing import (
     TYPE_CHECKING,
@@ -26,6 +29,7 @@ from cadwyn_core.structure.data import (
 )
 
 from ._aliases import _get_restorer_spec, _is_dumped_from_models
+from ._changes import VersionChange  # noqa: TC001 # Needed by runtime annotation introspection.
 from ._migration_targets import (
     _get_schema_migrations,
     _no_union_member,
@@ -44,6 +48,21 @@ class _Uploads(Protocol):
     """The uploads that routes close after the response, which the migrations of forms can add"""
 
     def add(self, form: "Iterable[tuple[str, Any]]") -> None: ...
+
+
+class _RequestTarget(Protocol):
+    """What the schema migrations of a request are looked up by, which can differ between version changes."""
+
+    @property
+    def union_members(self) -> tuple[type[BaseModel], ...]: ...
+
+    def can_have_migrations(
+        self, version_change: "type[VersionChange]", instructions: "Mapping[Any, Any]", /
+    ) -> bool: ...
+
+    def of_change(
+        self, version_change: "type[VersionChange]", request_info: "RequestInfo", /
+    ) -> _SchemaMigrationTarget: ...
 
 
 def _dump_request_body(body: BaseModel) -> dict[str, Any]:
@@ -66,15 +85,42 @@ def _run_request_migration(
         migration(request_info)
     finally:
         # A later migration can replace or remove the uploads that this one has put into the form
-        if uploads is not None and request_info._form is not None:
-            uploads.add(request_info._form)
+        if uploads is not None:
+            uploads.add(_iter_form_items(request_info))
+
+
+def _iter_form_items(request_info: RequestInfo) -> Iterator[tuple[str, Any]]:
+    """Yield the items of the form, or the ones of the form model's dump, which migrations get as the body.
+
+    Migrations can put uploads at any depth of the dump, e.g. into the data of a nested model or into its instance.
+    """
+    if request_info._form is not None:
+        yield from request_info._form
+    elif isinstance(request_info.body, dict | BaseModel):
+        to_visit = list(dict(request_info.body).items())
+        # The body can contain itself
+        visited: set[int] = set()
+        while to_visit:
+            key, value = to_visit.pop()
+            if isinstance(value, dict | BaseModel):
+                nested = list(dict(value).values())
+            elif isinstance(value, list | tuple | set | frozenset):
+                nested = list(value)
+            elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+                nested = [getattr(value, field.name, None) for field in dataclasses.fields(value)]
+            else:
+                yield key, value
+                continue
+            if id(value) not in visited:
+                visited.add(id(value))
+                to_visit.extend((key, item) for item in nested)
 
 
 def _run_request_migrations(
     versions: "VersionBundle",
     request_info: RequestInfo,
     current_version: VersionType,
-    body_target: "_SchemaMigrationTarget",
+    body_target: "_RequestTarget",
     get_body_union_member: "Callable[[], Union[type[BaseModel], None]]",
     head_route: "Union[APIRoute, None]",
     uploads: "Union[_Uploads, None]",
@@ -90,7 +136,9 @@ def _run_request_migrations(
     for v in versions.reversed_versions[start + 1 : end]:
         for version_change in v.changes:
             for instruction in _get_schema_migrations(
-                version_change.alter_request_by_schema_instructions, body_target, get_body_union_member
+                version_change.alter_request_by_schema_instructions,
+                body_target.of_change(version_change, request_info),
+                get_body_union_member,
             ):
                 _run_request_migration(instruction, request_info, uploads)
                 has_run_migrations = True
@@ -104,13 +152,13 @@ def _run_request_migrations(
 def _has_newer_migrations(
     versions: "VersionBundle",
     version: VersionType,
-    target: _SchemaMigrationTarget,
+    target: _RequestTarget,
     head_route: "Union[APIRoute, None]",
     kind: Literal["request", "response"],
 ) -> bool:
     """Whether newer versions than this one have migrations for the body, or for a member of its union"""
     return any(
-        not instructions.keys().isdisjoint((*target.keys, *target.union_members)) or id(head_route) in mapping
+        target.can_have_migrations(version_change, instructions) or id(head_route) in mapping
         for newer_version in versions.versions[: versions.version_values.index(version)]
         for version_change in newer_version.changes
         for instructions, mapping in [

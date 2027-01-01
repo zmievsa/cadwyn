@@ -33,6 +33,9 @@ from cadwyn_core.structure import convert_request_to_next_version_for, schema
 from cadwyn_core.structure.data import RequestInfo
 from tests.conftest import CreateVersionedClients, version_change, versions
 
+# These models have fields that only the settings of Cadwyn 9.3 pass on
+pytestmark = pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
+
 
 class Kind(Enum):
     bank = "bank"
@@ -229,6 +232,7 @@ def test__request__when_client_sends_several_keys_of_a_field__endpoint_should_ge
         assert client.post("/model", json=first).json() == [expected]
 
 
+@pytest.mark.filterwarnings("ignore:.*uses the dataclass NestedDataclass:FutureWarning")
 @pytest.mark.parametrize(
     ("model", "data"),
     [(Transfer, {"accountId": 1, "account": 2}), (TransferWithAliases, {"accountId": 2, "account": 1})],

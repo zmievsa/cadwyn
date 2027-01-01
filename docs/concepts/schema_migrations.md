@@ -42,6 +42,10 @@ The following code un-sets an attribute of a field, as if it never existed:
 
 Instructions reject unchanged values, but distinguish values such as `True` and `1`, `-0.0` and `0.0`, or `Decimal("1.0")` and `Decimal("1.00")`. They compare supported builtin values, containers, and type hints without calling user comparison methods; sequence and dict order matters, and unknown objects use identity. Passing the very same object is always redundant, even for NaN.
 
+**RENAME WARNING:**
+
+If you rename a field to the name of another field that the model has at that moment, the older version loses the other field. For example, `schema(User).field("full_name").had(name="name")` removes a field `name` that `User` itself declares. Cadwyn warns about it, and Cadwyn 10 will raise an `InvalidGenerationInstructionError` instead. Rename or delete the other field first in the same version change: `schema(User).field("name").didnt_exist` before the rename.
+
 **ALIAS WARNING:**
 
 Pydantic copies a field's `alias` into its `validation_alias` and `serialization_alias` unless you pass them. Like `Field()`, `.had(alias=...)` and `.didnt_have("alias")` change these copies too, so the older version uses the new key in requests, responses, and OpenAPI. Aliases equal to the original `alias` follow it too, even if passed explicitly in `Field()`. Other explicit aliases stay as they are; an instruction can also set them explicitly to keep the newer key, e.g. `.had(alias="legacy", validation_alias="a", serialization_alias="a")` for `Field(alias="a")`. `.didnt_have()` keeps the aliases of a `Field()` in `Annotated`, e.g. `Annotated[str, Field(alias="foo_key")]`, like its other attributes that don't only document the field, unless the module uses `from __future__ import annotations`. So an alias change needs request and response migrations that rename the key:

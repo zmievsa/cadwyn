@@ -1338,19 +1338,107 @@ class ChildWithRenameCollision(ParentWithRenameCollision):
     pass
 
 
-def test__schema_field_had__parent_renamed_another_field_to_name_of_renamed_field_and_deleted_it__should_drop_it(
+def test__schema_field_had__parent_deleted_field_that_it_had_renamed__should_keep_field_of_child(
     create_runtime_schemas: CreateRuntimeSchemas,
 ):
     schemas = create_runtime_schemas(
         version_change(
             schema(ChildWithRenameCollision).field("foo").had(max_length=3),
             schema(ParentWithRenameCollision).field("foo").had(name="old"),
-            schema(ParentWithRenameCollision).field("bar").had(name="old"),
             schema(ParentWithRenameCollision).field("old").didnt_exist,
         )
     )
 
     assert _get_max_lengths(schemas["2000-01-01"][ChildWithRenameCollision]) == {"foo": 3}
+
+
+def test__schema_field_had__parent_deleted_renamed_field_and_gave_its_name_to_another_one__should_keep_field_of_child(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    schemas = create_runtime_schemas(
+        version_change(
+            schema(ChildWithRenameCollision).field("foo").had(max_length=3),
+            schema(ParentWithRenameCollision).field("foo").had(name="old"),
+            schema(ParentWithRenameCollision).field("old").didnt_exist,
+            schema(ParentWithRenameCollision).field("bar").had(name="old"),
+        )
+    )
+
+    assert _get_max_lengths(schemas["2000-01-01"][ChildWithRenameCollision]) == {"foo": 3, "old": None}
+
+
+class ModelWithTwoFields(BaseModel):
+    foo: int
+    bar: str
+
+
+_RENAME_TO_BAR = schema(ModelWithTwoFields).field("foo").had(name="bar")
+
+
+def test__schema_field_had_name__model_has_field_with_new_name__should_warn(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    with pytest.warns(
+        FutureWarning,
+        match=re.escape(
+            '"MyVersionChange" renames the field "foo" of "ModelWithTwoFields" to "bar", but "ModelWithTwoFields" '
+            'already has a field "bar", which gets lost. Rename or delete "bar" first in the same version change, '
+            'before you rename "foo". Cadwyn 10 will raise an error instead.'
+        ),
+    ):
+        schemas = create_runtime_schemas(version_change(_RENAME_TO_BAR))
+    assert_models_are_equal(schemas["2000-01-01"][ModelWithTwoFields], create_model("ModelWithTwoFields", bar=int))
+
+
+class ModelWithInheritedField(ParentWithRenameCollision):
+    old: int
+
+
+class ModelWithClassVar(BaseModel):
+    old: int
+    foo: ClassVar[str] = "class"
+
+
+class ModelWithComputedField(BaseModel):
+    old: int
+
+    @computed_field
+    @property
+    def foo(self) -> str:
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    ("model", "instructions"),
+    [
+        pytest.param(
+            ModelWithTwoFields,
+            [schema(ModelWithTwoFields).field("bar").had(name="baz"), _RENAME_TO_BAR],
+            id="renamed_first",
+        ),
+        pytest.param(
+            ModelWithTwoFields,
+            [schema(ModelWithTwoFields).field("bar").didnt_exist, _RENAME_TO_BAR],
+            id="deleted_first",
+        ),
+        pytest.param(
+            ModelWithInheritedField,
+            [schema(ModelWithInheritedField).field("old").had(name="foo")],
+            id="inherited",
+        ),
+        pytest.param(ModelWithClassVar, [schema(ModelWithClassVar).field("old").had(name="foo")], id="class_var"),
+        pytest.param(
+            ModelWithComputedField,
+            [schema(ModelWithComputedField).field("old").had(name="foo")],
+            id="computed_field",
+        ),
+    ],
+)
+def test__schema_field_had_name__new_name_is_not_an_own_field_at_that_moment__should_rename(
+    create_runtime_schemas: CreateRuntimeSchemas, model: type[BaseModel], instructions: list[Any]
+):
+    renamed_model = create_runtime_schemas(version_change(*instructions))["2000-01-01"][model]
+    assert renamed_model.model_fields[instructions[-1].new_name].annotation is int
 
 
 class ParentRenamedIntoFirstBase(BaseModel):
@@ -3465,6 +3553,44 @@ def test__schema_field_existed_as__already_existing_field__should_raise_error(
         ),
     ):
         create_runtime_schemas(version_change(schema(SchemaWithOneStrField).field("foo").existed_as(type=int)))
+
+
+class SchemaWithOwnClassVar(BaseModel):
+    kind: ClassVar[int] = 1
+
+
+class SchemaWithInheritedClassVar(SchemaWithOwnClassVar):
+    pass
+
+
+def test__schema_field_existed_as__already_existing_class_var__should_raise_error(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    with pytest.raises(
+        InvalidGenerationInstructionError,
+        match=re.escape(
+            'You tried to add a ClassVar "kind" to "SchemaWithOwnClassVar" in '
+            '"MyVersionChange" but it already has an attribute with that name.',
+        ),
+    ):
+        create_runtime_schemas(
+            version_change(schema(SchemaWithOwnClassVar).field("kind").existed_as(type=ClassVar[str]))
+        )
+
+
+def test__schema_field_existed_as__class_var_of_parent__should_override_it(
+    create_runtime_schemas: CreateRuntimeSchemas,
+):
+    schemas = create_runtime_schemas(
+        version_change(
+            schema(SchemaWithInheritedClassVar)
+            .field("kind")
+            .existed_as(type=ClassVar[str], info=Field(default="inherited"))
+        )
+    )
+
+    assert schemas["2000-01-01"][SchemaWithInheritedClassVar].kind == "inherited"
+    assert schemas["2000-01-01"][SchemaWithOwnClassVar].kind == 1
 
 
 def _delete_inherited_field_error(model: str, parent: str, advice: str, version: str = "2000-01-01") -> str:

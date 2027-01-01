@@ -14,6 +14,9 @@ we would compare it with.
 We only do that if the latest model has a field with the same keys in the same order. Otherwise, the dependencies of the
 app and the client's version can take different keys for the field, so neither of them tells which value is the right
 one, and we pass on both as we always have.
+
+With `pass_on_fields_with_aliases`, the latest models also read every field from the key that the dump has it under.
+Clients can't set a field under a key that their version doesn't read, so we always leave out such an extra key then.
 """
 
 import dataclasses
@@ -39,6 +42,7 @@ from ._replacements import _LEFT_OUT, _is_equal
 
 _CAN_HAVE_EXTRA_KEYS = "__cadwyn_can_have_extra_keys__"
 _FIELDS_WITH_SAME_KEYS = "__cadwyn_fields_with_same_keys__"
+_UNREAD_DUMPED_KEYS = "__cadwyn_unread_dumped_keys__"
 _FIELDS_OF_OTHER_MODELS = "__cadwyn_fields_with_same_keys_of_other_models__"
 
 
@@ -51,21 +55,25 @@ class _FieldWithSameKeys(NamedTuple):
 
 
 @contextmanager
-def _without_extra_keys_of_fields(body: BaseModel) -> Generator[None]:
+def _without_extra_keys_of_fields(body: BaseModel, *, finds_dumped_keys: bool = False) -> Generator[None]:
     """Leave the extra keys that are also keys of fields out of the dump.
 
     We change the models instead of their dump, because pydantic writes both values to the same key of the dump, and
     serializers can give the dump any shape. The dependencies of the client's version share the models with us, so they
-    get their extra keys back.
+    get their extra keys back. With `finds_dumped_keys`, the latest models also read every field from the key that
+    it has in the dump.
     """
     original_extras: list[tuple[BaseModel, dict[str, Any]]] = []
     try:
-        can_have_extra_keys = _can_have_extra_keys(type(body))
+        can_have_extra_keys = _can_have_extra_keys(type(body), finds_dumped_keys=finds_dumped_keys)
         other_models = _get_fields_of_other_models(type(body)) if can_have_extra_keys else {}
         for model in _iter_models(body) if can_have_extra_keys else ():
             extra = model.__pydantic_extra__
             fields = other_models.get(type(model)) if extra else None
             new_extra = _leave_out_keys_of_fields(model, extra, fields) if extra else extra
+            if new_extra and finds_dumped_keys:
+                for key in _get_unread_dumped_keys(type(model)):
+                    new_extra = _leave_out(new_extra, (key,))
             if extra and new_extra is not extra:
                 original_extras.append((model, extra))
                 _set_extra(model, new_extra)
@@ -198,15 +206,26 @@ def _get_keys_of_fields(model: type[BaseModel]) -> dict[str, list[_Path]]:
     }
 
 
-def _can_have_extra_keys(model: type[BaseModel]) -> bool:
-    can_have_extra_keys = model.__dict__.get(_CAN_HAVE_EXTRA_KEYS)
-    if can_have_extra_keys is None:
-        can_have_extra_keys = any(
-            _get_validation_settings(nested)[2] == "allow" and _get_fields_with_same_keys(nested)
-            for nested in _iter_models_in_schema(model)
-        )
-        setattr(model, _CAN_HAVE_EXTRA_KEYS, can_have_extra_keys)
-    return can_have_extra_keys
+def _get_unread_dumped_keys(model: type[BaseModel]) -> frozenset[str]:
+    """Return the keys that the dump has fields under, but that no field is read from"""
+    unread_keys: Union[frozenset[str], None] = model.__dict__.get(_UNREAD_DUMPED_KEYS)
+    if unread_keys is None:
+        # A field that is read from inside of the value of a key, e.g. with `AliasPath`, doesn't take the value itself
+        read_keys = {path[0] for paths in _get_keys_of_fields(model).values() for path in paths if len(path) == 1}
+        dumped_keys = {_get_dumped_key(name, field) for name, field in model.model_fields.items()}
+        unread_keys = frozenset(dumped_keys - read_keys)
+        setattr(model, _UNREAD_DUMPED_KEYS, unread_keys)
+    return unread_keys
+
+
+def _can_have_extra_keys(model: type[BaseModel], *, finds_dumped_keys: bool) -> bool:
+    answers: Union[tuple[bool, bool], None] = model.__dict__.get(_CAN_HAVE_EXTRA_KEYS)
+    if answers is None:
+        models = [nested for nested in _iter_models_in_schema(model) if _get_validation_settings(nested)[2] == "allow"]
+        has_fields = any(map(_get_fields_with_same_keys, models))
+        answers = has_fields, has_fields or any(map(_get_unread_dumped_keys, models))
+        setattr(model, _CAN_HAVE_EXTRA_KEYS, answers)
+    return answers[finds_dumped_keys]
 
 
 def _iter_models_in_schema(model: type[BaseModel]) -> Iterator[type[BaseModel]]:

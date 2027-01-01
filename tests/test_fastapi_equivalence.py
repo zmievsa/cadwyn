@@ -12,7 +12,8 @@ endpoint, its dependencies, and its background tasks did.
 """
 
 import dataclasses
-from collections.abc import Callable, Iterable
+import functools
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import Annotated, Any, Union
 
@@ -29,6 +30,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.params import Depends as DependsParam
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
 from pydantic import (
@@ -54,14 +56,15 @@ from cadwyn import (
     enum,
     schema,
 )
-from tests.conftest import version_change
+from tests.conftest import CADWYN_9_BEHAVIOR, in_both_behaviors, version_change
 
 _NEWER_VERSION = "2001-01-01"
 _OLDER_VERSION = "2000-01-01"
 _VERSIONS = (_NEWER_VERSION, _OLDER_VERSION)
 _PATH = "/test"
 
-# The cases that behave differently from plain FastAPI today: the case's id, and why.
+# The cases that behave differently from plain FastAPI today with the default settings: the case's id, and why. With the
+# settings of Cadwyn 10, all cases behave like in FastAPI.
 #
 # Cadwyn should not be stricter or safer than FastAPI or Pydantic, and it should not try to fix their shortcomings
 # (AGENTS.md). This test enforces that for the routes that no version change touches, so this list may only shrink:
@@ -133,6 +136,7 @@ class _Case:
     compared_versions: tuple[str, ...] = _VERSIONS
     # Any overrides make Cadwyn handle some bodies differently, so the apps of some cases have one
     dependency_overrides: dict[Callable[..., Any], Callable[..., Any]] = dataclasses.field(default_factory=dict)
+    app_dependencies: Sequence[DependsParam] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,20 +171,30 @@ class _ServedRouteRecorder:
 
 def _get_served_version(app: Cadwyn, recorder: _ServedRouteRecorder) -> Union[str, None]:
     served_route = recorder.routes[-1]
+    # Routes of different versions can be equal, because Starlette compares their paths, methods, and endpoints
     return next(
-        (version for version, router in app.router.versioned_routers.items() if served_route in router.routes), None
+        (
+            version
+            for version, router in app.router.versioned_routers.items()
+            if any(route is served_route for route in router.routes)
+        ),
+        None,
     )
 
 
-def _create_apps(case: _Case) -> tuple[FastAPI, Cadwyn]:
+def _create_apps(case: _Case, settings: dict[str, Any]) -> tuple[FastAPI, Cadwyn]:
     fastapi_router = APIRouter()
     case.register(fastapi_router)
-    fastapi_app = FastAPI()
+    fastapi_app = FastAPI(dependencies=case.app_dependencies)
     fastapi_app.include_router(fastapi_router)
     fastapi_app.dependency_overrides.update(case.dependency_overrides)
     cadwyn_router = VersionedAPIRouter()
     case.register(cadwyn_router)
-    app = Cadwyn(versions=VersionBundle(Version(_NEWER_VERSION, case.change()), Version(_OLDER_VERSION)))
+    app = Cadwyn(
+        versions=VersionBundle(Version(_NEWER_VERSION, case.change()), Version(_OLDER_VERSION)),
+        dependencies=case.app_dependencies,
+        **settings,
+    )
     app.generate_and_include_versioned_routers(cadwyn_router)
     app.dependency_overrides.update(case.dependency_overrides)
     app._cadwyn_initialize()
@@ -633,6 +647,27 @@ def _request_validation_error(router: APIRouter) -> None:
         return body
 
 
+def _pass_through(endpoint: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(endpoint)
+    def decorated(*args: Any, **kwargs: Any) -> Any:
+        return endpoint(*args, **kwargs)
+
+    return decorated
+
+
+def _async_endpoint_with_sync_decorator(router: APIRouter) -> None:
+    @router.post(_PATH)
+    @_pass_through
+    async def route(body: _ModelWithInt) -> _ModelWithInt:
+        return body
+
+
+def _sync_endpoint_with_param_named_func(router: APIRouter) -> None:
+    @router.post(_PATH)
+    def route(body: _ModelWithInt, func: str) -> dict[str, Any]:
+        return {"number": body.number, "func": func}
+
+
 def _http_exception(router: APIRouter) -> None:
     @router.post(_PATH)
     async def route():
@@ -675,6 +710,85 @@ def _body_within_the_limit_of_the_route(router: APIRouter) -> None:
         return body
 
     router.include_router(limited_router)
+
+
+# Bodies of dependencies. FastAPI counts the body params of all dependencies when it decides whether the client embeds
+# each body under its param's name, including those of the app
+
+
+class _LenientModel(BaseModel):
+    # A default hides the value if the model doesn't get its own part of the body
+    number: int = 0
+
+
+async def _get_order(order: _ModelWithInt) -> int:
+    return order.number
+
+
+async def _get_embedded_order(order: Annotated[_ModelWithInt, Body(embed=True)]) -> int:
+    return order.number
+
+
+async def _get_other(other: _LenientModel) -> int:
+    return other.number
+
+
+async def _get_other_through_dependency(other: Annotated[int, Depends(_get_other)]) -> int:
+    return other
+
+
+async def _get_order_form_field(order: Annotated[int, Form()]) -> int:
+    return order
+
+
+async def _get_other_form_field(other: Annotated[int, Form()]) -> int:
+    return other
+
+
+def _body_of_dependency(dependency: Callable[..., Any]) -> Callable[[APIRouter], None]:
+    def register(router: APIRouter) -> None:
+        @router.post(_PATH)
+        async def route(number: Annotated[int, Depends(dependency)]):
+            return {"number": number}
+
+    return register
+
+
+def _required_body_of_route_dependency(router: APIRouter) -> None:
+    async def get_other(other: _ModelWithInt) -> int:
+        return other.number
+
+    @router.post(_PATH, dependencies=[Depends(get_other)])
+    async def route():
+        return "ok"
+
+
+def _body_of_dependency_of_included_router(router: APIRouter) -> None:
+    async def store_other(request: Request, other: _LenientModel) -> None:
+        request.state.other = other.number
+
+    included_router = type(router)(dependencies=[Depends(store_other)])
+
+    @included_router.post(_PATH)
+    async def route(request: Request):
+        return {"other": request.state.other}
+
+    router.include_router(included_router)
+
+
+def _bodies_of_endpoint_and_dependency(router: APIRouter) -> None:
+    @router.post(_PATH)
+    async def route(third: _LenientModel, other: Annotated[int, Depends(_get_other)]):
+        return {"third": third.number, "other": other}
+
+
+def _aliased_body_of_endpoint(router: APIRouter) -> None:
+    @router.post(_PATH)
+    async def route(other: Annotated[_LenientModel, Body(alias="wire")]):
+        return other
+
+
+_TWO_BODIES = {"json": {"order": {"number": 1}, "other": {"number": 2}}}
 
 
 _CASES = [
@@ -791,6 +905,12 @@ _CASES = [
         request={"params": {"number": "1"}, "headers": {"x-name": "a"}},
     ),
     _Case("request_validation_error", _request_validation_error, request={"json": {"number": "a"}}),
+    _Case("async_endpoint_with_sync_decorator", _async_endpoint_with_sync_decorator, request={"json": {"number": 1}}),
+    _Case(
+        "sync_endpoint_with_param_named_func",
+        _sync_endpoint_with_param_named_func,
+        request={"json": {"number": 1}, "params": {"func": "a"}},
+    ),
     _Case("http_exception", _http_exception),
     _Case("returned_json_response", _returned_json_response),
     _Case("streaming_response", _streaming_response),
@@ -809,14 +929,68 @@ _CASES = [
         _body_within_the_limit_of_the_route,
         request={"json": {"name": "a" * 10}},
     ),
+    *(
+        _Case(id, register, request=request, app_dependencies=[Depends(app_dependency)])
+        for id, app_dependency, register, request in [
+            ("required_body_of_dependency_next_to_app", _get_order, _required_body_of_route_dependency, _TWO_BODIES),
+            ("body_of_dependency_next_to_app", _get_order, _body_of_dependency(_get_other), _TWO_BODIES),
+            ("missing_body_of_app_dependency", _get_order, _body_of_dependency(_get_other), {"json": {"number": 2}}),
+            (
+                "body_of_nested_dependency_next_to_app",
+                _get_order,
+                _body_of_dependency(_get_other_through_dependency),
+                _TWO_BODIES,
+            ),
+            (
+                "body_of_dependency_of_included_router_next_to_app",
+                _get_order,
+                _body_of_dependency_of_included_router,
+                _TWO_BODIES,
+            ),
+            (
+                "body_of_dependency_named_like_that_of_app",
+                _get_order,
+                _body_of_dependency(_get_order),
+                {"json": {"number": 1}},
+            ),
+            (
+                "body_of_dependency_named_like_embedded_one_of_app",
+                _get_embedded_order,
+                _body_of_dependency(_get_order),
+                {"json": {"order": {"number": 1}}},
+            ),
+            (
+                "bodies_of_endpoint_and_dependency_next_to_app",
+                _get_order,
+                _bodies_of_endpoint_and_dependency,
+                {"json": {**_TWO_BODIES["json"], "third": {"number": 3}}},
+            ),
+            (
+                "aliased_body_of_endpoint_next_to_app",
+                _get_order,
+                _aliased_body_of_endpoint,
+                {"json": {"order": {"number": 1}, "wire": {"number": 2}}},
+            ),
+            (
+                "form_field_of_dependency_next_to_app",
+                _get_order_form_field,
+                _body_of_dependency(_get_other_form_field),
+                {"data": {"order": 1, "other": 2}},
+            ),
+        ]
+    ),
 ]
 
 
 # FastAPI serializes the wrong-typed values of `model_construct()` objects with a warning
 @pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 @pytest.mark.parametrize("case", _CASES, ids=[case.id for case in _CASES])
-def test__untouched_route__request__should_get_the_same_response_as_in_fastapi(case: _Case):
-    fastapi_app, app = _create_apps(case)
+@in_both_behaviors
+def test__untouched_route__request__should_get_the_same_response_as_in_fastapi(
+    case: _Case, behavior_settings: dict[str, Any]
+):
+    fastapi_app, app = _create_apps(case, behavior_settings)
 
     expected = _send(TestClient(fastapi_app, raise_server_exceptions=False), case, {})
     recorder = _ServedRouteRecorder(app)
@@ -829,7 +1003,7 @@ def test__untouched_route__request__should_get_the_same_response_as_in_fastapi(c
 
     assert served_versions == {version: version for version in case.compared_versions}
 
-    if case.id in _FASTAPI_DEVIATIONS:
+    if behavior_settings == CADWYN_9_BEHAVIOR and case.id in _FASTAPI_DEVIATIONS:
         assert results != dict.fromkeys(case.compared_versions, expected), (
             f'"{case.id}" behaves like FastAPI now. Remove it from _FASTAPI_DEVIATIONS'
         )
