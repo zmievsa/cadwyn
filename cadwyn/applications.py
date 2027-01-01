@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import date
@@ -152,6 +153,8 @@ class Cadwyn(FastAPI):
         self.versions = versions
         self._dependency_overrides_provider = FakeDependencyOverridesProvider({})
         self._cadwyn_initialized = False
+        # By version: the settings and the routes that the document is for, and the document
+        self._cached_openapis: dict[str, tuple[str, list[BaseRoute], dict[str, Any]]] = {}
 
         if api_version_header_name is not None:
             warnings.warn(
@@ -429,23 +432,27 @@ class Cadwyn(FastAPI):
 
         tags = self._filter_openapi_tags(routes)
 
-        return JSONResponse(
-            get_openapi(
-                title=self.title,
-                version=formatted_version,
-                openapi_version=self.openapi_version,
-                description=self.description,
-                summary=self.summary,
-                terms_of_service=self.terms_of_service,
-                contact=self.contact,
-                license_info=self.license_info,
-                routes=routes,
-                webhooks=webhook_routes,
-                tags=tags,
-                servers=self.servers,
-                separate_input_output_schemas=self.separate_input_output_schemas,
-            )
-        )
+        settings: dict[str, Any] = {
+            "title": self.title,
+            "openapi_version": self.openapi_version,
+            "description": self.description,
+            "summary": self.summary,
+            "terms_of_service": self.terms_of_service,
+            "contact": self.contact,
+            "license_info": self.license_info,
+            "tags": tags,
+            "servers": self.servers,
+            "separate_input_output_schemas": self.separate_input_output_schemas,
+        }
+        # Generating the document can take seconds and blocks the event loop, so we only do it again after changes, like
+        # FastAPI. The ids of the routes only identify them while we keep the routes alive.
+        settings_key = json.dumps(settings, default=repr)
+        all_routes = [*routes, *(route for route, _ in _iter_routes_with_context(routes)), *(webhook_routes or ())]
+        cached = self._cached_openapis.get(formatted_version)
+        if cached is None or cached[0] != settings_key or [*map(id, cached[1])] != [*map(id, all_routes)]:
+            openapi = get_openapi(version=formatted_version, routes=routes, webhooks=webhook_routes, **settings)
+            cached = self._cached_openapis[formatted_version] = settings_key, all_routes, openapi
+        return JSONResponse(cached[2])
 
     def _there_are_public_unversioned_routes(self):
         return any(
