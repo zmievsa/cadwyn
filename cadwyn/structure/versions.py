@@ -35,6 +35,7 @@ from cadwyn.exceptions import (
 )
 
 from .._utils import Sentinel
+from ._client_values import _ClientValues, _find_client_values
 from ._hidden_fields import _remove_hidden_fields
 from .common import Endpoint, VersionedModel, VersionType
 from .data import (
@@ -44,6 +45,7 @@ from .data import (
     _AlterRequestBySchemaInstruction,
     _AlterResponseByPathInstruction,
     _AlterResponseBySchemaInstruction,
+    _BaseAlterRequestInstruction,
     _BaseAlterResponseInstruction,
 )
 from .endpoints import AlterEndpointSubInstruction
@@ -405,6 +407,18 @@ class VersionBundle:
                 return defined_version
         raise CadwynError("You tried to migrate to version that is earlier than the first version which is prohibited.")
 
+    def _iter_request_migrations(
+        self, body_type: Union[type[BaseModel], None], current_version: VersionType, head_route: APIRoute
+    ) -> Iterator[_BaseAlterRequestInstruction]:
+        start = self.reversed_version_values.index(current_version)
+        head_route_id = id(head_route)
+        for v in self.reversed_versions[start + 1 :]:
+            for version_change in v.changes:
+                if body_type is not None and body_type in version_change.alter_request_by_schema_instructions:
+                    yield from version_change.alter_request_by_schema_instructions[body_type]
+                if head_route_id in version_change._route_to_request_migration_mapping:
+                    yield from version_change._route_to_request_migration_mapping[head_route_id]
+
     async def _migrate_request(
         self,
         body_type: Union[type[BaseModel], None],
@@ -418,22 +432,16 @@ class VersionBundle:
         exit_stack: AsyncExitStack,
         embed_body_fields: bool,
         background_tasks: Union[BackgroundTasks, None],
+        client_values: Union[_ClientValues, None],
     ) -> dict[str, Any]:
-        start = self.reversed_version_values.index(current_version)
-        head_route_id = id(head_route)
-        for v in self.reversed_versions[start + 1 :]:
-            for version_change in v.changes:
-                if body_type is not None and body_type in version_change.alter_request_by_schema_instructions:
-                    for instruction in version_change.alter_request_by_schema_instructions[body_type]:
-                        instruction(request_info)
-                if head_route_id in version_change._route_to_request_migration_mapping:
-                    for instruction in version_change._route_to_request_migration_mapping[head_route_id]:
-                        instruction(request_info)
+        for instruction in self._iter_request_migrations(body_type, current_version, head_route):
+            instruction(request_info)
 
         request.scope["headers"] = tuple((key.encode(), value.encode()) for key, value in request_info.headers.items())
         del request._headers
         # This gives us the ability to tell the user whether cadwyn is running its dependencies or FastAPI
         CURRENT_DEPENDENCY_SOLVER_VAR.set("cadwyn")
+        body_for_solving = client_values.restore(request_info.body) if client_values else request_info.body
         # Remember this: if len(body_params) == 1, then route.body_schema == route.dependant.body_params[0]
         solver_of_request = getattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "fastapi")
         setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, "cadwyn")
@@ -442,7 +450,7 @@ class VersionBundle:
                 request=request,
                 response=response,
                 dependant=head_dependant,
-                body=request_info.body,
+                body=body_for_solving,
                 dependency_overrides_provider=head_route.dependency_overrides_provider,
                 async_exit_stack=exit_stack,
                 embed_body_fields=embed_body_fields,
@@ -452,9 +460,10 @@ class VersionBundle:
             # A custom `APIRoute` can run its handler again with the same request, e.g. to retry
             setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, solver_of_request)
         if result.errors:
-            raise CadwynHeadRequestValidationError(
-                _normalize_errors(result.errors), body=request_info.body, version=current_version
-            )
+            errors = _normalize_errors(result.errors)
+            if client_values:
+                errors = client_values.hide_in_errors(errors, request_info.body)
+            raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=current_version)
         return result.values
 
     def _migrate_response(
@@ -709,6 +718,7 @@ class VersionBundle:
         if api_version is None:
             return kwargs
 
+        client_values: Union[_ClientValues, None] = None
         # This is a kind of body param you get when you define a single pydantic schema in your route's body
         if (
             len(route.dependant.body_params) == 1
@@ -725,6 +735,15 @@ class VersionBundle:
                 body = raw_body
             else:
                 body = raw_body.model_dump(by_alias=True, exclude_unset=True)
+                body, client_values = await _find_client_values(
+                    request,
+                    route,
+                    head_dependant,
+                    self,
+                    raw_body,
+                    body,
+                    has_migrations=any(self._iter_request_migrations(head_body_field, api_version, head_route)),
+                )
         else:
             # This is for requests without body or with complex body such as form or file
             body = await _get_body(request, route.body_field, exit_stack)
@@ -745,6 +764,7 @@ class VersionBundle:
             exit_stack=exit_stack,
             embed_body_fields=embed_body_fields,
             background_tasks=background_tasks,
+            client_values=client_values,
         )
         # Because we re-added it into our kwargs when we did solve_dependencies
         if _CADWYN_REQUEST_PARAM_NAME in new_kwargs:
