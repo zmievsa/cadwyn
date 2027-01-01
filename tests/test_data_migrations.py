@@ -17,8 +17,19 @@ import tempfile
 import time as time_module
 import typing
 import weakref
+import zlib
 from collections import OrderedDict, deque
-from collections.abc import Callable, Coroutine, Generator, Iterable, Iterator, Mapping, MutableSequence, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableSequence,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -55,7 +66,7 @@ from fastapi import (
     Security,
     UploadFile,
 )
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
@@ -92,13 +103,14 @@ from pydantic import (
 )
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic_core import core_schema
+from starlette.background import BackgroundTask
 from starlette.datastructures import MutableHeaders
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import ClientDisconnect
-from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 from typing_extensions import TypeAliasType, TypedDict, override
 
 from cadwyn import (
@@ -140,6 +152,7 @@ from tests._resources.utils import (
     FASTAPI_TAKES_FIRST_ALIAS_OF_FORM_FIELDS_WITH_VALUE,
     FASTAPI_VALIDATES_FORM_FIELDS_OF_OVERRIDES,
     FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
+    PYDANTIC_RESOLVES_MODEL_CONFIG,
 )
 from tests.conftest import (
     CadwynTestClient,
@@ -1830,6 +1843,21 @@ _FIELDS_WITH_ANY_KIND_OF_ALIASES = [
         "x",
         id="validate_by_name_only+alias",
     ),
+    # Pydantic ignores `validate_by_alias=False` if `populate_by_name` is set
+    pytest.param(
+        lambda: Field(validation_alias="v"),
+        ConfigDict(populate_by_name=False, validate_by_alias=False),
+        {"v": 1},
+        "value",
+        id="populate_by_name=False+validate_by_alias=False+validation_alias",
+    ),
+    pytest.param(
+        lambda: Field(alias="x", validation_alias="v"),
+        ConfigDict(populate_by_name=True, validate_by_alias=False),
+        {"v": 1},
+        "x",
+        id="populate_by_name=True+validate_by_alias=False+alias+validation_alias",
+    ),
 ]
 
 
@@ -2724,6 +2752,55 @@ def test__request_body_migration__with_required_validation_aliases_in_container_
 
     for version_client in clients.values():
         assert version_client.post(test_path, json=payload).json() == expected
+
+
+class ItemThatOnlySeemsToIgnoreItsAlias(BaseModel):
+    model_config = ConfigDict(populate_by_name=False, validate_by_alias=False)
+    value: int = Field(validation_alias="v")
+    other: int = 0
+
+
+class ItemThatOnlySeemsToIgnoreAliases(BaseModel):
+    model_config = ConfigDict(populate_by_name=False, validate_by_alias=False, extra="allow")
+    value: int
+    other: int = 0
+
+
+class JsonItemThatOnlySeemsToIgnoreAliases(BaseModel):
+    model_config = ConfigDict(populate_by_name=False, validate_by_alias=False)
+    value: Json[Any]
+
+
+def test__request_body_migration__with_ignored_validate_by_alias_in_container_body__should_validate_by_alias(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    @router.post(test_path)
+    async def endpoint(body: list[ItemThatOnlySeemsToIgnoreItsAlias]):
+        return [item.value for item in body]
+
+    for version_client in create_versioned_clients(version_change()).values():
+        assert version_client.post(test_path, json=[{"v": 1}]).json() == [1]
+
+
+def test__request_body_migration__with_ignored_validate_by_alias_in_body_that_passes_anyway__should_stay_as_before(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    @router.post(test_path)
+    async def endpoint(body: JsonItemThatOnlySeemsToIgnoreAliases):
+        return body.value
+
+    @router.post(test_path + "s")
+    async def list_endpoint(body: list[ItemThatOnlySeemsToIgnoreAliases]):
+        return [[sorted(item.model_fields_set), item.model_extra] for item in body]
+
+    # Known limitations: the head decodes the JSON once more, takes all fields as set, and loses the extra keys. Before
+    # 2.14, pydantic wrote the settings that it really uses to `model_config`, so Cadwyn already knew them.
+    value, item = (
+        ("1", [["extra", "value"], {"extra": 2}]) if PYDANTIC_RESOLVES_MODEL_CONFIG else (1, [["other", "value"], {}])
+    )
+    for version_client in create_versioned_clients(version_change()).values():
+        assert version_client.post(test_path, json={"value": '"1"'}).json() == value
+        assert version_client.post(test_path + "s", json=[{"value": 1, "extra": 2}]).json() == [item]
 
 
 class ItemWithOptionalValidationAlias(BaseModel):
@@ -13908,6 +13985,253 @@ def test__request_and_response_migrations__for_endpoint_with_http_exception__can
     assert resp_2001.json() == {"detail": "Not Found"}
 
 
+def test__http_error_migrations__setting_several_cookies__should_send_all_of_them(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404, headers={"X-Reason": "missing"})
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def add_cookies(response: ResponseInfo):
+        response.set_cookie("a", "1")
+        response.set_cookie("b", "2")
+
+    client = create_versioned_clients(version_change(resp=add_cookies))["2000-01-01"]
+    response = client.get("/test")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    assert response.headers["x-reason"] == "missing"
+    assert dict(response.cookies) == {"a": "1", "b": "2"}
+
+
+def test__http_error_migrations__setting_several_cookies__should_give_exception_handler_dict_of_headers(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404)
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def add_headers(response: ResponseInfo):
+        response.headers["x-old"] = "1"
+        response.set_cookie("a", "1")
+        response.set_cookie("b", "2")
+        response.headers.append("x-replaced", "1")
+        response.headers.append("x-replaced", "2")
+
+    async def handle_http_exception(_request: Request, exc: Any):
+        headers = exc.headers
+        body = {"x-old": headers.pop("x-old"), "first_cookie": headers.copy()["set-cookie"].split(";")[0]}
+        headers["x-replaced"] = "new"
+        headers["x-new"] = "1"
+        return JSONResponse(body, exc.status_code, headers)
+
+    app = create_versioned_app(version_change(resp=add_headers))
+    app.exception_handlers[HTTPException] = handle_http_exception
+    with TestClient(app, headers={"x-api-version": "2000-01-01"}) as client:
+        response = client.get("/test")
+    assert response.json() == {"x-old": "1", "first_cookie": "a=1"}
+    assert dict(response.cookies) == {"a": "1", "b": "2"}
+    assert response.headers.get_list("x-replaced") == ["new"]
+    assert response.headers["x-new"] == "1"
+    assert "x-old" not in response.headers
+
+
+class _NotFoundError(HTTPException):
+    def __init__(self, *, name: str) -> None:
+        super().__init__(status_code=404, detail=f"{name} not found")
+        self.name = name
+
+
+class _ErrorWithReadOnlyProperty(HTTPException):
+    __slots__ = ("reason", "unset")
+
+    def __init__(self, *, name: str) -> None:
+        super().__init__(404, f"{name} not found")
+        self.__dict__["name"] = name
+        self.reason = "No such row"
+
+    @property
+    def name(self) -> str:
+        return self.__dict__["name"]
+
+
+@pytest.mark.parametrize("exception_type", [_NotFoundError, _ErrorWithReadOnlyProperty])
+def test__http_error_migrations__with_exception_object_that_is_raised_for_every_request__should_not_change_it(
+    create_versioned_app: CreateVersionedApp,
+    router: VersionedAPIRouter,
+    exception_type: Union[type[_NotFoundError], type[_ErrorWithReadOnlyProperty]],
+):
+    not_found = exception_type(name="User")
+    not_found.__cause__ = LookupError("No such row")
+
+    @router.get("/test")
+    async def endpoint():
+        raise not_found
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.status_code += 1
+        response.body["detail"] += "!"
+        response.headers["x-old"] = "1"
+
+    app = create_versioned_app(version_change(resp=migrate_response))
+
+    @app.exception_handler(exception_type)
+    async def handle_error(_request: Request, exc: Any):
+        assert type(exc) is exception_type
+        assert getattr(exc, "reason", "No such row") == "No such row"
+        return JSONResponse([exc.name, exc.detail, str(exc.__cause__)], exc.status_code, exc.headers)
+
+    with TestClient(app) as client:
+        for _ in range(2):
+            old_response = client.get("/test", headers={"x-api-version": "2000-01-01"})
+            assert old_response.status_code == 405
+            assert old_response.json() == ["User", "User not found!", "No such row"]
+            assert old_response.headers["x-old"] == "1"
+            new_response = client.get("/test", headers={"x-api-version": "2001-01-01"})
+            assert new_response.status_code == 404
+            assert new_response.json() == ["User", "User not found", "No such row"]
+            assert "x-old" not in new_response.headers
+
+
+class _FileAccessError(PermissionError, HTTPException):
+    def __init__(self) -> None:
+        PermissionError.__init__(self, 13, "Permission denied", "file.txt")
+        HTTPException.__init__(self, 403, "No access")
+
+
+class _ErrorWithDel(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(403, "No access")
+
+    def __del__(self) -> None:
+        pass
+
+
+class _ErrorWithItsOwnHeaders(HTTPException):
+    def __init__(self) -> None:
+        self.options: dict[str, Any] = {}
+        super().__init__(403, "No access")
+
+    @property
+    @override
+    def headers(self) -> Any:
+        return self.options["headers"]
+
+    @headers.setter
+    @override
+    def headers(self, value: Any) -> None:
+        self.options["headers"] = value
+
+
+@pytest.mark.parametrize("exception_type", [_FileAccessError, _ErrorWithDel, _ErrorWithItsOwnHeaders])
+def test__http_error_migrations__with_exception_that_a_copy_could_break__should_raise_it_without_collecting_cookies(
+    create_versioned_app: CreateVersionedApp,
+    router: VersionedAPIRouter,
+    exception_type: Union[type[_FileAccessError], type[_ErrorWithDel], type[_ErrorWithItsOwnHeaders]],
+):
+    raised = exception_type()
+    args = raised.args
+    handled = []
+    users = iter(["first", "second"])
+
+    @router.get("/test")
+    async def endpoint():
+        raise raised
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.set_cookie("user", next(users))
+
+    app = create_versioned_app(version_change(resp=migrate_response))
+
+    @app.exception_handler(HTTPException)
+    async def handle_error(_request: Request, exc: HTTPException):
+        handled.append((exc, exc.args, getattr(exc, "errno", None), getattr(exc, "filename", None)))
+        return JSONResponse(str(exc), exc.status_code, exc.headers)
+
+    with TestClient(app) as client:
+        for version in ("2000-01-01", "2000-01-01", "2001-01-01"):
+            client.cookies.clear()
+            response = client.get("/test", headers={"x-api-version": version})
+            assert (response.status_code, response.json()) == (403, str(raised))
+            # Such an object can keep the cookie of the first client, but it must not add the ones of the others
+            assert response.headers.get_list("set-cookie") == ["user=first; Path=/; SameSite=lax"]
+    expected = (args, getattr(raised, "errno", None), getattr(raised, "filename", None))
+    assert all(exc is raised and tuple(seen) == expected for exc, *seen in handled)
+
+
+def test__http_error_migrations__exception_with_del__should_only_run_it_once(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    released = []
+
+    class SlotError(HTTPException):
+        def __del__(self) -> None:
+            released.append(self.detail)
+
+    @router.get("/test")
+    async def endpoint():
+        raise SlotError(400, "No slots")
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.body["detail"] += "!"
+
+    clients = create_versioned_clients(version_change(resp=migrate_response))
+    assert clients["2000-01-01"].get("/test").json() == {"detail": "No slots!"}
+    gc.collect()
+    assert released == ["No slots!"]
+
+
+def test__http_error_migrations__changing_successful_exception_to_error__should_not_change_it(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    accepted = HTTPException(202, "Accepted")
+
+    @router.get("/test")
+    async def endpoint():
+        raise accepted
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def migrate_response(response: ResponseInfo):
+        response.status_code = 409
+        response.body["detail"] = "Not supported"
+
+    clients = create_versioned_clients(version_change(resp=migrate_response))
+    for _ in range(2):
+        old_response = clients["2000-01-01"].get("/test")
+        assert (old_response.status_code, old_response.json()) == (409, {"detail": "Not supported"})
+        new_response = clients["2001-01-01"].get("/test")
+        assert (new_response.status_code, new_response.json()) == (202, {"detail": "Accepted"})
+
+
+def test__http_exception__without_migrations_for_it__should_reach_exception_handler_as_same_object(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    raised = HTTPException(404, "Gone")
+    handled = []
+
+    @router.get("/test")
+    async def endpoint():
+        raise raised
+
+    async def handle_http_exception(_request: Request, exc: HTTPException):
+        handled.append(exc)
+        return JSONResponse(exc.detail, exc.status_code)
+
+    app = create_versioned_app(version_change())
+    app.exception_handlers[HTTPException] = handle_http_exception
+    with TestClient(app) as client:
+        for version in ("2001-01-01", "2000-01-01"):
+            response = client.get("/test", headers={"x-api-version": version})
+            assert (response.status_code, response.json()) == (404, "Gone")
+    assert len(handled) == 2
+    assert all(exc is raised for exc in handled)
+
+
 def test__request_and_response_migrations__for_endpoint_with_no_default_status_code__response_should_contain_default(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14213,6 +14537,281 @@ def test__response_migrations__with_migration_that_replaces_body_that_is_not_tex
     resp_2000 = clients["2000-01-01"].post("/test")
     assert (resp_2000.content, resp_2000.headers["content-length"]) == (expected_content, str(len(expected_content)))
     assert clients["2001-01-01"].post("/test").content == _IMAGE
+
+
+class _Chunks:
+    """A body that can be streamed several times, unlike a generator"""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"chunk"
+
+
+class _CompressedResponse(PlainTextResponse):
+    """It has required arguments, `__slots__`, and properties that keep their values under their own names"""
+
+    __slots__ = ("level",)
+
+    def __init__(self, content: str, level: int) -> None:
+        self.level = level
+        self.__dict__["etag"] = "etag"
+        super().__init__(content, headers={"content-encoding": "deflate"})
+        self.headers["content-length"] = str(len(self.body))
+
+    @property
+    def etag(self) -> str:
+        raise NotImplementedError
+
+    @property
+    @override
+    def body(self) -> bytes:
+        return self.__dict__["body"]
+
+    @body.setter
+    @override
+    def body(self, value: bytes) -> None:
+        self.__dict__["body"] = zlib.compress(value, self.level)
+
+
+@pytest.mark.parametrize(
+    ("make_response", "expected_text"),
+    [
+        (lambda: JSONResponse({"count": 0}), '{"count":1}'),
+        (lambda: PlainTextResponse("text"), "text"),
+        (lambda: FileResponse(__file__, filename="file.txt"), pathlib.Path(__file__).read_bytes().decode()),
+        (lambda: StreamingResponse(_Chunks()), "chunk"),
+        (lambda: _CompressedResponse("text", level=1), "text"),
+    ],
+    ids=["json", "text", "file", "streaming", "subclass"],
+)
+@pytest.mark.parametrize("read_headers_before", [False, True])
+def test__response_migrations__endpoint_returns_same_response_again__should_not_change_it(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    make_response: Callable[[], Response],
+    expected_text: str,
+    read_headers_before: bool,
+):
+    background_tasks: list[str] = []
+    shared_response = make_response()
+    shared_response.background = BackgroundTask(background_tasks.append, "ran")
+    if read_headers_before:
+        shared_response.headers["x-endpoint"] = "endpoint"
+    raw_headers, body = [*shared_response.raw_headers], getattr(shared_response, "body", None)
+
+    @router.get("/test")
+    async def endpoint():
+        return shared_response
+
+    user_numbers = iter(range(10))
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        user_number = next(user_numbers)
+        response.set_cookie("session", str(user_number))
+        response.headers["x-user"] = str(user_number)
+        response._response.headers["x-private"] = str(user_number)
+        response.status_code = 202
+        if isinstance(response.body, dict):
+            response.body["count"] += 1
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    fastapi_app = FastAPI()
+    fastapi_app.get("/test")(lambda: make_response())
+    expected_new_response = TestClient(fastapi_app).get("/test")
+
+    for user_number in range(2):
+        resp = clients["2000-01-01"].get("/test")
+        assert (resp.status_code, resp.text) == (202, expected_text)
+        assert resp.headers.get_list("set-cookie") == [f"session={user_number}; Path=/; SameSite=lax"]
+        assert (resp.headers["x-user"], resp.headers["x-private"]) == (str(user_number), str(user_number))
+
+        resp = clients["2001-01-01"].get("/test")
+        assert (resp.status_code, resp.content) == (200, expected_new_response.content)
+        assert not {"set-cookie", "x-user", "x-private"} & {*resp.headers}
+        assert resp.headers["x-api-version"] == "2001-01-01"
+
+        assert shared_response.status_code == 200
+        assert getattr(shared_response, "body", None) == body
+    assert not {b"set-cookie", b"x-user", b"x-private", b"x-api-version"} & {*dict(shared_response.raw_headers)}
+    # Starlette adds the headers of files itself when it sends the response of the endpoint
+    assert shared_response.raw_headers[: len(raw_headers)] == raw_headers
+    assert background_tasks == ["ran"] * 4
+
+
+def test__response_with_api_version_header__unversioned_route_returns_it_later__should_not_have_the_header():
+    shared_response = PlainTextResponse("text")
+    router = VersionedAPIRouter()
+    app = Cadwyn(versions=VersionBundle(Version("2001-01-01"), Version("2000-01-01")))
+
+    @router.get("/versioned")
+    @app.get("/unversioned")
+    async def endpoint():
+        return shared_response
+
+    app.generate_and_include_versioned_routers(router)
+    with TestClient(app) as client:
+        assert (
+            client.get("/versioned", headers={"x-api-version": "2000-01-01"}).headers["x-api-version"] == "2000-01-01"
+        )
+        assert "x-api-version" not in client.get("/unversioned").headers
+
+
+def test__response_migrations__with_new_response_object__should_send_it_unchanged(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        return StreamingResponse(_Chunks())
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response._response = StreamingResponse(iter(["new ", "chunks"]), headers={"x-new": "yes"})
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    resp = clients["2000-01-01"].get("/test")
+    assert (resp.text, resp.headers["x-new"]) == ("new chunks", "yes")
+    assert clients["2001-01-01"].get("/test").text == "chunk"
+
+
+class _RecordingResponse(JSONResponse):
+    was_sent = False
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self.was_sent = True
+        await super().__call__(scope, receive, send)
+
+
+def _make_response_that_records_its_sending(records: list[object]) -> Response:
+    response = _RecordingResponse({})
+    response.background = BackgroundTask(lambda: records.append("ran" if response.was_sent else "ran before"))
+    return response
+
+
+def _make_response_whose_generator_adds_background_task(records: list[object]) -> Response:
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"{}"
+        response.background = BackgroundTask(lambda: records.append("ran"))
+
+    response = StreamingResponse(stream())
+    return response
+
+
+@pytest.mark.parametrize(
+    "make_response",
+    [_make_response_that_records_its_sending, _make_response_whose_generator_adds_background_task],
+)
+def test__response_migrations__response_keeps_something_while_it_is_sent__others_should_see_it(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    make_response: Callable[[list[object]], Response],
+):
+    records: list[object] = []
+
+    @router.get("/test")
+    async def endpoint():
+        return make_response(records)
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response.headers["x-migrated"] = "yes"
+        response.status_code = 202
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    resp = clients["2000-01-01"].get("/test")
+    assert (resp.status_code, resp.json(), resp.headers["x-migrated"]) == (202, {}, "yes")
+    assert clients["2001-01-01"].get("/test").status_code == 200
+    assert records == ["ran", "ran"]
+
+
+def test__response_migrations__response_with_del__should_only_run_it_when_nothing_uses_the_response(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, tmp_path: pathlib.Path
+):
+    path = tmp_path / "file.txt"
+    path.write_text("content", encoding="utf-8")
+
+    class TemporaryFileResponse(FileResponse):
+        def __del__(self) -> None:
+            pathlib.Path(self.path).unlink()
+
+    responses = [TemporaryFileResponse(path)]
+
+    @router.get("/test")
+    async def endpoint():
+        return responses[0]
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response.headers["x-migrated"] = "yes"
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    for _ in range(2):
+        resp = clients["2000-01-01"].get("/test")
+        assert (resp.text, resp.headers["x-migrated"]) == ("content", "yes")
+        gc.collect()
+    responses.clear()
+    gc.collect()
+    assert not path.exists()
+
+
+class _CountingStreamingResponse(StreamingResponse):
+    """Its body and `__call__` share the state of one object"""
+
+    def __init__(self, sent_chunk_counts: list[int]) -> None:
+        self.chunk_count = 0
+        self.sent_chunk_counts = sent_chunk_counts
+        super().__init__(self.stream())
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        for _ in range(3):
+            self.chunk_count += 1
+            yield b"chunk"
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await super().__call__(scope, receive, send)
+        self.sent_chunk_counts.append(self.chunk_count)
+
+
+def test__response_migrations__leave_response_as_is__should_send_the_object_of_the_endpoint(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    sent_chunk_counts: list[int] = []
+
+    @router.get("/test")
+    async def endpoint():
+        return _CountingStreamingResponse(sent_chunk_counts)
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        assert (response.status_code, response.body) == (200, None)
+
+    for versioned_client in create_versioned_clients(version_change(resp=response_converter)).values():
+        assert versioned_client.get("/test").text == "chunk" * 3
+    assert sent_chunk_counts == [3, 3]
+
+
+def test__response_migrations__file_is_deleted_with_the_response__should_delete_it_after_sending(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, tmp_path: pathlib.Path
+):
+    path = tmp_path / "file.txt"
+
+    @router.get("/test")
+    async def endpoint():
+        path.write_text("content", encoding="utf-8")
+        response = FileResponse(path)
+        weakref.finalize(response, path.unlink)
+        return response
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def response_converter(response: ResponseInfo):
+        response.headers["x-migrated"] = "yes"
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+    resp = clients["2000-01-01"].get("/test")
+    assert (resp.text, resp.headers["x-migrated"]) == ("content", "yes")
+    gc.collect()
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(("path", "method"), [("/NOT_test", "POST"), ("/test", "PUT")])
@@ -15917,6 +16516,15 @@ def test__request_body_migration__with_other_lazy_body_reader__should_give_both_
         assert seen == ["a", PlainEnum.a]
 
 
+def _collect_dropped_apps() -> None:
+    # FastAPI's own caches of endpoint classifications are bounded, but some versions of them would keep the last apps
+    # alive too. Their names differ between the versions.
+    for value in vars(fastapi.dependencies.models).values():
+        if hasattr(value, "cache_clear"):
+            value.cache_clear()
+    gc.collect()
+
+
 def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_let_app_be_garbage_collected(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -15939,14 +16547,62 @@ def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_le
         return weakref.ref(next(iter(clients.values())).app)
 
     app_ref = serve_and_drop()
-    # FastAPI's own caches of endpoint classifications are bounded, but some versions of them would keep the last apps
-    # alive too. Their names differ between the versions.
-    for value in vars(fastapi.dependencies.models).values():
-        if hasattr(value, "cache_clear"):
-            value.cache_clear()
-    gc.collect()
+    _collect_dropped_apps()
 
     assert app_ref() is None
+
+
+def test__migrations_by_path__with_route_that_has_several_of_their_methods__should_run_once(
+    create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
+):
+    @router.api_route(test_path, methods=["POST", "PUT"])
+    async def endpoint(body: dict[str, int]):
+        return body
+
+    @convert_request_to_next_version_for(test_path, ["POST", "PUT"])
+    def migrate_request(request: RequestInfo):
+        request.body["value"] += 1
+
+    @convert_response_to_previous_version_for(test_path, ["POST", "PUT"])
+    def migrate_response(response: ResponseInfo):
+        response.body["value"] += 100
+
+    clients = create_versioned_clients(version_change(request=migrate_request, response=migrate_response))
+    client = clients["2000-01-01"]
+    assert client.post(test_path, json={"value": 0}).json() == {"value": 101}
+    assert client.put(test_path, json={"value": 0}).json() == {"value": 101}
+
+
+def test__migrations_by_path__with_many_dropped_apps_with_the_same_versions__should_run_once_for_their_route_only():
+    @convert_request_to_next_version_for("/migrated", ["POST"])
+    def migrate_request(request: RequestInfo):
+        request.body["value"] += 1
+
+    @convert_response_to_previous_version_for("/migrated", ["POST"])
+    def migrate_response(response: ResponseInfo):
+        response.body["value"] += 100
+
+    version_bundle = VersionBundle(
+        Version("2001-01-01", version_change(request=migrate_request, response=migrate_response)),
+        Version("2000-01-01"),
+    )
+
+    def serve_and_drop() -> tuple[int, int]:
+        async def endpoint(body: dict[str, int]):
+            return body
+
+        router = VersionedAPIRouter()
+        router.post("/migrated")(endpoint)
+        router.post("/untouched")(endpoint)
+        app = Cadwyn(versions=version_bundle)
+        app.generate_and_include_versioned_routers(router)
+        client = TestClient(app, headers={"x-api-version": "2000-01-01"})
+        return tuple(client.post(path, json={"value": 0}).json()["value"] for path in ("/migrated", "/untouched"))
+
+    # Python often gives the memory, and so the ids, of the routes of dropped apps to the routes of new apps
+    for _ in range(15):
+        assert serve_and_drop() == (101, 0)
+        _collect_dropped_apps()
 
 
 @pytest.mark.parametrize("wrap_fields", [False, True])

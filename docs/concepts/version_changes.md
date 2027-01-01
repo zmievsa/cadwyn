@@ -263,9 +263,15 @@ A migration by schema for a model that no route uses, e.g. a message that only t
 
 `migrate_response_body()` is the older way to migrate responses outside of routes, and it works as before. Its migrations get `latest_body` as you pass it, without turning models into data, and a response with the status code 200 whose headers and cookies it throws away, and it returns only the body. So pass it plain data, such as the result of `model_dump(by_alias=True)`: it passes objects of the HEAD models, also inside dicts and lists, to the migrations and the version's model as they are, so they can fail with a `ValidationError` or in the migrations that expect data ([#651](https://github.com/zmievsa/cadwyn/issues/651)). `migrate_response()` takes them. See [how to migrate data outside of routes](../how_to/migrate_data_outside_of_routes.md) to move to `migrate_response()`.
 
+#### Objects that you return or raise several times
+
+An app can return the same `Response` object, or raise the same `HTTPException` object, for several requests, e.g. from a cache. Migrations change a copy of such an object if it is of one of these classes itself: `HTTPException`, `Response`, `JSONResponse`, `HTMLResponse`, `PlainTextResponse`, `RedirectResponse`, or `FileResponse`.
+
+Return or raise a new object of any other class for each request, such as `StreamingResponse` and all subclasses, including those from libraries. Otherwise, the changes that migrations make for one client can reach other clients, so one user could get the session cookie of another.
+
 #### StreamingResponse and FileResponse migrations
 
-Migrations for the bodies of `fastapi.responses.StreamingResponse` and `fastapi.responses.FileResponse` are not directly supported yet ([1](https://github.com/zmievsa/cadwyn/issues/125), [2](https://github.com/zmievsa/cadwyn/issues/126)). However, you can use `ResponseInfo._response` attribute to get access to the original `StreamingResponse` or `FileResponse` and modify it as needed within your migrations.
+Migrations for the bodies of `fastapi.responses.StreamingResponse` and `fastapi.responses.FileResponse` are not directly supported yet ([1](https://github.com/zmievsa/cadwyn/issues/125), [2](https://github.com/zmievsa/cadwyn/issues/126)). However, you can use `ResponseInfo._response` attribute to get access to the `StreamingResponse` or `FileResponse` and modify it as needed within your migrations. It can be the object that the endpoint has returned or a copy of it, so return a new object for each request (see [above](#objects-that-you-return-or-raise-several-times)). If the endpoint returns the same object again, tasks that you add to its `BackgroundTasks` in `background` also run for the later requests, even if `_response` is a copy, because the copy has the same `BackgroundTasks` object.
 
 ## Pydantic RootModel migration warning
 

@@ -8,7 +8,7 @@ from logging import getLogger
 from typing import Any, Union
 
 import anyio
-from fastapi.routing import APIRouter
+from fastapi.routing import APIRouter, _apply_router_form_limits, _update_scope
 from pydantic import TypeAdapter, ValidationError
 from starlette import status
 from starlette.datastructures import URL
@@ -201,7 +201,10 @@ class _RootCadwynAPIRouter(APIRouter):
 
     @cached_property
     def versions(self):
-        return sorted(self.versioned_routers.keys())
+        if self.api_version_format == "date":
+            return sorted(self.versioned_routers.keys())
+        # Only the order of the version bundle, from the latest version to the oldest one, tells how strings are ordered
+        return list(reversed(self.versioned_routers))
 
     @same_method_definition_as_in(APIRouter.add_api_route)
     @override
@@ -246,6 +249,9 @@ class _RootCadwynAPIRouter(APIRouter):
         # It's a copy-paste from starlette.routing.Router
         # but in this version self.routes were replaced with routes from the function arguments
 
+        # FastAPI's router does this first too. `_update_scope` keeps these limits when an included router matches
+        _apply_router_form_limits(scope, self.form_limits)
+
         # URLVersionManager has already found the route while picking the version from the path
         path_version_match = scope.pop(_PATH_VERSION_MATCH_SCOPE_KEY, None)
         if (
@@ -253,7 +259,7 @@ class _RootCadwynAPIRouter(APIRouter):
             and path_version_match.routes is routes
             and path_version_match.key == _match_key(scope)
         ):
-            scope.update(path_version_match.child_scope)
+            _update_scope(scope, path_version_match.child_scope)
             await path_version_match.route.handle(scope, receive, send)
             return None
 
@@ -264,7 +270,7 @@ class _RootCadwynAPIRouter(APIRouter):
             # and hand over to the matching route if found.
             match, child_scope = route.matches(scope)
             if match == Match.FULL:
-                scope.update(child_scope)
+                _update_scope(scope, child_scope)
                 await route.handle(scope, receive, send)
                 return None
             if match == Match.PARTIAL and partial is None:
@@ -275,7 +281,7 @@ class _RootCadwynAPIRouter(APIRouter):
             #  Handle partial matches. These are cases where an endpoint is
             # able to handle the request, but is not a preferred option.
             # We use this in particular to deal with "405 Method Not Allowed".
-            scope.update(partial_scope)
+            _update_scope(scope, partial_scope)
             return await partial.handle(scope, receive, send)
 
         if scope["type"] == "http" and self.redirect_slashes and scope["path"] != "/":

@@ -2,6 +2,7 @@ import asyncio
 import functools
 import html
 import inspect
+import json
 import logging
 import re
 import threading
@@ -11,26 +12,42 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, cast
 
 import httpx
 import pytest
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+)
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
+from starlette.endpoints import HTTPEndpoint
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.responses import PlainTextResponse
 from starlette.responses import Response as StarletteResponse
+from starlette.routing import Host
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from typing_extensions import override
 
 from cadwyn import Cadwyn, current_dependency_solver
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn.middleware import VersionPickingMiddleware
-from cadwyn.route_generation import VersionedAPIRouter
+from cadwyn.route_generation import VersionedAPIRouter, generate_versioned_routers
 from cadwyn.routing import _RootCadwynAPIRouter
 from cadwyn_core.structure.endpoints import endpoint
 from cadwyn_core.structure.schemas import schema
@@ -1304,6 +1321,125 @@ def test__get_openapi__nonexisting_version__should_return_404():
     assert resp.json() == {"detail": "OpenApi file with version `2023-01-01` not found"}
 
 
+def _get_openapi_text(client: TestClient, version: str, path: str = "") -> str:
+    response = client.get(f"{path}/openapi.json", params={"version": version})
+    assert response.status_code == 200
+    return response.text
+
+
+@pytest.mark.parametrize("customizer", [None, lambda schema, _: schema])
+def test__get_openapi__repeated_requests__should_only_generate_each_document_once(customizer: Any):
+    generated_schemas: list[dict[str, Any]] = []
+
+    class Item(BaseModel):
+        # The models of every version keep it, unlike `__get_pydantic_json_schema__`
+        model_config = ConfigDict(json_schema_extra=generated_schemas.append)
+
+        name: str
+
+    router = VersionedAPIRouter()
+    webhooks = VersionedAPIRouter()
+    app = Cadwyn(versions=_two_versions(), webhooks=webhooks, openapi_customizer=customizer)
+
+    @router.post("/items")
+    @app.post("/unversioned_items")
+    @webhooks.post("item-created")
+    def create_item(item: Item) -> None:
+        raise NotImplementedError
+
+    app.generate_and_include_versioned_routers(router)
+    root_app = FastAPI()
+    root_app.mount("/first", app)
+    root_app.mount("/second", app)
+    versions = ("2022-02-02", "2021-01-01", "unversioned")
+    with TestClient(app) as client:
+        documents = []
+        for version in versions:
+            generated_schemas.clear()
+            documents.append(_get_openapi_text(client, version))
+            assert generated_schemas
+        generated_schemas.clear()
+        root_client = TestClient(root_app)
+        for path in ("/first", "/second", "/first"):
+            for version, document in zip(versions, documents, strict=True):
+                # The servers are in the same place as the configured ones
+                document_with_servers = document.replace('"paths":', f'"servers":[{{"url":"{path}"}}],"paths":', 1)
+                assert _get_openapi_text(root_client, version, path) == document_with_servers
+        assert [_get_openapi_text(client, version) for version in versions] == documents
+    assert generated_schemas == []
+
+
+def test__get_openapi__routes_or_settings_change_after_first_request__should_document_the_current_ones():
+    def endpoint_with_docs() -> None:
+        """First docs"""
+
+    app = Cadwyn(versions=_two_versions(), openapi_tags=[{"name": "first"}], servers=[{"url": "/first"}])
+    router = APIRouter()
+    app.include_router(router)
+    versioned_router = VersionedAPIRouter()
+    versioned_router.get("/versioned", tags=["first", "second"])(endpoint_with_docs)
+    app.generate_and_include_versioned_routers(versioned_router)
+    app.get("/changed", tags=["first", "second"])(endpoint_with_docs)
+
+    with TestClient(app) as client:
+
+        def get_openapis() -> list[dict[str, Any]]:
+            return [json.loads(_get_openapi_text(client, version)) for version in ("2022-02-02", "unversioned")]
+
+        assert [list(openapi["paths"]) for openapi in get_openapis()] == [["/versioned"], ["/changed"]]
+
+        router.get("/added_to_included_router")(endpoint_with_docs)
+        app.get("/added")(endpoint_with_docs)
+        assert list(get_openapis()[1]["paths"]) == ["/added_to_included_router", "/changed", "/added"]
+
+        # The new route is equal to the old one, and FastAPI doesn't count direct changes of the list
+        routes = app.router.unversioned_routes
+        [index] = [index for index, route in enumerate(routes) if getattr(route, "path", None) == "/changed"]
+        routes[index] = APIRoute("/changed", endpoint_with_docs, description="Second docs")
+        assert get_openapis()[1]["paths"]["/changed"]["get"]["description"] == "Second docs"
+
+        app.title = "New title"
+        cast("list[dict[str, Any]]", app.openapi_tags).append({"name": "second"})
+        app.servers[0]["url"] = "/second"
+        for openapi in get_openapis():
+            assert openapi["info"]["title"] == "New title"
+            assert openapi["servers"] == [{"url": "/second"}]
+        assert get_openapis()[0]["tags"] == [{"name": "first"}, {"name": "second"}]
+
+
+def test__get_openapi__with_settings_that_cannot_be_deep_copied__should_document_them_like_fastapi():
+    contact, tags = {"name": "First"}, {"first": {"name": "first"}}
+
+    class LicenseURL(str):
+        __slots__ = ()
+
+        def __deepcopy__(self, memo: object):
+            raise TypeError
+
+    settings: Any = {
+        "contact": MappingProxyType(contact),
+        "license_info": {"name": "MIT", "url": LicenseURL("https://example.com/")},
+        "openapi_external_docs": MappingProxyType({"url": "https://example.com/"}),
+        "openapi_tags": tags.values(),
+    }
+    router = VersionedAPIRouter()
+    router.get("/test", tags=["first"])(lambda: None)
+    fastapi_app = FastAPI(**settings)
+    app = Cadwyn(versions=_two_versions(), **settings)
+    app.generate_and_include_versioned_routers(router)
+
+    def get_settings(openapi: dict[str, Any]) -> list[Any]:
+        info = openapi["info"]
+        return [info["contact"], info["license"], openapi["externalDocs"], openapi["tags"]]
+
+    with TestClient(app) as client:
+        for name in ("First", "Second"):
+            contact["name"] = tags["first"]["description"] = name
+            fastapi_app.openapi_schema = None
+            openapi = json.loads(_get_openapi_text(client, "2021-01-01"))
+            assert get_settings(openapi) == get_settings(fastapi_app.openapi())
+
+
 def test__get_openapi__with_mounted_app__should_include_root_path_in_servers():
     root_app = FastAPI()
     root_app.mount("/my_api", Cadwyn(versions=VersionBundle(Version("2022-11-16"))))
@@ -2229,6 +2365,25 @@ def test__webhooks():
         )
 
 
+@pytest.mark.parametrize("version", ["2022-02-02", "2021-01-01", "unversioned"])
+def test__openapi__with_external_docs__should_have_them_in_every_document(version: str):
+    external_docs = {"description": "Guides", "url": "https://example.com/guides"}
+    app = Cadwyn(versions=_two_versions(), openapi_external_docs=external_docs)
+    app.get("/unversioned")(lambda: None)
+
+    with TestClient(app) as client:
+        assert client.get(f"/openapi.json?version={version}").json()["externalDocs"] == external_docs
+
+
+@pytest.mark.parametrize("dashboard", ["/docs", "/redoc"])
+def test__docs_dashboards__string_versions__should_be_listed_in_order_of_version_bundle(dashboard: str):
+    app = Cadwyn(versions=VersionBundle(Version("v10"), Version("v9"), Version("v1")), api_version_format="string")
+
+    with TestClient(app) as client:
+        versions = re.findall(rf"{dashboard}\?version=(\w+)", client.get(dashboard).text)
+    assert list(dict.fromkeys(versions)) == ["v1", "v9", "v10"]
+
+
 def test__docs_dashboards__custom_static_asset_urls():
     app = Cadwyn(
         versions=VersionBundle(Version("2022-11-16")),
@@ -2508,3 +2663,239 @@ def test__cadwyn_initialization__first_requests_in_several_threads__should_have_
     for router_of_version in app.router.versioned_routers.values():
         paths = [cast("APIRoute", route).path for route in router_of_version.routes]
         assert paths == ["/openapi.json", "/first", "/second"]
+
+
+_SMALL_FORM_PARTS: Any = {"max_part_size": 10}
+_BIG_FORM_PARTS: Any = {"max_part_size": 1000}
+
+
+async def _form_endpoint(field: Annotated[str, Form()]):
+    return len(field)
+
+
+@pytest.mark.parametrize(
+    ("app_limits", "outer_router_limits", "include_limits", "router_limits", "route_limits", "expected_status_code"),
+    [
+        (None, None, None, None, None, 200),
+        (_SMALL_FORM_PARTS, None, None, None, None, 400),
+        (None, _SMALL_FORM_PARTS, None, None, None, 400),
+        (None, None, _SMALL_FORM_PARTS, None, None, 400),
+        (None, None, None, _SMALL_FORM_PARTS, None, 400),
+        (None, None, None, None, _SMALL_FORM_PARTS, 400),
+        # The limits closest to the route win, but the ones for other things still apply
+        (_SMALL_FORM_PARTS, _BIG_FORM_PARTS, None, None, None, 200),
+        (None, _SMALL_FORM_PARTS, _BIG_FORM_PARTS, None, None, 200),
+        (None, None, _SMALL_FORM_PARTS, _BIG_FORM_PARTS, None, 200),
+        (None, None, None, _SMALL_FORM_PARTS, _BIG_FORM_PARTS, 200),
+        (_BIG_FORM_PARTS, None, None, None, _SMALL_FORM_PARTS, 400),
+        (_SMALL_FORM_PARTS, {"max_files": 1}, {"max_fields": 5}, {"max_files": 2}, {"max_fields": 6}, 400),
+        (None, _SMALL_FORM_PARTS, {"max_fields": 5}, {"max_files": 2}, {"max_fields": 6}, 400),
+    ],
+)
+def test__form_limits__of_app_and_routers__should_limit_forms_of_every_version_like_in_fastapi(
+    app_limits: Any,
+    outer_router_limits: Any,
+    include_limits: Any,
+    router_limits: Any,
+    route_limits: Any,
+    expected_status_code: int,
+):
+    router = VersionedAPIRouter(form_limits=router_limits)
+    router.post("/form", form_limits=route_limits)(_form_endpoint)
+    outer_router = VersionedAPIRouter(form_limits=outer_router_limits)
+    outer_router.include_router(router, form_limits=include_limits)
+
+    fastapi_app = FastAPI(form_limits=app_limits)
+    fastapi_app.include_router(outer_router)
+    app = Cadwyn(versions=_two_versions(), form_limits=app_limits)
+    app.generate_and_include_versioned_routers(outer_router)
+
+    with TestClient(fastapi_app) as fastapi_client, TestClient(app) as client:
+        responses = [
+            fastapi_client.post("/form", files={"field": (None, "a" * 100)}),
+            client.post("/form", files={"field": (None, "a" * 100)}, headers={"x-api-version": "2022-02-02"}),
+            client.post("/form", files={"field": (None, "a" * 100)}, headers={"x-api-version": "2021-01-01"}),
+        ]
+    assert [r.status_code for r in responses] == [expected_status_code] * 3
+    assert responses[1].json() == responses[2].json() == responses[0].json()
+
+
+def test__form_limits__of_app__should_limit_forms_of_unversioned_routes_and_mounted_apps_like_in_fastapi():
+    fastapi_app = FastAPI(form_limits=_SMALL_FORM_PARTS)
+    app = Cadwyn(versions=_two_versions(), form_limits=_SMALL_FORM_PARTS)
+    for app_ in (fastapi_app, app):
+        app_.post("/form")(_form_endpoint)
+        sub_app = FastAPI()
+        sub_app.post("/form")(_form_endpoint)
+        app_.mount("/mounted", sub_app)
+
+        with TestClient(app_) as client:
+            for path in ("/form", "/mounted/form"):
+                assert client.post(path, files={"field": (None, "a" * 100)}).status_code == 400
+                assert client.post(path, files={"field": (None, "a")}).json() == 1
+
+
+@pytest.mark.parametrize(
+    ("app_limits", "router_limits", "expected_status_code"),
+    [
+        (_SMALL_FORM_PARTS, None, 400),
+        (None, _SMALL_FORM_PARTS, 400),
+        (_SMALL_FORM_PARTS, _BIG_FORM_PARTS, 200),
+        (_SMALL_FORM_PARTS, {"max_fields": 5}, 400),
+    ],
+)
+@pytest.mark.parametrize("api_version_location", ["custom_header", "path"])
+def test__form_limits__of_app_and_unversioned_routers__should_limit_forms_like_in_fastapi(
+    app_limits: Any, router_limits: Any, expected_status_code: int, api_version_location: Any
+):
+    router = APIRouter(form_limits=router_limits)
+    router.post("/form")(_form_endpoint)
+    outer_router = APIRouter()
+    outer_router.include_router(router, prefix="/nested")
+    fastapi_app = FastAPI(form_limits=app_limits)
+    app = Cadwyn(versions=_two_versions(), form_limits=app_limits, api_version_location=api_version_location)
+    responses = []
+    for app_ in (fastapi_app, app):
+        app_.include_router(router)
+        app_.include_router(outer_router)
+        with TestClient(app_) as client:
+            responses.append([client.post(p, files={"field": (None, "a" * 100)}) for p in ("/form", "/nested/form")])
+    assert [r.status_code for r in responses[0] + responses[1]] == [expected_status_code] * 4
+    assert [r.json() for r in responses[1]] == [r.json() for r in responses[0]]
+
+
+async def _plain_endpoint(request: Request) -> StarletteResponse:
+    return PlainTextResponse(str(len(await request.body())))
+
+
+class _ClassEndpoint(HTTPEndpoint):
+    async def post(self, request: Request) -> StarletteResponse:
+        return await _plain_endpoint(request)
+
+
+def _router_with_plain_routes_and_mounts(**limits: Any) -> VersionedAPIRouter:
+    sub_app = FastAPI()
+    sub_app.post("/form", name="form")(_form_endpoint)
+    sub_app.add_route("/plain", _plain_endpoint, methods=["POST"])
+
+    router = VersionedAPIRouter(**limits)
+    router.add_route("/function", _plain_endpoint, methods=["POST"])
+    router.add_route("/class", cast("Any", _ClassEndpoint))
+    router.mount("/mounted", sub_app, name="mounted")
+    router.routes.append(Host("sub.example.com", sub_app, name="host"))
+    return router
+
+
+_SMALL_LIMITS: Any = {"max_body_size": 300, "form_limits": _SMALL_FORM_PARTS}
+_BIG_LIMITS: Any = {"max_body_size": 3000, "form_limits": _BIG_FORM_PARTS}
+
+
+@pytest.mark.parametrize(
+    ("app_limits", "outer_router_limits", "include_limits", "router_limits", "is_limited"),
+    [
+        ({}, {}, {}, {}, False),
+        (_SMALL_LIMITS, {}, {}, {}, True),
+        ({}, _SMALL_LIMITS, {}, {}, True),
+        ({}, {}, _SMALL_LIMITS, {}, True),
+        ({}, {}, {}, _SMALL_LIMITS, True),
+        # The limits closest to the route win
+        (_SMALL_LIMITS, _BIG_LIMITS, {}, {}, False),
+        ({}, _SMALL_LIMITS, _BIG_LIMITS, {}, False),
+        ({}, {}, _SMALL_LIMITS, _BIG_LIMITS, False),
+        (_BIG_LIMITS, {}, {}, _SMALL_LIMITS, True),
+        ({}, _BIG_LIMITS, {}, _SMALL_LIMITS, True),
+    ],
+)
+def test__limits__of_routers_with_plain_routes_and_mounts__should_limit_their_requests_like_in_fastapi(
+    app_limits: Any, outer_router_limits: Any, include_limits: Any, router_limits: Any, is_limited: bool
+):
+    outer_router = VersionedAPIRouter(**outer_router_limits)
+    outer_router.include_router(
+        _router_with_plain_routes_and_mounts(**router_limits), prefix="/prefix", **include_limits
+    )
+    fastapi_app = FastAPI(**app_limits)
+    fastapi_app.include_router(outer_router)
+    app = Cadwyn(versions=_two_versions(), **app_limits)
+    app.generate_and_include_versioned_routers(outer_router)
+    app_with_generated_router = FastAPI(**app_limits)
+    generated_routers = generate_versioned_routers(outer_router, _two_versions()).endpoints
+    app_with_generated_router.include_router(generated_routers["2021-01-01"])
+
+    def send_requests(app_: FastAPI, api_version: str) -> list[tuple[int, str]]:
+        with TestClient(app_, headers={"x-api-version": api_version}) as client:
+            plain_urls = ["/prefix/function", "/prefix/class", "/prefix/mounted/plain"]
+            plain_urls.append("http://sub.example.com/prefix/plain")
+            responses = [client.post(url, content=b"a" * size) for size in (1, 1000) for url in plain_urls]
+            responses.extend(
+                client.post(url, files={"field": (None, "a" * size)})
+                for size in (1, 50)
+                for url in ("/prefix/mounted/form", "http://sub.example.com/prefix/form")
+            )
+            responses.append(client.get("/prefix/function"))
+            return [(response.status_code, response.text) for response in responses]
+
+    expected = send_requests(fastapi_app, "2022-02-02")
+    assert [status_code for status_code, _ in expected] == [
+        *[200] * 4,
+        *[413 if is_limited else 200] * 4,
+        *[200] * 2,
+        *[400 if is_limited else 200] * 2,
+        405,
+    ]
+    assert send_requests(app, "2022-02-02") == expected
+    assert send_requests(app, "2021-01-01") == expected
+    assert send_requests(app_with_generated_router, "2021-01-01") == expected
+
+
+def test__limits__of_router_with_plain_routes_and_mounts__should_keep_their_endpoints_and_urls():
+    endpoints = []
+
+    def with_marker(endpoint: Any) -> Any:
+        endpoint.requires_admin = True
+        return endpoint
+
+    @with_marker
+    async def endpoint_with_scope(request: Request) -> StarletteResponse:
+        endpoints.append(request.scope["endpoint"])
+        return PlainTextResponse("ok")
+
+    async def asgi_app(scope: Scope, receive: Receive, send: Send) -> None:
+        await (await endpoint_with_scope(Request(scope)))(scope, receive, send)
+
+    router = _router_with_plain_routes_and_mounts(**_SMALL_LIMITS)
+    router.add_route("/scope", endpoint_with_scope)
+    router.mount("/asgi", asgi_app)
+    router.routes.append(Host("asgi.example.com", asgi_app))
+
+    @router.websocket("/websocket")
+    async def websocket_endpoint(websocket: WebSocket):
+        await websocket.accept()
+        await websocket.send_text(await websocket.receive_text())
+        await websocket.close()
+
+    outer_router = VersionedAPIRouter()
+    outer_router.include_router(router)
+    app = Cadwyn(versions=_two_versions())
+    app.generate_and_include_versioned_routers(outer_router)
+    generated_router = generate_versioned_routers(outer_router, _two_versions()).endpoints["2021-01-01"]
+    app_with_generated_router = FastAPI()
+    app_with_generated_router.include_router(generated_router)
+
+    for app_ in (app, app_with_generated_router):
+        endpoints.clear()
+        with TestClient(app_, headers={"x-api-version": "2021-01-01"}) as client:
+            for url in ("/scope", "/asgi", "http://asgi.example.com/"):
+                assert client.get(url).text == "ok"
+            # The limits are only for HTTP requests
+            with client.websocket_connect("/websocket") as websocket:
+                websocket.send_text("a" * 1000)
+                assert websocket.receive_text() == "a" * 1000
+        assert endpoints == [endpoint_with_scope, asgi_app, asgi_app]
+
+    for router_ in (app.router.versioned_routers["2021-01-01"], generated_router):
+        [route] = [route for route in router_.routes if getattr(route, "path", None) == "/scope"]
+        assert cast("Any", route).endpoint.requires_admin
+    for router_ in (app.router.versioned_routers["2021-01-01"], app_with_generated_router.router):
+        assert router_.url_path_for("mounted:form") == "/mounted/form"
+        assert router_.url_path_for("host:form").make_absolute_url("http://x.y") == "http://sub.example.com/form"
+        assert router_.url_path_for("endpoint_with_scope") == "/scope"

@@ -100,6 +100,32 @@ def _run_request_migrations(
     return has_run_migrations
 
 
+def _may_migrate_http_exception(
+    versions: "VersionBundle",
+    status_code: int,
+    current_version: VersionType,
+    head_route: "APIRoute",
+    response_target: "_SchemaMigrationTarget",
+) -> bool:
+    """Whether `_migrate_response` can run migrations for an `HTTPException` with this status code"""
+    newer_versions = versions.versions[: versions.version_values.index(current_version)]
+    if status_code < 300:
+        return bool(newer_versions)
+    return any(
+        migration.migrate_http_errors
+        for version in newer_versions
+        for version_change in version.changes
+        for migration in (
+            *_get_schema_migrations(
+                version_change.alter_response_by_schema_instructions,
+                response_target._replace(union_members=()),
+                _no_union_member,
+            ),
+            *version_change._route_to_response_migration_mapping.get(id(head_route), ()),
+        )
+    )
+
+
 def _migrate_response(
     versions: "VersionBundle",
     response_info: ResponseInfo,

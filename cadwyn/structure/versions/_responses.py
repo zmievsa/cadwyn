@@ -2,6 +2,7 @@ import contextlib
 import functools
 import http
 import json
+import types
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -19,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette._utils import is_async_callable
+from starlette.datastructures import Headers, MutableHeaders
 from typing_extensions import override
 
 from cadwyn_core.exceptions import CadwynError
@@ -33,7 +35,11 @@ from cadwyn_core.structure.versions._migration_targets import (
     _no_union_member,
     _SchemaMigrationTarget,
 )
-from cadwyn_core.structure.versions._migrations import _keep_restored_dumps_of_head_models, _prepare_response_content
+from cadwyn_core.structure.versions._migrations import (
+    _keep_restored_dumps_of_head_models,
+    _may_migrate_http_exception,
+    _prepare_response_content,
+)
 
 if TYPE_CHECKING:
     from cadwyn_core.structure.versions._bundle import VersionBundle
@@ -53,6 +59,111 @@ def _rescue_response(response_field: ModelField, head_response_model: object, co
     return _keep_restored_dumps_of_head_models(_rescue_body(response_field, data), data, head_response_model, content)
 
 
+_HEAP_TYPE_FLAG = 1 << 9
+
+
+def _get_builtin_base(cls: type) -> type:
+    """Return the closest builtin class that a class inherits from"""
+    return next(base for base in cls.__mro__ if not base.__flags__ & _HEAP_TYPE_FLAG)
+
+
+def _copy_attributes(source: object, target: object) -> None:
+    """Copy the attributes without running code of the class, such as a property that rejects or changes the values"""
+    vars(target).update(vars(source))
+    for cls in type(source).__mro__:
+        for slot in vars(cls).values():
+            if isinstance(slot, types.MemberDescriptorType):
+                with contextlib.suppress(AttributeError):  # It has no value
+                    slot.__set__(target, slot.__get__(source))
+
+
+def _can_copy_http_exception(exc: HTTPException) -> bool:
+    """Return whether the copy has everything that the exception has, and shares nothing that migrations change.
+
+    Other builtin classes, such as `OSError`, keep values that we can't copy, a `__del__` would also run for the copy,
+    and a property can keep the headers in an object that the copy shares.
+    """
+    cls = type(exc)
+    return (
+        _get_builtin_base(cls) is Exception
+        and not hasattr(exc, "__del__")
+        and not any(isinstance(getattr(cls, name, None), property) for name in ("status_code", "detail", "headers"))
+    )
+
+
+def _copy_http_exception(exc: HTTPException) -> HTTPException:
+    # The `__init__` and `__new__` of the class can have any parameters
+    copied_exc = Exception.__new__(type(exc), *exc.args)
+    _copy_attributes(exc, copied_exc)
+    copied_exc.__cause__ = exc.__cause__
+    copied_exc.__context__ = exc.__context__
+    copied_exc.__suppress_context__ = exc.__suppress_context__
+    return copied_exc.with_traceback(exc.__traceback__)
+
+
+# What Starlette runs when it sends a response, and `__del__`. The other methods only run before that. A subclass that
+# overrides `raw_headers` keeps the headers somewhere else
+_NAMES_USED_WHEN_SENDING = {
+    name
+    for cls in (FastapiResponse, StreamingResponse, FileResponse)
+    for name, value in vars(cls).items()
+    if (callable(value) or isinstance(value, property | classmethod)) and not name.startswith("__")
+} - {"render", "init_headers", "set_cookie", "delete_cookie"} | {"__call__", "__del__", "raw_headers"}
+
+
+def _can_copy_response(response: FastapiResponse) -> bool:
+    """Return whether nobody can tell that we send a copy of the response instead of the response itself.
+
+    Code that runs while the response is sent can keep something in it for others, e.g. the number of sent bytes for
+    a background task that has the original. We only know that there's no such code if Starlette does all the sending.
+    """
+    if isinstance(response, StreamingResponse) and hasattr(getattr(response, "body_iterator", None), "__anext__"):
+        # The generator of the endpoint is such code too. It can only run once, so nobody can send this response again
+        return False
+    return _get_builtin_base(type(response)) is object and not any(
+        name in _NAMES_USED_WHEN_SENDING
+        for cls in type(response).__mro__
+        if cls.__module__.partition(".")[0] not in {"starlette", "fastapi"}
+        for name in vars(cls)
+    )
+
+
+def _copy_response(response: FastapiResponse) -> FastapiResponse:
+    copied_response = object.__new__(type(response))
+    _copy_attributes(response, copied_response)
+    attributes = vars(copied_response)
+    attributes["raw_headers"] = [*response.raw_headers]
+    for name, value in attributes.items():
+        # Starlette keeps the object that `Response.headers` returns, and it changes the list of the original
+        if isinstance(value, MutableHeaders) and value.raw is response.raw_headers:
+            attributes[name] = MutableHeaders(raw=attributes["raw_headers"])
+    # Something can clean up when the original is garbage collected, e.g. a `weakref.finalize()` that deletes
+    # a temporary file, so it must live until the copy is sent
+    attributes["_cadwyn_original_response"] = response
+    return copied_response
+
+
+class _RepeatedHeaders(dict[str, str]):
+    """The headers of a migrated exception, which can repeat a name, e.g. to set several cookies.
+
+    Exception handlers always got a dict with the first value of each name, so it stays one. But responses take their
+    headers from `items()`, so it gives them all values.
+    """
+
+    def __init__(self, headers: Headers) -> None:
+        super().__init__(headers)
+        self._values = {name: headers.getlist(name) for name in self}
+
+    @override
+    def items(self) -> Any:
+        return [
+            (name, value)
+            for name, first_value in super().items()
+            # An exception handler can set a header again or add one
+            for value in (self._values[name] if self._values.get(name, [None])[0] == first_value else [first_value])
+        ]
+
+
 _NOT_DECODED = object()
 
 
@@ -61,16 +172,46 @@ class _ReturnedResponseInfo(ResponseInfo):
 
     It decodes the body when a migration asks for it, so without one, the body reaches the client as it is, even if
     it can't be decoded.
+
+    The endpoint can return the same object for every request, so everything that can change the response, such as
+    a migration, gets a copy of it from `_response` if we can copy it. If nothing asks for the copy,
+    `_current_response` stays the object of the endpoint.
     """
 
-    __slots__ = ("_body", "_decoded_body", "_is_json")
+    __slots__ = ("_body", "_current_response", "_decoded_body", "_is_copied", "_is_json")
 
     def __init__(self, response: FastapiResponse) -> None:
         self._body: Any = _NOT_DECODED
         self._decoded_body: Any = _NOT_DECODED
         # Only a body that we have decoded as JSON can be encoded back as JSON. The others stay text or bytes
         self._is_json = False
-        self._response = response
+        self._is_copied = False
+        self._current_response = response
+
+    @property
+    @override
+    def _response(self) -> FastapiResponse:
+        if not self._is_copied:
+            if _can_copy_response(self._current_response):
+                self._current_response = _copy_response(self._current_response)
+            self._is_copied = True
+        return self._current_response
+
+    @_response.setter
+    @override
+    def _response(self, value: FastapiResponse) -> None:
+        self._current_response = value
+        self._is_copied = True
+
+    @property
+    @override
+    def status_code(self) -> int:
+        return self._current_response.status_code
+
+    @status_code.setter
+    @override
+    def status_code(self, value: int) -> None:
+        self._response.status_code = value
 
     @property
     @override
@@ -90,12 +231,12 @@ class _ReturnedResponseInfo(ResponseInfo):
         # TODO (https://github.com/zmievsa/cadwyn/issues/125): Add support for migrating `StreamingResponse`
         # TODO (https://github.com/zmievsa/cadwyn/issues/126): Add support for migrating `FileResponse`
         # Starlette breaks Liskov Substitution principle and doesn't define `body` for them
-        body = getattr(self._response, "body", None)
-        if not body or isinstance(self._response, StreamingResponse | FileResponse):
+        body = getattr(self._current_response, "body", None)
+        if not body or isinstance(self._current_response, StreamingResponse | FileResponse):
             return None
         if isinstance(body, memoryview):
             body = bytes(body)
-        if isinstance(self._response, JSONResponse) and isinstance(body, str | bytes):
+        if isinstance(self._current_response, JSONResponse) and isinstance(body, str | bytes):
             # A subclass can render something else, e.g. compressed JSON
             with contextlib.suppress(ValueError):
                 decoded_body = json.loads(body)
@@ -104,12 +245,12 @@ class _ReturnedResponseInfo(ResponseInfo):
         if isinstance(body, bytes):  # pragma: no branch # I don't see a good use case for other types yet
             # E.g. an image, or a charset that isn't an encoding of text
             with contextlib.suppress(UnicodeError, LookupError):
-                return body.decode(self._response.charset)
+                return body.decode(self._current_response.charset)
         return body
 
     def _is_body_unchanged(self) -> bool:
         """Return whether the response still has the body that the endpoint has given it"""
-        body = getattr(self._response, "body", None)
+        body = getattr(self._current_response, "body", None)
         if not isinstance(body, bytes | memoryview):
             # We encode the others, such as the string that a subclass of `Response` renders
             return False
@@ -117,7 +258,7 @@ class _ReturnedResponseInfo(ResponseInfo):
             return True
         if not self._is_json or isinstance(self._body, bytes):
             return type(self._body) is type(self._decoded_body) and self._body == self._decoded_body
-        if type(self._response).render is JSONResponse.render and not isinstance(self._body, str):
+        if type(self._current_response).render is JSONResponse.render and not isinstance(self._body, str):
             # `_encode_body` gives the same bytes, so we don't have to find out
             return False
         # Migrations usually change the JSON in place. A subclass can write it differently, e.g. with indentation
@@ -126,8 +267,8 @@ class _ReturnedResponseInfo(ResponseInfo):
     def _is_sent_as_text(self) -> bool:
         """Return whether clients get a JSON string without its quotes because of the content type of the response"""
         return (
-            isinstance(self._response, JSONResponse)
-            and self.headers.get("content-type") != "application/json"
+            isinstance(self._current_response, JSONResponse)
+            and self._current_response.headers.get("content-type") != "application/json"
             and isinstance(self.body, str)
             and self._is_json
         )
@@ -136,7 +277,7 @@ class _ReturnedResponseInfo(ResponseInfo):
         """Give the response the body that the migrations have left"""
         if self._is_sent_as_text() or not self._is_body_unchanged():
             _set_body(self, is_json=self._is_json)
-        elif self._response.body:
+        elif self._current_response.body:
             _update_content_length(self)
 
 
@@ -151,9 +292,10 @@ def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
 
     # We skip cases without "body" attribute because of StreamingResponse and FileResponse
     # that do not have it. We don't support it too.
-    body, response = response_info.body, response_info._response
-    if body is None or not hasattr(response, "body"):
+    body = response_info.body
+    if body is None or not hasattr(response_info._response, "body"):
         return
+    response = response_info._response
     if isinstance(body, bytes):
         response.body = body
     elif isinstance(body, str) and (not is_json or response.headers.get("content-type") != "application/json"):
@@ -170,10 +312,14 @@ def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
 
 
 def _update_content_length(response_info: ResponseInfo) -> None:
-    if response_info.headers.get("content-length") is not None:
+    response = (
+        response_info._current_response if isinstance(response_info, _ReturnedResponseInfo) else response_info._response
+    )
+    content_length = str(len(response.body))
+    if response.headers.get("content-length", content_length) != content_length:
         # It makes sense to re-calculate content length because the previously calculated one
         # might slightly differ. If it differs -- uvicorn will break.
-        response_info.headers["content-length"] = str(len(response_info._response.body))
+        response_info.headers["content-length"] = content_length
 
 
 async def _convert_endpoint_response_to_version(  # noqa: C901
@@ -255,7 +401,7 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
 
     if isinstance(response_info, _ReturnedResponseInfo):
         response_info._update_response()
-        return response_info._response
+        return response_info._current_response
     if raised_exception is not None:
         _set_body(response_info, is_json=True)
         if response_info.status_code >= 400:
@@ -265,8 +411,17 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
                 detail = response_info.body
             if detail is None:
                 detail = http.HTTPStatus(response_info.status_code).phrase
+            headers = dict(response_info.headers)
+            if _may_migrate_http_exception(
+                versions, raised_exception.status_code, api_version, head_route, response_target
+            ) and _can_copy_http_exception(raised_exception):
+                # The endpoint can raise the same object for every request, so a migration must not change it. Without
+                # a copy, the object would also collect the cookies of all clients, so it only gets the first one
+                raised_exception = _copy_http_exception(raised_exception)
+                if len(headers) < len(response_info.headers):
+                    headers = _RepeatedHeaders(response_info.headers)
             raised_exception.detail = cast("str", detail)
-            raised_exception.headers = dict(response_info.headers)
+            raised_exception.headers = headers
             raised_exception.status_code = response_info.status_code
 
             raise raised_exception

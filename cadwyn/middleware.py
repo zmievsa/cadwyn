@@ -216,6 +216,8 @@ class VersionPickingMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
 
         if api_version is not None:
+            # `call_next` passes on the list of the `Response` that the endpoint returned, which can be a shared object
+            response.raw_headers = [*response.raw_headers]
             # We return it because we will be returning the **matched** version, not the requested one.
             # In date-based versioning with waterfalling, it makes sense.
             response.headers[self.api_version_parameter_name] = request.scope.get("cadwyn.api_version", api_version)

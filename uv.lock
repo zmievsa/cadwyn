@@ -113,7 +113,7 @@ wheels = [
 
 [[package]]
 name = "cadwyn"
-version = "9.2.4"
+version = "9.2.5"
 source = { editable = "." }
 dependencies = [
     { name = "cadwyn-core" },
@@ -211,7 +211,7 @@ dev = [
 
 [[package]]
 name = "cadwyn-core"
-version = "9.2.4"
+version = "9.2.5"
 source = { editable = "cadwyn-core" }
 dependencies = [
     { name = "pydantic" },
