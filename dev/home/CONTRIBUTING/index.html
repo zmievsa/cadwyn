@@ -2141,6 +2141,10 @@ in the lines that changed, and on <code>main</code> in every file.</p>
 early and print the matching <code>uv tool install ...</code> command to install it.</p>
 <p>Use <code>make lint</code> to run only the prek hooks. For a focused test run, use
 <code>uv run pytest</code> followed by the test path and any pytest options.</p>
+<p>CI runs the same checks, and runs the tests on all cores with
+<code>-n auto --dist worksteal</code>. Add these options to your own test runs to make them
+faster too. <code>make check</code> doesn't use them because it already runs the Python
+versions in parallel.</p>
 <p>Name tests using the <code>what</code>, <code>when</code>, <code>expected</code> convention:</p>
 <p><code>test__{what}__{when}__{expected}</code></p>
 <p><code>what</code> is the function or public interface under test, <code>when</code> describes the
