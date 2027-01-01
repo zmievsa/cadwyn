@@ -14577,7 +14577,7 @@ class _CompressedResponse(PlainTextResponse):
     [
         (lambda: JSONResponse({"count": 0}), '{"count":1}'),
         (lambda: PlainTextResponse("text"), "text"),
-        (lambda: FileResponse(__file__, filename="file.txt"), pathlib.Path(__file__).read_text(encoding="utf-8")),
+        (lambda: FileResponse(__file__, filename="file.txt"), pathlib.Path(__file__).read_bytes().decode()),
         (lambda: StreamingResponse(_Chunks()), "chunk"),
         (lambda: _CompressedResponse("text", level=1), "text"),
     ],
