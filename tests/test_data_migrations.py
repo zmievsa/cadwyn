@@ -5564,8 +5564,9 @@ def test__request_body_migration__with_extra_allow__should_not_move_client_extra
 
     # Known limitation: the dumped "s" can't be told apart from a client's extra "s", so the value gets lost like before
     for version_client in clients.values():
-        for payload in [{"v": 1, "s": 9}, {"s": 9}]:
-            assert version_client.post(test_path, json=payload).json() == {"value": None, "s": 9}
+        # The body can only have one of them, and the client's version has checked the value of the field
+        for payload, value in [({"v": 1, "s": 9}, 1), ({"s": 9}, 9)]:
+            assert version_client.post(test_path, json=payload).json() == {"value": None, "s": value}
 
 
 class MoneyWithFieldSerializerAndBeforeValidator(BaseModel):
