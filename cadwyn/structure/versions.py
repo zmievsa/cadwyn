@@ -63,6 +63,7 @@ from cadwyn.exceptions import (
 )
 
 from .._utils import Sentinel
+from ._client_values import _ClientValues, _find_client_values
 from ._hidden_fields import _remove_hidden_fields
 from .common import Endpoint, VersionedModel, VersionType
 from .data import (
@@ -72,6 +73,7 @@ from .data import (
     _AlterRequestBySchemaInstruction,
     _AlterResponseByPathInstruction,
     _AlterResponseBySchemaInstruction,
+    _BaseAlterRequestInstruction,
     _BaseAlterResponseInstruction,
 )
 from .endpoints import AlterEndpointSubInstruction
@@ -538,6 +540,24 @@ class VersionBundle:
                 return defined_version
         raise CadwynError("You tried to migrate to version that is earlier than the first version which is prohibited.")
 
+    def _iter_request_migrations(
+        self, body_type: object, current_version: VersionType, head_route: APIRoute
+    ) -> Iterator[_BaseAlterRequestInstruction]:
+        start = self.reversed_version_values.index(current_version)
+        head_route_id = id(head_route)
+        body_schema_key = _get_schema_migration_key(body_type)
+        for v in self.reversed_versions[start + 1 :]:
+            for version_change in v.changes:
+                if (
+                    body_schema_key is not None
+                    and body_schema_key in version_change.alter_request_by_schema_instructions
+                ):
+                    # Membership establishes that this annotation is a registered BaseModel key.
+                    schema = cast("type[BaseModel]", body_schema_key)
+                    yield from version_change.alter_request_by_schema_instructions[schema]
+                if head_route_id in version_change._route_to_request_migration_mapping:
+                    yield from version_change._route_to_request_migration_mapping[head_route_id]
+
     async def _migrate_request(
         self,
         body_type: object,
@@ -556,29 +576,17 @@ class VersionBundle:
         body_is_omitted: bool,
         form_model_is_omitted: bool,
         uploads_read_by_fastapi: "Union[_UploadPositions, None]",
+        client_values: Union[_ClientValues, None],
     ) -> dict[str, Any]:
-        start = self.reversed_version_values.index(current_version)
-        head_route_id = id(head_route)
-        body_schema_key = _get_schema_migration_key(body_type)
-        for v in self.reversed_versions[start + 1 :]:
-            for version_change in v.changes:
-                if (
-                    body_schema_key is not None
-                    and body_schema_key in version_change.alter_request_by_schema_instructions
-                ):
-                    # Membership establishes that this annotation is a registered BaseModel key.
-                    schema = cast("type[BaseModel]", body_schema_key)
-                    for instruction in version_change.alter_request_by_schema_instructions[schema]:
-                        instruction(request_info)
-                if head_route_id in version_change._route_to_request_migration_mapping:
-                    for instruction in version_change._route_to_request_migration_mapping[head_route_id]:
-                        instruction(request_info)
+        for instruction in self._iter_request_migrations(body_type, current_version, head_route):
+            instruction(request_info)
 
         request.scope["headers"] = tuple((key.encode(), value.encode()) for key, value in request_info.headers.items())
         del request._headers
         # This gives us the ability to tell the user whether cadwyn is running its dependencies or FastAPI
         CURRENT_DEPENDENCY_SOLVER_VAR.set("cadwyn")
 
+        body = request_info.body
         is_body_restored = False
         form_model_lookup = _FormModelLookup(head_dependant)
         if request_info._form is not None:
@@ -595,8 +603,9 @@ class VersionBundle:
                 head_dependant, head_route, body_for_solving, embed_body_fields=embed_body_fields
             )
         elif dumped_body_model is not None:
-            body_for_solving = _rescue_body(head_dependant.body_params[0], request_info.body)
-            is_body_restored = body_for_solving is not request_info.body
+            body = client_values.restore(request_info.body) if client_values else request_info.body
+            body_for_solving = _rescue_body(head_dependant.body_params[0], body)
+            is_body_restored = body_for_solving is not body
             body_for_solving = await _encode_json_values(
                 request, head_dependant, head_route, route, body_for_solving, embed_body_fields=embed_body_fields
             )
@@ -634,7 +643,7 @@ class VersionBundle:
             # reuses the dependencies of the first one, so they run as many times as before.
             if result.errors and is_body_restored:
                 result = await solve(
-                    body=_embed_form_model(request_info.body, form_model_lookup),
+                    body=_embed_form_model(body, form_model_lookup),
                     dependency_cache=result.dependency_cache,
                 )
         finally:
@@ -642,6 +651,8 @@ class VersionBundle:
             setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, solver_of_request)
         if result.errors:
             errors = _unembed_form_model_errors(result.errors, form_model_lookup.aliases)
+            if client_values:
+                errors = client_values.hide_in_errors(errors, request_info.body)
             raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=current_version)
         return result.values
 
@@ -908,6 +919,7 @@ class VersionBundle:
         dumped_body_model: Union[type[BaseModel], None] = None
         form_model_is_omitted = False
         uploads_read_by_fastapi: Union[_UploadPositions, None] = None
+        client_values: Union[_ClientValues, None] = None
         # This is a kind of body param you get when you define a single pydantic schema in your route's body
         if (
             len(route.dependant.body_params) == 1
@@ -926,6 +938,15 @@ class VersionBundle:
                 body = raw_body
             else:
                 body = raw_body.model_dump(by_alias=True, exclude_unset=True)
+                body, client_values = await _find_client_values(
+                    request,
+                    route,
+                    head_dependant,
+                    self,
+                    raw_body,
+                    body,
+                    has_migrations=any(self._iter_request_migrations(head_body_field, api_version, head_route)),
+                )
                 dumped_body_model = type(raw_body)
         else:
             # This is for requests without body or with complex body such as form or file
@@ -953,6 +974,7 @@ class VersionBundle:
             exit_stack=exit_stack,
             embed_body_fields=embed_body_fields,
             background_tasks=background_tasks,
+            client_values=client_values,
             dumped_body_model=dumped_body_model,
             body_is_omitted=body_is_omitted,
             form_model_is_omitted=form_model_is_omitted,

@@ -3424,6 +3424,17 @@ def _get_models_with_instructions(version: "Union[Version, HeadVersion]") -> "fr
     )
 
 
+@cache
+def _generate_copies_of_head_models(versions: "VersionBundle") -> "SchemaGenerator":
+    """Return copies of the head models that are made in the same way as the ones of the versions, without changes"""
+    if not versions.head_version.changes:
+        return generate_versioned_models(versions)[str(versions.versions[0].value)]
+    changed_models = frozenset[type[Union[BaseModel, Enum]]]().union(
+        *(_get_models_with_instructions(version) for version in versions._all_versions)
+    )
+    return SchemaGenerator(_create_model_bundle(versions), changed_models, _ReferenceCycles(changed_models), {})
+
+
 def _create_model_bundle(versions: "VersionBundle"):
     return _ModelBundle(
         enums={enum: _EnumWrapper(enum) for enum in versions.versioned_enums.values()},
