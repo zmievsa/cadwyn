@@ -861,6 +861,14 @@ def generate_versioned_models(versions: "VersionBundle") -> "dict[str, SchemaGen
     return version_to_context_map
 
 
+@cache
+def _generate_copies_of_head_models(versions: "VersionBundle") -> "SchemaGenerator":
+    """Return copies of the head models that are made in the same way as the ones of the versions, without changes"""
+    if not versions.head_version.changes:
+        return generate_versioned_models(versions)[str(versions.versions[0].value)]
+    return SchemaGenerator(_create_model_bundle(versions))
+
+
 def _create_model_bundle(versions: "VersionBundle"):
     return _ModelBundle(
         enums={enum: _EnumWrapper(enum) for enum in versions.versioned_enums.values()},
