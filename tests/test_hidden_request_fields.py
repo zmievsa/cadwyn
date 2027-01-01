@@ -1,6 +1,7 @@
 """Clients can't set the fields that `didnt_exist` hides in their version, whatever the shape of the body is"""
 
 import copy
+import sys
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Union
 
 import pytest
@@ -231,7 +232,9 @@ def test__request_with_several_body_params__fields_are_nested_as_deep_as_pydanti
         return flags
 
     user: dict[str, Any] = ADMIN
-    for _ in range(100):
+    # Pydantic rejects data on Windows that is fine on other systems
+    depth = 45 if sys.platform == "win32" else 100
+    for _ in range(depth):
         user = {**ADMIN, "friends": [user]}
     unknown: list[Any] = []
     for _ in range(500):
@@ -239,7 +242,7 @@ def test__request_with_several_body_params__fields_are_nested_as_deep_as_pydanti
 
     response = create_client(router).post("/users", json={"user": user, "unknown": unknown})
 
-    assert response.json() == [False] * 101
+    assert response.json() == [False] * (depth + 1)
 
 
 @pytest.mark.parametrize("has_other_params", [False, True])

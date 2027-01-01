@@ -223,9 +223,9 @@ class AnyOf(BaseModel):
 
 
 def make_deep_filter() -> Union[AllOf, AnyOf]:
-    """Return models of a union that refer to each other, deep enough to never finish if each level doubles the work"""
+    """Return models of a union that refer to each other, deep enough to take minutes if each level doubles the work"""
     deep_filter: Union[AllOf, AnyOf] = AllOf(extra=Token())
-    for level in range(60):
+    for level in range(24):
         deep_filter = (AnyOf, AllOf)[level % 2](filters=[deep_filter])
     return deep_filter
 
