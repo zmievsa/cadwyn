@@ -5,6 +5,25 @@ Please follow [the Keep a Changelog standard](https://keepachangelog.com/en/1.0.
 
 ## [Unreleased]
 
+## [7.4.2]
+
+### Fixed
+
+- **Security:** Clients can no longer set most of the fields that their API version hides, e.g. with `schema(User).field("is_admin").didnt_exist` in an older version or in `HeadVersion`. If a route had several body params, `Body(embed=True)`, or a body that only a dependency declares, Cadwyn passed the client's JSON or form on as it was. So any client could set `is_admin`, without an error or a warning. Now Cadwyn drops the keys of the fields that only newer versions or your latest models have. It does so in models, in their nested models, and in `Optional`, lists, and dicts of models. All other keys, names, and values stay as the client sent them. Routes with a single body param already ignored these fields.
+    - **Upgrade notes** for these routes:
+        - Request migrations and `await request.json()` no longer have the hidden keys, while `await request.body()` and `await request.form()` still have everything that the client sent. If you check signatures, use `await request.body()`: Cadwyn runs dependencies twice, and `request.json()` can differ in the second run.
+        - If your latest model requires a field that a version hides, clients of that version now get a 500 even if they send it, as they always have on routes with a single body param. Set the field in a request migration, or add it to that version with `schema(...).field(...).existed_as(...)`.
+        - If a version has a field under another name, e.g. with `schema(User).field("name").had(name="nick")`, Cadwyn drops the newer name too. Clients of that version that already send `name` instead of `nick` now get the default of the field.
+    - **Clients can still set hidden fields** where Cadwyn can't tell for sure what a key means, and outside of bodies. To close these cases, give the endpoint a separate model without the field.
+        - **Validators:** in models and fields with a `before`, `wrap`, or `plain` validator, and in everything nested in them. This includes models that inherit such a validator, e.g. from a base model of your whole app.
+        - **Other types around the model:** in tuples, `Sequence`, `Json[...]`, and unions, e.g. `User | Account` or `User | dict`. Only unions of one model, list, or dict with `None`, `str`, `bool`, numbers, dates, times, and `UUID` are safe.
+        - **Different types for the same data:** if the version has another model there, e.g. with `schema(Order).field("user").had(type=OldUser)`, or if another param reads the same data as a type that has the field, e.g. as a plain `dict`.
+        - **Special aliases:** in the values of fields whose alias is or contains an `AliasPath`, and if the hidden field reads a value that the version reads for another field.
+        - **Any key is welcome or nothing is migrated:** in models with `extra="allow"`, and in models of `Query()`, `Header()`, and `Cookie()` params.
+        - **Dataclasses and typed dicts:** in models inside dataclasses, `TypedDict`s, and `NamedTuple`s, on any route, also if it has a single body param. Cadwyn doesn't version these models at all.
+        - **Generics:** in models that are type args of a generic model or a `RootModel`, e.g. `Page[User]` or `RootModel[list[User]]`, on any route. This major doesn't version them either.
+        - **`Annotated` dependencies whose type doesn't change:** `Annotated[str, Depends(get_user)]` runs `get_user` with your latest models in every version, because `str` is the same in all of them. Write `user: str = Depends(get_user)` or give `get_user` a separate model.
+
 ## [7.4.1]
 
 ### Fixed
