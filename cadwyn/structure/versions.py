@@ -63,6 +63,7 @@ from cadwyn.exceptions import (
 )
 
 from .._utils import Sentinel
+from ._hidden_fields import _remove_hidden_fields
 from .common import Endpoint, VersionedModel, VersionType
 from .data import (
     RequestInfo,
@@ -929,6 +930,10 @@ class VersionBundle:
         else:
             # This is for requests without body or with complex body such as form or file
             body = await _get_body(request, route.body_field, exit_stack)
+            if body is not None:
+                body = _remove_hidden_fields(
+                    self, api_version, route, head_route, body, embed_body_fields=embed_body_fields
+                )
             if isinstance(body, FormData):
                 uploads_read_by_fastapi = _get_uploads_read_by_fastapi(route, head_route, head_dependant, body)
 
