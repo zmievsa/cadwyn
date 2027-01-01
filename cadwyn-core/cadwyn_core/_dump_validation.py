@@ -247,6 +247,10 @@ class _Field:
         return [key] in self.paths or (self.is_read_by_name and key == self.name)
 
     @property
+    def original_keys(self) -> set[str]:
+        return {path[0] for path in self.original_paths} | ({self.name} if self.is_read_by_name else set())
+
+    @property
     def keys(self) -> set[str]:
         return {path[0] for path in self.paths} | ({self.name} if self.is_read_by_name else set())
 
@@ -265,16 +269,17 @@ class _Rewriter:
     def __init__(
         self,
         schema: _Schema,
-        keys_of_source: Union[set[str], None] = None,
+        keys_of_source: Union[dict[str, set[str]], None] = None,
         models_with_client_data: frozenset[Any] = frozenset(),
         *,
         json_encoding: JsonEncoding = _NO_JSON_ENCODING,
     ) -> None:
         super().__init__()
         # Only fields of the type that has validated the body are passed on under other keys. All other keys, e.g. the
-        # ones in a `dict`, are the client's own ones, so a field that doesn't read them for the client must not do it
+        # ones in a `dict`, are the client's own ones, so a field that doesn't read them for the client must not do it.
+        # Each key has the ones that its value can come from
         self._keys_of_source = keys_of_source
-        self.passed_on_keys: set[str] = set()
+        self.passed_on_keys: dict[str, set[str]] = {}
         self.has_changes = False
         self.classes: list[Any] = []
         self.models_with_extra_keys: list[type[BaseModel]] = []
@@ -393,11 +398,11 @@ class _Rewriter:
     def _add_keys(self, schema: _Schema, owner: _Owner) -> None:
         fields = [_Field(name, field, owner.config) for name, field in _iter_fields(schema)]
         if self._has_objects:
-            self.passed_on_keys.update(field.name for field in fields)
+            self._pass_on((field.name, field) for field in fields)
             if schema["type"] == "model-fields" and _get_extra_behavior(schema, owner) == "allow":
                 self.models_with_extra_keys.append(owner.cls)
         if self._has_dumps:
-            self.passed_on_keys.update(field.dumped_key for field in fields)
+            self._pass_on((field.dumped_key, field) for field in fields)
             for field in fields:
                 if field.schema.get("serialization_exclude"):
                     self._lose(owner, field, "it has `exclude=True`")
@@ -411,7 +416,7 @@ class _Rewriter:
             keys_of_dump = {
                 field.dumped_key
                 for field in fields
-                if [field.dumped_key] not in field.paths and self._is_passed_on(field.dumped_key)
+                if [field.dumped_key] not in field.paths and self._is_passed_on(field.dumped_key, field)
             }
             for field in fields:
                 field.paths = [
@@ -419,7 +424,9 @@ class _Rewriter:
                 ]
         if self._has_dumps:
             self._add_dumped_keys(owner, fields, others, added_keys)
-        added_keys = {name: [key for key in keys if self._is_passed_on(key)] for name, keys in added_keys.items()}
+        added_keys = {
+            field.name: [key for key in added_keys[field.name] if self._is_passed_on(key, field)] for field in fields
+        }
         # The head also gets the keys of the client for models in e.g. lists if the version doesn't change their fields
         has_client_data = owner.cls in self._models_with_client_data and not self._has_dumps
         self._has_unread_keys |= any(added_keys.values()) and not has_client_data
@@ -460,8 +467,13 @@ class _Rewriter:
             {key for field in fields for key in field.keys},
         )
 
-    def _is_passed_on(self, key: str) -> bool:
-        return self._keys_of_source is None or key in self._keys_of_source
+    def _pass_on(self, fields: Iterable[tuple[str, _Field]]) -> None:
+        for key, field in fields:
+            self.passed_on_keys.setdefault(key, set()).update(field.original_keys)
+
+    def _is_passed_on(self, key: str, field: _Field) -> bool:
+        """Whether the key can have a value that the client has sent under one of the field's own keys"""
+        return self._keys_of_source is None or not self._keys_of_source.get(key, set()).isdisjoint(field.original_keys)
 
     def _add_dumped_keys(
         self, owner: _Owner, fields: list[_Field], others: dict[str, list[_Field]], added_keys: dict[str, list[str]]

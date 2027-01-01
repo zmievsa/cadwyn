@@ -11,6 +11,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, Union
 
 from fastapi import BackgroundTasks, Request, Response, params
+from fastapi._compat import ModelField
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute, _effective_route_context_var
 from pydantic import BaseModel
@@ -172,6 +173,9 @@ class RouteEngine:
         self.newer_changes = [change for change, _ in self._migrated_routes]
         # The dependency's param that decides what migrations get as the body, if it's not the endpoint's
         self.body_reader: Union[BodyReader, None] = None
+        # The params that decide what the head gets as the body, if the version has another type for it. Then the
+        # version can hide fields from the endpoint, and a dependency must not check what the client has sent for them
+        self._changed_bodies: list[BodyReader] = []
         # The key of the endpoint's body, if the routers that include the route make the client send others next to it
         self._alias_of_body: Union[str, None] = None
         # Whether these routers make FastAPI look the head's bodies up under their names, or None if they don't matter
@@ -257,17 +261,20 @@ class RouteEngine:
             migrates_bodies_of_dependencies=by_schema,
         )
         targets.validate_models()
+        engine = copy.copy(self)
+        engine._changed_bodies = [
+            source
+            for source in targets.sources
+            if self.comparison.is_param_different(source.field.field_info.annotation)
+        ]
         lost_fields = targets.lost_fields
         if lost_fields is not None:
             has_converters = self.has_request_converters or targets.has_converters_of_dependencies
             if self.settings.run_dependencies_only_once and not has_converters:
                 # Dependencies that the version doesn't change run before everything else
-                lost_fields = lost_fields.only_of(
-                    lambda reader: self.comparison.is_param_different(reader.field.field_info.annotation)
-                )
+                lost_fields = lost_fields.only_of(lambda reader: engine._is_body_changed_for(reader.field))
         if lost_fields is not None and self.settings.run_dependencies_only_once:
             lost_fields.validate()
-        engine = copy.copy(self)
         engine._lost_fields = lost_fields
         engine.body_reader = targets.body_reader
         if targets.has_converters_of_dependencies or targets.body_reader is not None:
@@ -275,6 +282,11 @@ class RouteEngine:
         if targets.has_converters_of_dependencies:
             engine.has_request_converters = True
         return engine
+
+    def _is_body_changed_for(self, param: ModelField) -> bool:
+        return self.comparison.is_param_different(param.field_info.annotation) or any(
+            source.decides_what_is_read_by(param) for source in self._changed_bodies
+        )
 
     def _get_outer_dependencies(self, dependant: Dependant) -> Sequence[Dependant]:
         """Return the dependencies that the routers that include the route give it"""
@@ -374,7 +386,7 @@ class RouteEngine:
             # HEAD's tree doesn't have the dependencies of the routers that include the route, so we compare it with
             # the one that doesn't have them either
             converted_route.dependant = self._dependant
-            convert = self._get_converter(converted_route, self.head_route.dependant)
+            convert = self._get_converter(converted_route, self.head_route.dependant, ())
             route.dependant = self._get_converting_dependant(version_dependant, convert, respond)
             return _get_fastapi_handler(route)
 
@@ -423,7 +435,8 @@ class RouteEngine:
         _reject_current_dependency_solver(head_dependant)
         divided = self._divide_dependants(override_dependencies(version_dependant, overrides), head_dependant)
         version_dependant = divided.before_migrations
-        convert = self._get_converter(copy.copy(route), divided.after_migrations)
+        outer_dependencies = head_dependant.dependencies[: len(self._get_outer_dependencies(route.dependant))]
+        convert = self._get_converter(copy.copy(route), divided.after_migrations, outer_dependencies)
         if divided.waiting:
             route_of_version = copy.copy(route)
 
@@ -433,6 +446,7 @@ class RouteEngine:
                     dataclasses.replace(
                         divided.after_migrations, dependencies=[*divided.checks_of_migrations, *dependencies]
                     ),
+                    outer_dependencies,
                 )
 
             version_dependant = run_waiting_after_invalid_request(
@@ -448,7 +462,9 @@ class RouteEngine:
 
         def needs_migrations(dependant: Dependant) -> bool:
             # Migrations can change every part of the body, whatever type a dependency reads it as
-            return bool(self.has_request_converters and dependant.body_params) or any(
+            return any(
+                self.has_request_converters or self._is_body_changed_for(param) for param in dependant.body_params
+            ) or any(
                 # The version can know types that the head doesn't, e.g. in `list["Item"]`
                 not param._type_adapter.pydantic_complete
                 or self.comparison.is_param_different(param.field_info.annotation)
@@ -530,7 +546,13 @@ class RouteEngine:
             security_scopes_param_name=None,
         )
 
-    def _get_converter(self, route: APIRoute, head_dependant: Dependant) -> Convert:
+    def _get_converter(
+        self,
+        route: APIRoute,
+        head_dependant: Dependant,
+        # The dependencies in the tree that the routers that include the route give it
+        outer_dependencies: Sequence[Dependant],
+    ) -> Convert:
         reader = self.body_reader
         head_body_field, route_with_body, head_dependant_with_body = self.template_body_field, route, head_dependant
         if reader is not None:
@@ -552,7 +574,7 @@ class RouteEngine:
         # the endpoint's `Json[...]` fields
         readers_of_client_json = frozenset(
             id(field.field_info)
-            for outer_dependency in self._get_outer_dependencies(route.dependant)
+            for outer_dependency in outer_dependencies
             for dependant in (outer_dependency, *iter_dependants(outer_dependency))
             for field in dependant.body_params
         )

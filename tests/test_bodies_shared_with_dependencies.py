@@ -2,10 +2,10 @@
 
 import json
 from datetime import date
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import pytest
-from fastapi import Body, Depends, Form
+from fastapi import Body, Depends, Form, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import (
     AfterValidator,
@@ -20,7 +20,7 @@ from pydantic import (
     field_validator,
 )
 
-from cadwyn import VersionedAPIRouter
+from cadwyn import Cadwyn, VersionedAPIRouter
 from cadwyn.exceptions import CadwynStructureError
 from cadwyn_core.structure import convert_request_to_next_version_for, schema
 from cadwyn_core.structure.data import RequestInfo
@@ -55,6 +55,10 @@ class OtherLogin(BaseModel):
 
     name: str
     role: str = HIDDEN
+    coupon: str = "none"
+
+
+class Coupon(BaseModel):
     coupon: str = "none"
 
 
@@ -110,7 +114,7 @@ def _pair(type_of_endpoint: Any, type_of_dependency: Any, value: str) -> tuple[A
     payment = create_model("Payment", name=(str, "Eve"), value=(type_of_endpoint, ...))
     with_coupon = create_model("PaymentWithCoupon", value=(type_of_dependency, ...), coupon=(str, "none"))
     change = schema(payment).field("name").had(description="Old")
-    return payment, with_coupon, change, {"value": value, "coupon": "A"}, "with a migration"
+    return payment, with_coupon, change, {"value": value, "coupon": "A"}, "always"
 
 
 @field_validator("role")
@@ -134,13 +138,14 @@ _ALLOWS_MORE_KEYS = schema(StrictLogin).had(config=ConfigDict(extra="ignore"))
         pytest.param(Login, Annotated[Any, Body()], _HIDES_ROLE, _ADMIN, "never", id="hidden-any"),
         pytest.param(Login, Login, _HIDES_ROLE, _ADMIN, "never", id="hidden-same model"),
         pytest.param(Login, LoginWithCoupon, _HIDES_ROLE, _ADMIN, "always", id="hidden-subclass"),
-        pytest.param(Login, OtherLogin, _HIDES_ROLE, _ADMIN, "with a migration", id="hidden-other model"),
+        pytest.param(Login, OtherLogin, _HIDES_ROLE, _ADMIN, "always", id="hidden-other model"),
+        pytest.param(Login, Coupon, _HIDES_ROLE, _ADMIN, "with a migration", id="hidden-model without common fields"),
         pytest.param(Login, AnyLogin, _HIDES_ROLE, _ADMIN, "never", id="hidden-model with extra fields"),
         pytest.param(Login, Login | Card, _HIDES_ROLE, _ADMIN, "never", id="hidden-union"),
         pytest.param(Login, dict[str, Any], _RENAMES_ROLE, _ADMIN, "never", id="renamed-dict"),
-        pytest.param(Login, OtherLogin, _RENAMES_ROLE, _ADMIN, "with a migration", id="renamed-other model"),
+        pytest.param(Login, OtherLogin, _RENAMES_ROLE, _ADMIN, "always", id="renamed-other model"),
         pytest.param(
-            Login, OtherLogin, schema(Login).validator(_only_guests).existed, _ADMIN, "with a migration", id="validator"
+            Login, OtherLogin, schema(Login).validator(_only_guests).existed, _ADMIN, "always", id="validator"
         ),
         pytest.param(
             LoginWithTwoKeys,
@@ -195,7 +200,7 @@ _ALLOWS_MORE_KEYS = schema(StrictLogin).had(config=ConfigDict(extra="ignore"))
             OrderOwnerWithCoupon,
             schema(Order).field("note").had(description="Old"),
             {"owner": "Eve", "n": "text"},
-            "with a migration",
+            "always",
             id="dependency with more fields dumps the field under another key",
         ),
     ],
@@ -243,6 +248,96 @@ def test__body_read_by_dependency__endpoint_should_get_the_same_as_without_the_d
     response = client.post("/", json=body)
     assert response.status_code == 200
     assert response.json() == expected.json()
+
+
+class LoginRole(BaseModel):
+    role: str = HIDDEN
+
+
+@with_all_settings
+@pytest.mark.parametrize("type_of_dependency", [LoginRole, LoginRole | None, dict[str, Any], AnyLogin])
+@ignores_lost_fields
+def test__hidden_field_checked_by_dependency__client_sends_allowed_value__check_should_see_the_same_as_endpoint(
+    settings: dict[str, Any], type_of_dependency: Any
+):
+    """Without this, a client could pass the check with a value that the endpoint never gets"""
+    router = VersionedAPIRouter()
+
+    async def allow_admins(login: Annotated[type_of_dependency, Body()]) -> None:
+        role = login.get("role") if isinstance(login, dict) else getattr(login, "role", HIDDEN)
+        if role != "admin":
+            raise HTTPException(403)
+
+    @router.post("/logins", dependencies=[Depends(allow_admins)])
+    async def log_in(login: Login) -> Any:
+        raise NotImplementedError
+
+    client = create_client(router, settings, _HIDES_ROLE)
+
+    assert client.post("/logins", json={"name": "Eve", "role": "admin"}).status_code == 403
+
+
+@pytest.mark.parametrize("has_migration", [False, True])
+def test__dependency_has_other_field_that_its_version_hides__app_should_start(has_migration: bool):
+    """The endpoint's version has another name for one field, and the latest one never had the other"""
+
+    class LoginWithNote(LoginRole):
+        note: str = "none"
+
+    router = VersionedAPIRouter()
+    bodies: list[Any] = []
+
+    async def read_role(login: LoginWithNote) -> None:
+        bodies.append(login)
+
+    @router.post("/logins", dependencies=[Depends(read_role)])
+    async def log_in(login: Login) -> Any:
+        return login.role
+
+    @convert_request_to_next_version_for(Login)
+    def migrate(request: RequestInfo) -> None:
+        request.body["role"] = request.body.pop("old_role")
+
+    client = create_client(
+        router,
+        {"run_dependencies_only_once": True},
+        _RENAMES_ROLE,
+        schema(LoginWithNote).field("note").didnt_exist,
+        **({"migrate": migrate} if has_migration else {}),
+    )
+    with pytest.warns(UserWarning, match="Cadwyn can lose fields"):
+        client.get("/")
+    response = client.post("/logins", json={"name": "Eve", "old_role": "admin"})
+
+    role = "admin" if has_migration else HIDDEN
+    assert response.json() == role
+    assert bodies == [LoginWithNote(role=role)]
+
+
+@with_all_settings
+def test__dependency_reads_the_dumped_name_from_another_key__client_sends_the_name__dependency_should_not_get_it(
+    settings: dict[str, Any],
+):
+    router = VersionedAPIRouter()
+
+    class LoginWithRoleKey(BaseModel):
+        name: str = Field(default="nobody", validation_alias="userName")
+
+    bodies: list[Any] = []
+
+    async def read_name(login: LoginWithRoleKey) -> None:
+        bodies.append(login.name)
+
+    @router.post("/logins", dependencies=[Depends(read_name)])
+    async def log_in(login: OpenLogin) -> Any:
+        return login.name
+
+    client = create_client(router, settings, schema(OpenLogin).field("name").had(description="Old"))
+
+    assert client.post("/logins", json={"name": "Eve"}).json() == "Eve"
+    assert client.post("/logins", json={"name": "Eve", "userName": "Adam"}).json() == "Eve"
+    assert set(bodies[: len(bodies) // 2]) == {"nobody"}
+    assert set(bodies[len(bodies) // 2 :]) == {"Adam"}
 
 
 class LoginWithUnresolvedType(Login):
@@ -427,14 +522,18 @@ class EventKind(BaseModel):
 
 @with_all_settings
 @pytest.mark.parametrize("type_of_dependency", [EventKind, dict[str, Any]])
+@pytest.mark.parametrize("is_overridden", [False, True])
 @ignores_lost_fields
 @ignores_app_dependencies
 def test__json_field__app_dependency_reads_another_type__endpoint_should_get_what_the_client_has_sent(
-    settings: dict[str, Any], type_of_dependency: Any
+    settings: dict[str, Any], type_of_dependency: Any, is_overridden: bool
 ):
     router = VersionedAPIRouter()
 
     async def audit(event: type_of_dependency) -> None:
+        pass
+
+    async def audit_in_tests(event: type_of_dependency) -> None:
         pass
 
     @router.post("/events")
@@ -446,6 +545,8 @@ def test__json_field__app_dependency_reads_another_type__endpoint_should_get_wha
         request.body["kind"] += "!"
 
     client = create_client(router, settings, migrate=migrate, dependencies=[Depends(audit)])
+    if is_overridden:
+        cast("Cadwyn", client.app).dependency_overrides[audit] = audit_in_tests
 
     for data in ("123", {"a": 1}):
         assert client.post("/events", json={"kind": "a", "data": json.dumps(data)}).json() == [data]

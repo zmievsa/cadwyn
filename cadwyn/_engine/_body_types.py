@@ -60,6 +60,8 @@ class _Shape(NamedTuple):
     others: object
     # Whether an array loses repeated items
     is_set: bool = False
+    # The type of the keys of a dict
+    keys: object = str
 
 
 # The pairs of types that are being compared, each with whether it's about the objects of models
@@ -71,13 +73,43 @@ def keeps_everything_of(source: object, reader: object) -> Union[bool, None]:
     return _compare(source, reader, None, frozenset())
 
 
+def find_lost_fields(source: object, reader: object) -> Union[AbstractSet[str], None]:
+    """Return the fields of the model `reader` that `source` certainly doesn't keep, or None if they aren't models"""
+    model, model_of_reader = _get_model(source), _get_model(reader)
+    if model is None or model_of_reader is None:
+        return None
+    shape = _get_shape(model)
+    return {
+        field.name
+        for field in _get_shape(model_of_reader).fields
+        if _compare_field(shape, field, reads_objects=False, compared=frozenset()) is False
+    }
+
+
+def has_none_of(source: object, reader: object) -> bool:
+    """Whether the types are models and certainly have no fields in common"""
+    model = _get_model(reader)
+    return (
+        model is not None
+        and model.model_config.get("extra") != "allow"
+        and find_lost_fields(source, model) == model.model_fields.keys()
+    )
+
+
+def _get_model(type_: object) -> Union[type[BaseModel], None]:
+    members = _get_members(_resolve(type_))
+    if len(members) == 1 and lenient_issubclass(members[0], BaseModel) and not issubclass(members[0], RootModel):
+        return members[0]
+    return None
+
+
 def _takes_values_of(reader: Any, source: Any) -> bool:
     """Whether the scalar type takes what Pydantic has made of a JSON value for the other one, e.g. a `UUID`"""
-    is_literal = get_origin(reader) is Literal
     if get_origin(source) is Literal or source is EmailStr:
         return True
     if lenient_issubclass(source, Enum):
-        return not is_literal or issubclass(source, (str, int))
+        # Pydantic only takes the members of other enums for a few types, e.g. for `str`
+        return issubclass(source, (str, int)) or (reader is not bool and lenient_issubclass(reader, (str, int)))
     if lenient_issubclass(source, (int, float, Decimal)):
         takes_strings = lenient_issubclass(reader, (str, bytes)) or any(
             isinstance(arg, str) for arg in get_args(reader)
@@ -105,21 +137,17 @@ def _compare(
         return None
     if _get_head_type(source) == _get_head_type(reader) or (source, reader, reads_objects) in compared:
         return True
+    if source is Any:
+        return True
+    if isinstance(source, UnionType) or isinstance(reader, UnionType):
+        return _compare_unions(source, reader, reads_objects, compared | {(source, reader, reads_objects)})
     if is_scalar(source) and is_scalar(reader):
         return _takes_values_of(reader, source) or None
-    if source is Any or is_scalar(source) or is_scalar(reader):
+    if is_scalar(source) or is_scalar(reader):
         return True
     if reader is _Unknown:
         return None
     compared |= {(source, reader, reads_objects)}
-    if isinstance(source, UnionType) or isinstance(reader, UnionType):
-        # We can't tell which member the body becomes
-        answers = {
-            _compare(one, other, reads_objects, compared)
-            for one in _get_members(source)
-            for other in _get_members(reader)
-        }
-        return answers.pop() if len(answers) == 1 else None
     if reads_objects is None:
         reads_objects = not lenient_issubclass(source, BaseModel)
     if lenient_issubclass(source, RootModel):
@@ -137,6 +165,23 @@ def _compare(
         # a dict or a dataclass of an object
         return None
     return _compare_shapes(_get_shape(source, is_dumped=not reads_objects), shape_of_reader, reads_objects, compared)
+
+
+def _compare_unions(
+    source: object, reader: object, reads_objects: Union[bool, None], compared: _Compared
+) -> Union[bool, None]:
+    members, members_of_reader = _get_members(source), _get_members(reader)
+    scalars_of_reader = list(filter(is_scalar, members_of_reader))
+    answers: set[Union[bool, None]] = set()
+    for member in members:
+        if is_scalar(member) and scalars_of_reader:
+            # Pydantic tries all of them
+            takes_values = any(_compare(member, scalar, reads_objects, compared) for scalar in scalars_of_reader)
+            answers.add(takes_values or None)
+        else:
+            answers |= {_compare(member, other, reads_objects, compared) for other in members_of_reader}
+    # We can't tell which member the body becomes
+    return answers.pop() if len(answers) == 1 else None
 
 
 def _compare_shapes(
@@ -158,6 +203,7 @@ def _compare_shapes(
                 if key not in keys_of_reader
             ]
         answers.append(_compare_other_keys(shape, shape_of_reader.others, reads_objects, compared))
+        answers.append(_compare(shape.keys, shape_of_reader.keys, reads_objects, compared))
         if shape.is_set and not shape_of_reader.is_set:
             # Like in `_compare_field`, that's only a loss if the client has sent such a body
             answers.append(None)
@@ -274,7 +320,7 @@ def _get_shape(type_: object, *, is_dumped: bool = True) -> _Shape:
     if _is_dict(origin):
         if lenient_issubclass(origin, collections.Counter):
             return _Shape(is_object=True, fields=(), others=int)
-        return _Shape(is_object=True, fields=(), others=args[1] if args else Any)
+        return _Shape(is_object=True, fields=(), others=args[1] if args else Any, keys=args[0] if args else Any)
     if is_array(origin):
         return _Shape(
             is_object=False,

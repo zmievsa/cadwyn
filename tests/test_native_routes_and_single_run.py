@@ -3980,6 +3980,10 @@ class _PlainEnum(Enum):
     A = "a"
 
 
+class _OtherPlainEnum(Enum):
+    A = "a"
+
+
 def _create_model_of_value(type_: Any) -> type[BaseModel]:
     return create_model("_Value", value=(type_, ...))
 
@@ -4036,6 +4040,69 @@ def test__keeps_everything_of__recursive_union__should_distinguish_reading_dumps
             {"value": "00000000-0000-0000-0000-000000000001"},
             _CAN_LOSE,
             id="optional uuid as string",
+        ),
+        pytest.param(
+            _create_model_of_value(UUID),
+            _create_model_of_value(str | None),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            _CAN_LOSE,
+            id="uuid as optional string",
+        ),
+        pytest.param(
+            _create_model_of_value(UUID | None),
+            _create_model_of_value(str),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            _CAN_LOSE,
+            id="optional uuid as string-required",
+        ),
+        pytest.param(
+            _create_model_of_value(UUID),
+            _create_model_of_value(str | int),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            _CAN_LOSE,
+            id="uuid as string or int",
+        ),
+        pytest.param(
+            _create_model_of_value(UUID),
+            _create_model_of_value(str | UUID),
+            {"value": "00000000-0000-0000-0000-000000000001"},
+            None,
+            id="uuid as string or uuid",
+        ),
+        pytest.param(
+            _create_model_of_value(list[int]),
+            _create_model_of_value(list[str | None]),
+            {"value": ["5"]},
+            _CAN_LOSE,
+            id="ints as optional strings",
+        ),
+        pytest.param(
+            _create_model_of_value(dict[UUID, int]),
+            _create_model_of_value(dict[str, int]),
+            {"value": {"00000000-0000-0000-0000-000000000001": 1}},
+            _CAN_LOSE,
+            id="keys as strings",
+        ),
+        pytest.param(
+            _create_model_of_value(dict[UUID, int]),
+            _create_model_of_value(dict),
+            {"value": {"00000000-0000-0000-0000-000000000001": 1}},
+            None,
+            id="keys as anything",
+        ),
+        pytest.param(
+            _create_model_of_value(_PlainEnum),
+            _create_model_of_value(_StringEnum),
+            {"value": "a"},
+            None,
+            id="enum as string enum",
+        ),
+        pytest.param(
+            _create_model_of_value(_PlainEnum),
+            _create_model_of_value(_OtherPlainEnum),
+            {"value": "a"},
+            _CAN_LOSE,
+            id="enum as other enum",
         ),
         pytest.param(
             _create_model_of_value(str),

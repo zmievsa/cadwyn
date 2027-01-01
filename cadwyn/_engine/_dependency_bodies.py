@@ -41,7 +41,7 @@ from cadwyn_core.structure.versions._migration_targets import (
     _SchemaMigrationTarget,
 )
 
-from ._body_types import has_models, keeps_everything_of
+from ._body_types import find_lost_fields, has_models, has_none_of, keeps_everything_of
 from ._dependants import (
     are_fields_embedded,
     get_dependency_keys,
@@ -83,18 +83,30 @@ class BodyReader(NamedTuple):
             return type_
         return Union[tuple(arg for arg in get_args(type_) if arg is not NoneType)]
 
+    def decides_what_is_read_by(self, param: ModelField) -> bool:
+        """Whether the param reads the same body, and fields of it that this one could have too"""
+        # Otherwise, FastAPI has embedded both, because an outer dependency reads another body
+        return param.name == self.field.name and not all(
+            has_none_of(field.field_info.annotation, param.field_info.annotation)
+            for field in (self.field, self.head_field)
+        )
+
     def keeps_everything_of(self, other: "BodyReader") -> Union[bool, None]:
         """Whether the data of this param has everything that the other one reads, or None if we can't tell"""
         # The version can have other names of fields than an outer param, which has the types of the head
-        source, reader = (self.head_field, other.head_field) if other.is_outer else (self.field, other.field)
-        answer = keeps_everything_of(source.field_info.annotation, reader.field_info.annotation)
-        if answer is False and (
-            keeps_everything_of(self.head_field.field_info.annotation, other.head_field.field_info.annotation)
-            is not False
-        ):
-            # Migrations can make the field of what the version has instead, e.g. under its old name
-            return None
-        return answer
+        types_of_head = self.head_field.field_info.annotation, other.head_field.field_info.annotation
+        types = (
+            types_of_head if other.is_outer else (self.field.field_info.annotation, other.field.field_info.annotation)
+        )
+        answer = keeps_everything_of(*types)
+        if answer is not False:
+            return answer
+        # Migrations can make a field of what the version has instead, e.g. under its old name. So it's only certain
+        # that a field gets lost if the head's types lose it too
+        lost_fields, lost_fields_of_head = find_lost_fields(*types), find_lost_fields(*types_of_head)
+        if lost_fields is None or lost_fields_of_head is None:
+            return False if keeps_everything_of(*types_of_head) is False else None
+        return None if lost_fields.isdisjoint(lost_fields_of_head) else False
 
 
 class ValidBody(NamedTuple):
@@ -280,7 +292,8 @@ class LostFields(NamedTuple):
                 f"its dependencies declare the same body as {others}, which has fields that {source} of the endpoint "
                 "doesn't have. The endpoint's type decides what request converters and dependencies get, so they would "
                 f"lose these fields. Declare a type that has all of them in the endpoint too, e.g. {others}. If "
-                f"request converters by schema migrate {source}, pass this type to them too."
+                f"request converters by schema migrate {source}, pass this type to them too, or instead of {source} if "
+                "no other endpoint declares it."
             )
 
     def describe(self, route: str) -> str:
@@ -456,6 +469,15 @@ class BodyTargets:
                 "schema also runs for the bodies that only dependencies declare. Remove the converter by path if it "
                 "does the same. If it does something else, move it to a version change of its own."
             )
+
+    @property
+    def sources(self) -> list[BodyReader]:
+        """The params that decide what all others read after the migrations"""
+        if self.body_reader is not None:
+            return [self.body_reader]
+        if _is_embedded(self._readers):
+            return []  # All of them get what the client has sent
+        return [reader for reader in self._readers if reader.is_of_endpoint]
 
     @property
     def has_converters_of_dependencies(self) -> bool:

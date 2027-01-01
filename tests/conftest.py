@@ -1,3 +1,6 @@
+import socket
+import struct
+import sys
 import threading
 import uuid
 from collections.abc import Sequence
@@ -35,6 +38,20 @@ from cadwyn_core.structure.versions import HeadVersion
 
 CURRENT_DIR = Path(__file__).parent
 Undefined = object()
+
+if sys.platform == "win32":  # pragma: no cover
+    # Every request of a `TestClient` creates an event loop. On Windows, its socket pair takes a TCP port, which stays
+    # reserved for a while after the loop closes. The tests send so many requests that they would run out of ports, and
+    # `socket.socketpair()` then waits forever. Without lingering, the port is free again right away.
+    _original_socketpair = socket.socketpair
+
+    def _socketpair_that_frees_its_port(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
+        pair = _original_socketpair(*args, **kwargs)
+        for end in pair:
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
+        return pair
+
+    vars(socket)["socketpair"] = _socketpair_that_frees_its_port
 
 # The settings of `Cadwyn()` and `generate_versioned_routers()` that give the behavior of Cadwyn 9 and of Cadwyn 10
 CADWYN_9_BEHAVIOR: dict[str, Any] = {}
