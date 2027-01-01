@@ -45,7 +45,14 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_dependant, get_validation_alias, solve_dependencies
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.routing import APIRoute
 from pydantic import AliasChoices, AliasPath, BaseModel, RootModel
 from pydantic.fields import FieldInfo
@@ -656,6 +663,24 @@ class VersionBundle:
             raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=current_version)
         return result.values
 
+    def _iter_response_migrations(
+        self, head_response_model: object, current_version: VersionType, head_route: Union[APIRoute, None]
+    ) -> Iterator[_BaseAlterResponseInstruction]:
+        head_route_id = id(head_route)
+        end = self.version_values.index(current_version)
+        response_schema_key = _get_schema_migration_key(head_response_model)
+        for v in self.versions[:end]:
+            for version_change in v.changes:
+                if (
+                    response_schema_key is not None
+                    and response_schema_key in version_change.alter_response_by_schema_instructions
+                ):
+                    # Membership establishes that this annotation is a registered key.
+                    schema = cast("type", response_schema_key)
+                    yield from version_change.alter_response_by_schema_instructions[schema]
+                if head_route_id in version_change._route_to_response_migration_mapping:
+                    yield from version_change._route_to_response_migration_mapping[head_route_id]
+
     def _migrate_response(
         self,
         response_info: ResponseInfo,
@@ -663,27 +688,9 @@ class VersionBundle:
         head_response_model: object,
         head_route: Union[APIRoute, None],
     ) -> ResponseInfo:
-        head_route_id = id(head_route)
-        end = self.version_values.index(current_version)
-        response_schema_key = _get_schema_migration_key(head_response_model)
-        for v in self.versions[:end]:
-            for version_change in v.changes:
-                migrations_to_apply: list[_BaseAlterResponseInstruction] = []
-
-                if (
-                    response_schema_key is not None
-                    and response_schema_key in version_change.alter_response_by_schema_instructions
-                ):
-                    # Membership establishes that this annotation is a registered key.
-                    schema = cast("type", response_schema_key)
-                    migrations_to_apply.extend(version_change.alter_response_by_schema_instructions[schema])
-
-                if head_route_id in version_change._route_to_response_migration_mapping:
-                    migrations_to_apply.extend(version_change._route_to_response_migration_mapping[head_route_id])
-
-                for migration in migrations_to_apply:
-                    if response_info.status_code < 300 or migration.migrate_http_errors:
-                        migration(response_info)
+        for migration in self._iter_response_migrations(head_response_model, current_version, head_route):
+            if response_info.status_code < 300 or migration.migrate_http_errors:
+                migration(response_info)
         return response_info
 
     # TODO (https://github.com/zmievsa/cadwyn/issues/113): Refactor this function and all functions it calls.
@@ -789,6 +796,16 @@ class VersionBundle:
         api_version = self.api_version_var.get()
         if api_version is None:
             return response_or_response_body
+
+        if isinstance(response_or_response_body, FastapiResponse) and any(
+            response_or_response_body.status_code < 300 or migration.migrate_http_errors
+            for migration in self._iter_response_migrations(head_route.response_model, api_version, head_route)
+        ):
+            # The endpoint can return or raise the same object for every client, so migrations can't change it
+            if raised_exception is None:
+                response_or_response_body = _copy_response(response_or_response_body)
+            else:
+                raised_exception = _copy_http_exception(raised_exception)
 
         # Whether Cadwyn decoded the body of the returned response as JSON. Only such a body can be encoded back as
         # JSON, so the body of any other response that stays text reaches the client as the bytes that the endpoint
@@ -1569,6 +1586,44 @@ async def _rewind_uploads_read_by_fastapi(
             and read.file.tell() == read.position
         ):
             await read.upload.seek(0)
+
+
+# A copy of any other response could behave differently, e.g. a stream or a class of users
+_COPIED_RESPONSE_TYPES = {
+    FastapiResponse,
+    JSONResponse,
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    FileResponse,
+}
+
+
+def _copy_response(response: FastapiResponse) -> FastapiResponse:
+    if type(response) not in _COPIED_RESPONSE_TYPES:
+        return response
+    copied_response = copy.copy(response)
+    copied_response.raw_headers = [*response.raw_headers]
+    # Starlette keeps the object that `Response.headers` returns there, and it changes the list of the original
+    copied_response.__dict__.pop("_headers", None)
+    # Something can clean up when the original is garbage collected, e.g. delete a temporary file
+    copied_response.__dict__["_cadwyn_original_response"] = response
+    return copied_response
+
+
+def _copy_http_exception(exc: HTTPException) -> HTTPException:
+    if type(exc) is not HTTPException:
+        return exc
+    copied_exc = HTTPException(exc.status_code, exc.detail)
+    copied_exc.__dict__.update(exc.__dict__)
+    copied_exc.args = exc.args
+    copied_exc.__cause__ = exc.__cause__
+    copied_exc.__context__ = exc.__context__
+    copied_exc.__suppress_context__ = exc.__suppress_context__
+    copied_exc.__traceback__ = exc.__traceback__
+    # Otherwise, the traceback of a shared object would grow with each request and keep the variables of all of them
+    exc.__traceback__ = None
+    return copied_exc
 
 
 # We use this instead of `.body()` to automatically guess body type and load the correct body, even if it's a form
