@@ -7,7 +7,8 @@ from typing import (
 
 from pydantic import BaseModel
 
-# The keys of the core schemas whose values are not schemas, such as default values, which can be anything
+# The keys of the core schemas whose values are not schemas, such as default values, which can be anything. The names of
+# fields and the choices of tagged unions can be the same words, but the dicts that have them as keys are not schemas.
 _CORE_SCHEMA_KEYS_WITHOUT_SCHEMAS = frozenset({"default", "default_factory", "expected", "metadata"})
 
 
@@ -31,7 +32,11 @@ def _iter_core_schema_nodes(
                 continue
             if definitions is not None and node.get("type") == "definition-ref":
                 nodes_to_visit.append(definitions.get(node.get("schema_ref")))
-            nodes_to_visit.extend(value for key, value in node.items() if key not in _CORE_SCHEMA_KEYS_WITHOUT_SCHEMAS)
+            # The type of a schema is a string, while a field with the name "type" has a schema there
+            is_schema = isinstance(node.get("type"), str)
+            nodes_to_visit.extend(
+                value for key, value in node.items() if not is_schema or key not in _CORE_SCHEMA_KEYS_WITHOUT_SCHEMAS
+            )
         elif isinstance(node, list | tuple):
             nodes_to_visit.extend(node)
 

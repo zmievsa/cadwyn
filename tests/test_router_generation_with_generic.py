@@ -63,6 +63,7 @@ from cadwyn_core.schema_generation._annotation_evaluation import (
     _evaluate_user_annotations,
     _get_rebuilt_model_fields,
 )
+from cadwyn_core.schema_generation._annotation_transformer import _ModelReferences
 from cadwyn_core.schema_generation._models import _get_head_model_references
 from cadwyn_core.structure.enums import enum
 from cadwyn_core.structure.schemas import schema
@@ -1001,6 +1002,33 @@ def test__migrate_response_body__concurrently_for_generics__should_generate_mode
         sys.setswitchinterval(switch_interval)
 
 
+def test__response_could_differ_from_head__caching_a_subclass__should_hold_the_generator_lock():
+    class Item(BaseModel):
+        name: str
+
+    class DetailedItem(Item):
+        details: str
+
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(schema(Item).field("name").had(name="old_name"))),
+        Version("2000-01-01"),
+    )
+    generator = generate_versioned_models(versions)["2000-01-01"]
+
+    class CheckedCache(dict[type[Union[BaseModel, Enum]], _ModelReferences]):
+        @override
+        def __setitem__(self, model: type[Union[BaseModel, Enum]], references: _ModelReferences) -> None:
+            # The generator uses an RLock, so only a different thread can tell whether the writer holds it.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                assert not executor.submit(generator._lock.acquire, blocking=False).result()
+            super().__setitem__(model, references)
+
+    generator._model_references = CheckedCache(generator._model_references)
+    assert DetailedItem not in generator._model_references
+    assert generator.response_could_differ_from_head(DetailedItem)
+    assert DetailedItem in generator._model_references
+
+
 def test__generate_versioned_models__first_called_from_two_threads__should_return_same_models():
     barriers: list[threading.Barrier] = []
 
@@ -1759,30 +1787,16 @@ class NodeWithExplicitForwardRef(BaseModel):
     parent: ForwardRef("Optional[NodeWithExplicitForwardRef]") = None  # ty: ignore[invalid-type-form]
 
 
-class HolderWithExplicitForwardRef(BaseModel):
-    item: ForwardRef("Item")  # ty: ignore[invalid-type-form]
-
-
 NodeWithExplicitForwardRef.model_rebuild()
-HolderWithExplicitForwardRef.model_rebuild()
 
 
-@pytest.mark.parametrize(
-    ("response_model", "body"),
-    [
-        pytest.param(NodeWithExplicitForwardRef, {"name": "a", "parent": {"name": "b", "parent": None}}, id="self"),
-        # Main keeps explicit forward refs as they are so the head Item is used, unlike for quoted annotations
-        pytest.param(HolderWithExplicitForwardRef, {"item": {"fullName": "a"}}, id="changed_model"),
-    ],
-)
-def test__router_generation__explicit_forward_refs__should_work_as_on_main(
+def test__router_generation__explicit_forward_ref_to_itself__should_work_as_on_main(
     create_versioned_app: CreateVersionedApp,
-    response_model: type[BaseModel],
-    body: dict[str, Any],
 ):
     router = VersionedAPIRouter()
+    body = {"name": "a", "parent": {"name": "b", "parent": None}}
 
-    @router.get("/items", response_model=response_model)
+    @router.get("/items", response_model=NodeWithExplicitForwardRef)
     async def get_items() -> dict[str, Any]:
         return body
 

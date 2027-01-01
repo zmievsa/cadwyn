@@ -33,6 +33,7 @@ from typing import (
 from uuid import UUID
 
 import fastapi.params
+import pydantic.dataclasses
 import pytest
 import svcs
 from annotated_types import Ge, Len, MinLen
@@ -78,7 +79,7 @@ from pydantic_settings import BaseSettings
 from pytest_fixture_classes import fixture_class
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.routing import Route
-from typing_extensions import TypeAliasType, TypeVarTuple, Unpack, override
+from typing_extensions import TypeAliasType, TypedDict, TypeVarTuple, Unpack, override
 
 from cadwyn import VersionBundle, VersionedAPIRouter
 from cadwyn.applications import Cadwyn
@@ -110,6 +111,7 @@ from tests.conftest import (
     CreateVersionedApp,
     CreateVersionedClients,
     client,
+    in_both_behaviors,
     version_change,
 )
 
@@ -318,6 +320,39 @@ def test__endpoint_existed__deleting_restoring_deleting_restoring_an_endpoint(
 
 
 @pytest.mark.parametrize(
+    "instruction",
+    [
+        pytest.param(endpoint("/test", []).didnt_exist, id="didnt_exist"),
+        pytest.param(endpoint("/test", []).existed, id="existed"),
+        pytest.param(endpoint("/test", []).had(status_code=202), id="had"),
+    ],
+)
+def test__endpoint_instruction__without_methods__should_raise_error(
+    router: VersionedAPIRouter, create_versioned_app: CreateVersionedApp, instruction: Any
+):
+    @router.get("/test")
+    async def test_endpoint():
+        raise NotImplementedError
+
+    with pytest.raises(RouterGenerationError, match=r'Endpoint "\[\] /test" .* has no methods'):
+        create_versioned_app(version_change(instruction))
+
+
+def test__endpoint_didnt_exist__route_without_methods__should_be_deleted(
+    router: VersionedAPIRouter, create_versioned_clients: CreateVersionedClients
+):
+    # FastAPI needs the operation_id because it can't generate one without a method
+    @router.api_route("/test", methods=[], operation_id="test")
+    async def test_endpoint():
+        return "ok"
+
+    clients = create_versioned_clients(version_change(endpoint("/test", []).didnt_exist))
+
+    assert clients["2001-01-01"].put("/test").json() == "ok"
+    assert clients["2000-01-01"].put("/test").status_code == 404
+
+
+@pytest.mark.parametrize(
     ("attr", "attr_value"),
     [
         ("path", "/wow/{hewwo}"),
@@ -379,8 +414,9 @@ def test__endpoint_had_another_path_variable(
         ("/v2/{item:int}", "/v1/{item}", "/v2/1", "/v1/a", "a"),
     ],
 )
+@in_both_behaviors
 def test__endpoint_had__path_with_convertors__should_serve_old_path(
-    path: str, old_path: str, url: str, old_url: str, expected: str
+    path: str, old_path: str, url: str, old_url: str, expected: str, behavior_settings: dict[str, Any]
 ):
     router = VersionedAPIRouter()
 
@@ -391,7 +427,8 @@ def test__endpoint_had__path_with_convertors__should_serve_old_path(
     app = Cadwyn(
         versions=VersionBundle(
             Version("2001-01-01", version_change(endpoint(path, ["GET"]).had(path=old_path))), Version("2000-01-01")
-        )
+        ),
+        **behavior_settings,
     )
     app.generate_and_include_versioned_routers(router)
 
@@ -1501,6 +1538,154 @@ def test__router_generation__using_newtype_and_union_typehints(
     assert routes_2001[1].dependant.body_params[1].field_info.annotation == Union[str, int]
 
 
+_SchemaT = TypeVar("_SchemaT")
+
+
+class TypedDictWithSchema(TypedDict):
+    # Pydantic also resolves the names that only the type's module has
+    items: "list[SchemaWithOneIntField]"
+
+
+class NamedTupleWithSchema(NamedTuple):
+    item: Optional[SchemaWithOneIntField]
+
+
+@dataclasses.dataclass
+class DataclassWithSchema:
+    item: SchemaWithOneIntField
+
+
+@pydantic.dataclasses.dataclass
+class PydanticDataclassWithSchema:
+    # The class that has the schema can be any number of levels away
+    item: Union[DataclassWithSchema, None]
+
+
+NewTypeOfSchema = NewType("NewTypeOfSchema", SchemaWithOneIntField)
+
+
+class SchemaWithNamedTuple(BaseModel):
+    pair: NamedTupleWithSchema
+
+
+class GenericTypedDict(TypedDict, Generic[_SchemaT]):
+    item: _SchemaT
+
+
+@dataclasses.dataclass
+class GenericDataclass(Generic[_SchemaT]):
+    item: _SchemaT
+
+
+class TypedDictWithoutChanges(TypedDict):
+    item: UnversionedSchema1
+    count: Literal[1]
+
+
+@dataclasses.dataclass
+class DataclassWithOwnSchema:
+    item: SchemaWithOneIntField
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        return handler(int)
+
+
+@pytest.mark.parametrize(
+    ("type_", "expected_types"),
+    [
+        (TypedDictWithSchema, ["TypedDict TypedDictWithSchema"]),
+        (NamedTupleWithSchema, ["NamedTuple NamedTupleWithSchema"]),
+        (DataclassWithSchema, ["dataclass DataclassWithSchema"]),
+        (list[PydanticDataclassWithSchema], ["dataclass DataclassWithSchema"]),
+        (Optional[NewTypeOfSchema], ["NewType NewTypeOfSchema"]),
+        (SchemaWithNamedTuple, ["NamedTuple NamedTupleWithSchema"]),
+        (GenericTypedDict[SchemaWithOneIntField], []),
+        (GenericDataclass[SchemaWithOneIntField], []),
+        (TypedDictWithoutChanges, []),
+        (DataclassWithOwnSchema, []),
+    ],
+)
+@pytest.mark.parametrize("place", ["body", "body_of_dependency", "response"])
+def test__router_generation__with_changed_schema_in_type_that_isnt_versioned__should_warn_once_about_type(
+    router: VersionedAPIRouter,
+    create_versioned_app: CreateVersionedApp,
+    type_: Any,
+    expected_types: list[str],
+    place: str,
+):
+    async def get_body(body: Annotated[type_, Body()]):
+        raise NotImplementedError
+
+    if place == "body":
+        router.post("/test")(get_body)
+        router.post("/test2")(get_body)
+    elif place == "body_of_dependency":
+        router.post("/test", dependencies=[Depends(get_body)])(lambda: None)
+    else:
+        router.post("/test", response_model=type_)(lambda: None)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        create_versioned_app(
+            version_change(schema(SchemaWithOneIntField).field("foo").had(type=str)),
+            version_change(schema(SchemaWithOneIntField).field("foo").had(type=list[str])),
+        )
+
+    assert [str(warning.message).split(" uses the ")[1].split(",")[0] for warning in caught] == expected_types
+
+
+def test__router_generation__with_changed_schema_in_type_that_isnt_versioned__should_say_what_to_do(
+    router: VersionedAPIRouter, create_versioned_app: CreateVersionedApp
+):
+    @router.post("/test", response_model=TypedDictWithSchema)
+    async def post(body: NewTypeOfSchema, pair: NamedTupleWithSchema):
+        raise NotImplementedError
+
+    with pytest.warns(FutureWarning) as caught:
+        create_versioned_app(version_change(schema(SchemaWithOneIntField).field("foo").had(type=str)))
+
+    assert sorted(str(warning.message) for warning in caught) == [
+        (
+            "['POST'] /test uses the NamedTuple NamedTupleWithSchema, and version 2000-01-01 changes "
+            "SchemaWithOneIntField in it. Cadwyn doesn't version the types in a NamedTuple, so the version uses the "
+            "latest SchemaWithOneIntField there. Use a tuple, e.g. tuple[SchemaWithOneIntField, int], or a Pydantic "
+            "model instead of NamedTupleWithSchema. Cadwyn 10 will raise an error instead."
+        ),
+        (
+            "['POST'] /test uses the NewType NewTypeOfSchema, and version 2000-01-01 changes SchemaWithOneIntField in "
+            "it. Cadwyn doesn't version the types in a NewType, so the version uses the latest SchemaWithOneIntField "
+            "there. Use SchemaWithOneIntField itself instead of NewTypeOfSchema. Cadwyn 10 will raise an error instead."
+        ),
+        (
+            "['POST'] /test uses the TypedDict TypedDictWithSchema, and version 2000-01-01 changes "
+            "SchemaWithOneIntField in it. Cadwyn doesn't version the types in a TypedDict, so the version uses the "
+            "latest SchemaWithOneIntField there. Make TypedDictWithSchema a Pydantic model, or make it generic and use "
+            "it as TypedDictWithSchema[SchemaWithOneIntField]. Cadwyn 10 will raise an error instead."
+        ),
+    ]
+
+
+def test__router_generation__with_type_that_isnt_versioned_only_in_newer_version__should_not_warn(
+    router: VersionedAPIRouter, create_versioned_app: CreateVersionedApp
+):
+    class SchemaWithNewField(BaseModel):
+        pair: Optional[NamedTupleWithSchema] = None
+
+    @router.post("/test")
+    async def post(body: SchemaWithNewField):
+        raise NotImplementedError
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        create_versioned_app(
+            version_change(
+                schema(SchemaWithOneIntField).field("foo").had(type=str),
+                schema(SchemaWithNewField).field("pair").didnt_exist,
+            )
+        )
+
+
 def test__router_generation__using_uploadfile_typehint(
     router: VersionedAPIRouter,
     create_versioned_api_routes: CreateVersionedAPIRoutes,
@@ -2261,6 +2446,8 @@ class ItemWithOptionalAliasedNameAndCodeAliasedByTheSameKey(BaseModel):
     code: str = Field("other", alias="a")
 
 
+# "name" takes the value of "code" if a client sends it by its name
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__router_generation__alias_instruction_gives_old_key_to_another_field_by_compiled_config__should_accept_it(
     router: VersionedAPIRouter, create_versioned_clients: CreateVersionedClients
 ):
@@ -3159,6 +3346,7 @@ class StrictSchemaWithLaxFieldInAnnotated(BaseModel):
         (StrictSchemaWithLaxFieldInAnnotated, "not_strict", lambda field: field.didnt_have("strict")),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__router_generation__field_had_and_didnt_have__attributes_of_field_info_in_annotated__should_keep_wire_format(
     router: VersionedAPIRouter,
     create_versioned_clients: CreateVersionedClients,

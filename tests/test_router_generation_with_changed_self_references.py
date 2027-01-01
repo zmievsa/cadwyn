@@ -23,6 +23,7 @@ from pydantic import (
     RootModel,
     ValidationError,
     computed_field,
+    create_model,
     field_serializer,
 )
 from starlette.status import HTTP_200_OK, HTTP_422_UNPROCESSABLE_CONTENT
@@ -715,11 +716,6 @@ class ValueBox(BaseModel, Generic[ValueT]):
     value: ValueT
 
 
-class BoxOverridingTypeArgField(ValueBox[int]):
-    # Overrides the field typed by the type arg, so CategoryWithItem does not come from a type arg
-    value: list["CategoryWithItem"]  # ty: ignore[incompatible-attribute-override]
-
-
 class BoxWithSerializerOfTypeArgField(ValueBox[int]):
     @field_serializer("value", return_type=CategoryWithItem)
     def serialize_value(self, value: int) -> Any:
@@ -740,15 +736,15 @@ class BoxWithSerializerOfOtherBaseTypeArgField(ValueBox[int], OtherBox[CategoryW
 @pytest.mark.parametrize("box_route_first", [False, True])
 @pytest.mark.parametrize(
     "box_model",
-    [BoxOverridingTypeArgField, BoxWithSerializerOfTypeArgField, BoxWithSerializerOfOtherBaseTypeArgField],
-    ids=["overridden_field", "serializer", "serializer_with_type_arg_of_other_base"],
+    [BoxWithSerializerOfTypeArgField, BoxWithSerializerOfOtherBaseTypeArgField],
+    ids=["serializer", "serializer_with_type_arg_of_other_base"],
 )
 def test__router_generation__latest_model_of_cycle_in_field_inherited_from_generic__should_raise(
     box_model: type[BaseModel],
     box_route_first: bool,
     create_versioned_app: CreateVersionedApp,
 ):
-    """Pydantic resolves the latest models in overridden fields and in serializers of inherited fields on its own"""
+    """Pydantic resolves the latest models in serializers of inherited fields on its own"""
     router = VersionedAPIRouter()
 
     def add_category_route() -> None:
@@ -1190,7 +1186,7 @@ def test__generate_versioned_models__cycle_copied_from_several_threads__should_b
 def test__router_generation__nested_quoted_self_reference__should_work_as_before(
     create_versioned_app: CreateVersionedApp,
 ):
-    """Reference discovery does not see `list["Model"]` but pydantic resolves the name to the copy itself"""
+    """Cadwyn keeps `list["Model"]` in the copy because pydantic resolves the name to the copy itself"""
     router = VersionedAPIRouter()
 
     @router.post("/categories", response_model=NestedStringCategory)
@@ -1240,33 +1236,6 @@ class MixedCategory(BaseModel):
     children: "Optional[Page[MixedCategory]]" = None
 
 
-class QuotedAuthor(BaseModel):
-    name: str
-    books: "list[QuotedBook]" = []
-    favorite: Optional["QuotedBook"] = None
-
-
-class QuotedBook(BaseModel):
-    name: str
-    author: "Optional[QuotedAuthor]" = None
-
-
-QuotedAuthor.model_rebuild()
-
-
-class HiddenCategory(BaseModel):
-    name: str
-    children: "list[HiddenCategory]" = []
-    books: list["HiddenBook"] = []
-
-
-class HiddenBook(BaseModel):
-    category: HiddenCategory
-
-
-HiddenCategory.model_rebuild()
-
-
 class SerializedBook(BaseModel):
     category: "Optional[SerializedCategory]" = None
 
@@ -1281,11 +1250,6 @@ class SerializedCategory(BaseModel):
 
 
 SerializedBook.model_rebuild()
-
-
-class QuotingHolder(BaseModel):
-    unchanged: Optional[DictCategory] = None
-    categories: list["Category"] = []
 
 
 class Settings(BaseModel):
@@ -1448,13 +1412,21 @@ class UnbuildableHolder(BaseModel):
 
 class DeferredEnvelope(BaseModel):
     model_config = ConfigDict(defer_build=True)
-    categories: list["Category"]
+
+    @computed_field
+    @property
+    def categories(self) -> list[Category]:
+        raise NotImplementedError
 
 
 class RetroFeed(BaseModel):
     name: str
-    trees: list["LazyTree"] = []
     category: Optional[OptionalCategory] = None
+
+    @computed_field
+    @property
+    def trees(self) -> list[LazyTree]:
+        raise NotImplementedError
 
 
 class ComputedCategory(BaseModel):
@@ -1486,8 +1458,6 @@ class IncompleteCategory(BaseModel):
         ),
         pytest.param(ComputedCategory, "would use the latest ComputedCategory", id="computed_field"),
         pytest.param(SerializedCategory, "would use the latest .*SerializedBook", id="serializer"),
-        pytest.param(QuotedBook, "would use the latest .*QuotedBook", id="partially_quoted"),
-        pytest.param(HiddenCategory, "would use the latest HiddenBook", id="quoted_arg"),
         pytest.param(
             LambdaChildrenNode,
             "cannot verify what the default factory of the field 'children' of LambdaChildrenNode returns.*"
@@ -1523,12 +1493,6 @@ def test__generate_versioned_models__cycle_with_generic_field_whose_args_lead_ba
 @pytest.mark.parametrize(
     ("changed_model", "requested_model", "error_message"),
     [
-        pytest.param(
-            Category,
-            QuotingHolder,
-            "copy of QuotingHolder because it would use the latest Category",
-            id="quoted_name_outside",
-        ),
         pytest.param(
             Settings, SettingsNode, "default of the field 'settings' of SettingsNode contains an instance", id="default"
         ),
@@ -1631,6 +1595,21 @@ def test__generate_versioned_models__copy_that_would_use_latest_models_of_cycle_
 
     with pytest.raises(SchemaGenerationError, match=error_message):
         generator[requested_model]
+
+
+@pytest.mark.parametrize("name", ["data", "metadata", "default", "default_factory", "expected"])
+def test__generate_versioned_models__default_with_latest_model_under_name_of_core_schema_key__should_raise(name: str):
+    """The names of fields are keys in pydantic's core schemas, next to pydantic's own keys"""
+    box = create_model("Box", **{name: (Optional[Category], None)})  # ty: ignore[no-matching-overload] # Dynamic name
+    holder = create_model("Holder", box=(box, box()))
+    versions = VersionBundle(
+        Version("2001-01-01", version_change(short_name(Category))),
+        Version("2000-01-01"),
+    )
+    generator = generate_versioned_models(versions)["2000-01-01"]
+
+    with pytest.raises(SchemaGenerationError, match="default of the field 'box' of Holder contains an instance"):
+        generator[holder]
 
 
 def test__generate_versioned_models__copy_with_generic_that_keeps_latest_models_of_cycle__should_raise():

@@ -66,6 +66,7 @@ from fastapi import (
     Security,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.security import SecurityScopes
@@ -155,11 +156,14 @@ from tests._resources.utils import (
     PYDANTIC_RESOLVES_MODEL_CONFIG,
 )
 from tests.conftest import (
+    CADWYN_9_BEHAVIOR,
+    CADWYN_10_BEHAVIOR,
     CadwynTestClient,
     CreateVersionedApp,
     CreateVersionedClients,
     TestClientWithHardcodedAPIVersion,
     client,
+    in_both_behaviors,
     version_change,
 )
 from tests.conftest import versions as conftest_versions
@@ -413,6 +417,86 @@ class TestRequestMigrations:
             "query_params": {"request2": "request2"},
         }
 
+    # With the settings of Cadwyn 10, dependencies that read params before a migration changes them are errors
+    @pytest.mark.parametrize(
+        ("reader", "behavior_settings"),
+        [
+            ("dependency", CADWYN_9_BEHAVIOR),
+            ("endpoint", CADWYN_9_BEHAVIOR),
+            ("endpoint", CADWYN_10_BEHAVIOR),
+        ],
+    )
+    def test__query_params_migration__endpoint_reads_all_values_of_params__should_get_the_migrated_ones(
+        self,
+        create_versioned_clients: CreateVersionedClients,
+        test_path: Literal["/test"],
+        router: VersionedAPIRouter,
+        reader: str,
+    ):
+        async def dependency(request: Request):
+            return request.query_params.multi_items() if reader == "dependency" else None
+
+        @router.get(test_path)
+        async def get(
+            request: Request,
+            items: Annotated[list[tuple[str, str]] | None, Depends(dependency)],
+            added: Annotated[list[str], Query()] = [],  # noqa: B006
+            changed: Annotated[list[str], Query()] = [],  # noqa: B006
+            removed: Annotated[list[str], Query()] = [],  # noqa: B006
+            untouched: Annotated[list[str], Query()] = [],  # noqa: B006
+        ):
+            return {
+                "items": items or request.query_params.multi_items(),
+                "getlist": request.query_params.getlist("changed"),
+                "params": [added, changed, removed, untouched],
+            }
+
+        @convert_request_to_next_version_for(test_path, ["GET"])
+        def migrator(request: RequestInfo):
+            request.query_params["added"] = request.query_params.pop("removed")
+            request.query_params["changed"] = "new"
+
+        clients = create_versioned_clients(version_change(migrator=migrator))
+        url = f"{test_path}?changed=1&changed=2&untouched=3&removed=4&untouched=5"
+
+        assert clients["2000-01-01"].get(url).json() == {
+            "items": IsList(
+                ["untouched", "3"], ["untouched", "5"], ["added", "4"], ["changed", "new"], check_order=False
+            ),
+            "getlist": ["new"],
+            "params": [["4"], ["new"], [], ["3", "5"]],
+        }
+        assert clients["2001-01-01"].get(url).json() == {
+            "items": [["changed", "1"], ["changed", "2"], ["untouched", "3"], ["removed", "4"], ["untouched", "5"]],
+            "getlist": ["1", "2"],
+            "params": [[], ["1", "2"], ["4"], ["3", "5"]],
+        }
+
+    @in_both_behaviors
+    def test__query_params_migration__renamed_param_of_model_that_forbids_extra__should_not_keep_the_old_name(
+        self,
+        create_versioned_clients: CreateVersionedClients,
+        test_path: Literal["/test"],
+        router: VersionedAPIRouter,
+    ):
+        class Filters(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            new_name: str
+
+        @router.get(test_path)
+        async def get(filters: Annotated[Filters, Query()]):
+            return filters
+
+        @convert_request_to_next_version_for(test_path, ["GET"])
+        def migrator(request: RequestInfo):
+            request.query_params["new_name"] = request.query_params.pop("old_name")
+
+        clients = create_versioned_clients(
+            version_change(schema(Filters).field("new_name").had(name="old_name"), migrator=migrator)
+        )
+
+        assert clients["2000-01-01"].get(test_path, params={"old_name": "a"}).json() == {"new_name": "a"}
+
     def test__depends_gets_broken_after_migration__should_raise_500(
         self,
         create_versioned_clients: CreateVersionedClients,
@@ -616,6 +700,86 @@ class TestRequestMigrations:
         )
         assert (response.status_code, response.json()) == (200, None)
 
+    @pytest.mark.parametrize("older_dependencies", ["same", "without_the_dependency"])
+    @in_both_behaviors
+    def test__request_migration__with_bodies_of_app_and_route_dependencies__head_should_get_the_embedded_bodies(
+        self,
+        test_path: Literal["/test"],
+        router: VersionedAPIRouter,
+        older_dependencies: str,
+        behavior_settings: dict[str, Any],
+    ):
+        async def app_dependency(order: dict[str, int]): ...
+
+        async def route_dependency(request: Request, other: dict[str, int]):
+            request.state.other = other
+
+        @router.post(test_path, dependencies=[Depends(route_dependency)])
+        async def route(request: Request):
+            return request.state.other
+
+        bodies_in_migration: list[Any] = []
+
+        @convert_request_to_next_version_for(test_path, ["POST"])
+        def migrator(request: RequestInfo):
+            bodies_in_migration.append(request.body)
+            request.body = {"order": {"a": 1}, "other": {"migrated": 1}}
+
+        instructions = (
+            [] if older_dependencies == "same" else [cadwyn_endpoint(test_path, ["POST"]).had(dependencies=[])]
+        )
+        app = Cadwyn(
+            versions=VersionBundle(
+                Version("2001-01-01", version_change(*instructions, migrator=migrator)), Version("2000-01-01")
+            ),
+            dependencies=[Depends(app_dependency)],
+            **behavior_settings,
+        )
+        app.generate_and_include_versioned_routers(router)
+        client = TestClient(app)
+
+        # Without the route's dependency, only the app's one reads the body, so the client doesn't embed it
+        body = {"order": {"a": 1}, "other": {"b": 2}} if older_dependencies == "same" else {"a": 1}
+        response = client.post(test_path, json=body, headers={"x-api-version": "2000-01-01"})
+        assert (response.status_code, response.json()) == (200, {"migrated": 1})
+        # The settings of Cadwyn 10 also give a body to migrations if only the dependencies of the app read it
+        has_body = older_dependencies == "same" or behavior_settings != CADWYN_9_BEHAVIOR
+        assert bodies_in_migration == [body if has_body else None]
+
+    @in_both_behaviors
+    def test__request_migration__with_aliased_body_next_to_body_of_app_dependency__should_migrate_the_body_of_the_route(
+        self, test_path: Literal["/test"], router: VersionedAPIRouter, behavior_settings: dict[str, Any]
+    ):
+        class Payload(BaseModel):
+            name: str
+
+        async def app_dependency(order: dict[str, int]): ...
+
+        @router.post(test_path)
+        async def route(payload: Annotated[Payload, Body(alias="wire")]):
+            return payload.name
+
+        @convert_request_to_next_version_for(Payload)
+        def migrator(request: RequestInfo):
+            request.body["name"] = request.body.pop("old_name")
+
+        app = Cadwyn(
+            versions=VersionBundle(
+                Version("2001-01-01", version_change(schema(Payload).field("name").had(name="old_name"), m=migrator)),
+                Version("2000-01-01"),
+            ),
+            dependencies=[Depends(app_dependency)],
+            **behavior_settings,
+        )
+        app.generate_and_include_versioned_routers(router)
+
+        response = TestClient(app).post(
+            test_path,
+            json={"order": {"a": 1}, "wire": {"old_name": "a"}},
+            headers={"x-api-version": "2000-01-01"},
+        )
+        assert (response.status_code, response.json()) == (200, "a")
+
     def test__request_migration__when_body_annotation_is_unhashable__should_migrate_by_path(
         self,
         create_versioned_clients: CreateVersionedClients,
@@ -816,8 +980,10 @@ class TestResponseMigrations:
         )
         assert resp.status_code == 200
 
-    def test__fastapi_response_migration__streaming_response_and_there_is_a_migration(
+    @pytest.mark.parametrize("new_body", [None, "new body"])
+    def test__fastapi_response_migration__streaming_response_and_migration_sets_body__should_keep_the_stream(
         self,
+        new_body: Union[str, None],
         create_versioned_clients: CreateVersionedClients,
         test_path: Literal["/test"],
         router: VersionedAPIRouter,
@@ -829,6 +995,7 @@ class TestResponseMigrations:
         @convert_response_to_previous_version_for(AnyResponseSchema)
         def migrator(response: ResponseInfo):
             response.status_code = 201
+            response.body = new_body
 
         clients = create_versioned_clients(version_change(migrator=migrator))
         resp = clients["2000-01-01"].post(test_path, json={})
@@ -1785,6 +1952,13 @@ _FIELDS_WITH_ANY_KIND_OF_ALIASES = [
     pytest.param(
         lambda: Field(alias="x", serialization_alias="s"), None, {"x": 1}, "s", id="alias+serialization_alias"
     ),
+    pytest.param(
+        lambda: Field(validation_alias="v", serialization_alias=""),
+        None,
+        {"v": 1},
+        "",
+        id="validation_alias+empty_serialization_alias",
+    ),
     pytest.param(lambda: Field(validation_alias=AliasChoices("v", "w")), None, {"w": 1}, "value", id="alias_choices"),
     pytest.param(
         lambda: Field(validation_alias=AliasChoices(AliasPath("p", 0), "w")),
@@ -1892,6 +2066,37 @@ def test__request_body_migration__with_any_kind_of_field_aliases__head_should_ge
     assert bodies_seen_by_migration == [{dumped_key: 1}]
 
 
+@in_both_behaviors
+def test__request_body_migration__with_name_of_field_with_empty_alias__head_should_reject_it(
+    create_versioned_clients: CreateVersionedClients,
+    test_path: Literal["/test"],
+    router: VersionedAPIRouter,
+):
+    class ModelWithEmptyAlias(BaseModel):
+        value: int = Field(alias="")
+
+    @router.post(test_path)
+    async def endpoint(body: ModelWithEmptyAlias):
+        return body.value
+
+    @convert_request_to_next_version_for(ModelWithEmptyAlias)
+    def migrator(request: RequestInfo):
+        request.body[request.body.pop("key")] = 2
+
+    clients = create_versioned_clients(
+        version_change(
+            schema(ModelWithEmptyAlias).field("value").didnt_exist,
+            schema(ModelWithEmptyAlias).field("key").existed_as(type=str),
+            migrator=migrator,
+        )
+    )
+
+    assert clients["2000-01-01"].post(test_path, json={"key": ""}).json() == 2
+    # Pydantic only accepts the alias, which is empty, and not the name of the field
+    with pytest.raises(CadwynHeadRequestValidationError):
+        clients["2000-01-01"].post(test_path, json={"key": "value"})
+
+
 class VariablePostBody(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True, extra="forbid")
 
@@ -1967,6 +2172,7 @@ class OtherInnerSchema(BaseModel):
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_validation_aliases_in_nested_models__head_should_get_the_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2151,6 +2357,7 @@ class ItemWithJsonOfAnything(BaseModel):
     data: Json[Any]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_json_values_that_arent_strings_in_container_body__should_get_what_fastapi_gets(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2171,6 +2378,7 @@ def test__request_body_migration__with_json_values_that_arent_strings_in_contain
         assert version_client.post(test_path, json=payload).json() == expected
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_json_strings_in_container_body__should_decode_them_once_more_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2198,6 +2406,7 @@ def test__request_body_migration__with_json_strings_in_container_body__should_de
         pytest.param(lambda: json.dumps([5]), [[5]], id="encoded_value"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_json_value_set_by_migration_in_container_body__head_should_get_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2334,6 +2543,7 @@ _DESCRIBED_ITEM_READ_BY_ATTRIBUTES = {"name": "n", "count": 0, "fields_set": ["c
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_models_in_tuples_and_sets_in_container_body__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2380,6 +2590,7 @@ def test__request_body_migration__with_models_in_strict_tuples_and_sets_in_conta
     assert clients["2000-01-01"].post(test_path, json=[{"items": [{"value": 1}]}]).json() == [[1]]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_root_models_in_container_body__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2659,6 +2870,7 @@ def test__request_body_migration__with_model_that_head_types_as_any_in_container
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_serializers_around_models_in_container_body__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2770,6 +2982,7 @@ class JsonItemThatOnlySeemsToIgnoreAliases(BaseModel):
     value: Json[Any]
 
 
+@in_both_behaviors
 def test__request_body_migration__with_ignored_validate_by_alias_in_container_body__should_validate_by_alias(
     create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
 ):
@@ -2781,6 +2994,7 @@ def test__request_body_migration__with_ignored_validate_by_alias_in_container_bo
         assert version_client.post(test_path, json=[{"v": 1}]).json() == [1]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_ignored_validate_by_alias_in_body_that_passes_anyway__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
 ):
@@ -2802,10 +3016,38 @@ def test__request_body_migration__with_ignored_validate_by_alias_in_body_that_pa
         assert version_client.post(test_path + "s", json=[{"value": 1, "extra": 2}]).json() == [item]
 
 
+@pytest.mark.parametrize(
+    "behavior_settings", [{"pass_on_fields_with_aliases": True}, CADWYN_10_BEHAVIOR], ids=["one_setting", "cadwyn_10"]
+)
+def test__request_body_migration__with_ignored_validate_by_alias_and_setting__should_get_what_client_has_sent(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.post("/test")
+    async def endpoint(body: JsonItemThatOnlySeemsToIgnoreAliases):
+        return body.value
+
+    @router.post("/tests")
+    async def list_endpoint(body: list[ItemThatOnlySeemsToIgnoreAliases]):
+        return [[sorted(item.model_fields_set), item.model_extra] for item in body]
+
+    @convert_request_to_next_version_for("/tests", ["POST"])
+    def do_nothing(request: RequestInfo): ...
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def do_nothing_either(request: RequestInfo): ...
+
+    change = version_change(list_request=do_nothing, request=do_nothing_either)
+    for version_client in create_versioned_clients(change).values():
+        assert version_client.post("/test", json={"value": '"12"'}).json() == "12"
+        response = version_client.post("/tests", json=[{"value": 1, "extra": 2}])
+        assert response.json() == [[["extra", "value"], {"extra": 2}]]
+
+
 class ItemWithOptionalValidationAlias(BaseModel):
     value: int = Field(default=0, alias="x", validation_alias="v")
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_optional_validation_aliases_in_container_body__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -2940,6 +3182,7 @@ class ItemWithSetOfModels(BaseModel):
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_models_whose_dumps_differ_in_container_body__head_should_get_the_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -3374,6 +3617,7 @@ def _add_non_nullable_form_model_that_validates_to_none_endpoint(  # pragma: no 
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_form_model_that_fastapi_validates_to_none__should_fail_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4495,6 +4739,7 @@ async def _optional_form_model_union_with_root_model(  # pragma: no cover # Fast
         pytest.param(_optional_form_model_union_with_root_model, {"raw": ["migrated"]}, id="root_model"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_optional_form_model_union_that_the_form_does_not_supply_and_body_that_fastapi_would_change__head_should_get_the_body_as_it_is(  # noqa: E501
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -4607,17 +4852,6 @@ def test__request_body_migration__with_optional_form_model_that_the_form_does_no
     assert clients["2000-01-01"].post(test_path).json() == "2"
 
 
-class _FormModelWithRenamedField(BaseModel):
-    kind: str
-    value: int = Field(alias="x", validation_alias="v")
-
-
-async def _optional_form_model_with_renamed_field(  # pragma: no cover # FastAPI >= 0.158.2
-    body: Annotated[Optional[_FormModelWithRenamedField], Form()] = None,
-):
-    return None if body is None else body.value
-
-
 @pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.158.2
     not FASTAPI_SUPPORTS_OPTIONAL_FORM_MODELS, reason="Before FastAPI 0.158.2, FastAPI doesn't omit form models"
 )
@@ -4625,12 +4859,6 @@ async def _optional_form_model_with_renamed_field(  # pragma: no cover # FastAPI
     ("endpoint", "migrated_body"),
     [
         pytest.param(_optional_form_model, {"v": "not a number"}, id="with_value_that_it_rejects"),
-        # Unlike the dump of a supplied form model, the body of a migration doesn't get its validation aliases restored
-        pytest.param(
-            _optional_form_model_with_renamed_field,
-            {"kind": "2", "x": "2"},
-            id="with_serialization_alias_instead_of_validation_alias",
-        ),
         pytest.param(_optional_form_model, {"body": "2"}, id="with_value_under_its_alias_that_it_rejects"),
     ],
 )
@@ -4761,6 +4989,26 @@ async def _form_model_union_with_alias_path(
     return body.model_dump()  # pragma: no cover # FastAPI >= 0.153
 
 
+class SchemaWithAliasAndAliasPath(BaseModel):
+    tags: Union[list[str], str] = Field(validation_alias=AliasChoices("labels", AliasPath("legacy", 0)))
+
+
+async def _form_model_union_with_alias_and_alias_path(
+    body: Annotated[Union[SchemaWithAliasAndAliasPath, OtherSchemaWithText], Form()],
+):
+    return body.model_dump()
+
+
+class SchemaWithRequiredTextAndLabels(OtherSchemaWithText):
+    labels: list[str]
+
+
+async def _form_model_union_with_list_under_alias_next_to_alias_path_of_other_member(
+    body: Annotated[Union[SchemaWithRequiredTextAndLabels, SchemaWithAliasAndAliasPath], Form()],
+):
+    return body.model_dump()
+
+
 @pytest.mark.skipif(  # pragma: no cover # FastAPI >= 0.153
     not FASTAPI_VALIDATES_FORM_MODEL_UNIONS_AS_FORM_DATA,
     reason="Before FastAPI 0.153.0, FastAPI doesn't take the form data of a union of form models",
@@ -4843,8 +5091,24 @@ async def _form_model_union_with_alias_path(
             {"value": "migrated"},
             id="one_item_list_read_through_alias_path",
         ),
+        # FastAPI takes `labels` as an extra field because of the `AliasPath` next to it
+        pytest.param(
+            _form_model_union_with_alias_and_alias_path,
+            {"labels": "sent"},
+            {"labels": ["migrated"]},
+            {"tags": ["migrated"]},
+            id="one_item_list_under_alias_next_to_alias_path",
+        ),
+        pytest.param(
+            _form_model_union_with_list_under_alias_next_to_alias_path_of_other_member,
+            {"other_text": "1", "labels": "sent"},
+            {"other_text": "2"},
+            {"other_text": "2", "labels": ["sent"]},
+            id="one_item_list_in_field_named_like_alias_next_to_alias_path_of_other_member",
+        ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_form_model_union_and_collection_set_by_migration__head_should_get_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -8602,6 +8866,98 @@ def test__form_migration__with_uploads_replaced_by_later_migrations__should_clos
     assert [(file.closed, file.close_calls) for file in files] == [(True, 1), (True, 1), (True, 1)]
 
 
+class _FormModelWithUploads(BaseModel):
+    upload: UploadFile
+    others: list[UploadFile] = []
+
+
+@in_both_behaviors
+def test__request_body_migration__with_uploads_put_into_form_model__should_close_every_upload_once_after_the_request(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    files: list[_CloseCountingFile] = []
+    reads: list[int] = []
+
+    @router.post("/test")
+    async def endpoint(background_tasks: BackgroundTasks, form: Annotated[_FormModelWithUploads, Form()]):
+        for upload in [form.upload, *form.others]:
+            await _read_the_upload_in_background_task(upload, background_tasks, reads)
+
+    def make_upload(size: int) -> UploadFile:
+        files.append(_CloseCountingFile(BytesIO(b"x" * size)))
+        return UploadFile(cast("typing.BinaryIO", files[-1]), filename="new")
+
+    @convert_request_to_next_version_for(_FormModelWithUploads)
+    def replace_the_upload(request: RequestInfo):
+        request.body["upload"] = make_upload(1)
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def replace_the_body(request: RequestInfo):
+        request.body = {"upload": make_upload(2), "others": [make_upload(3), make_upload(4)]}
+
+    app = create_versioned_app(version_change(migrator=replace_the_body), version_change(migrator=replace_the_upload))
+
+    asyncio.run(_run_request(_ASGIRequestDriver(), app, {"x-api-version": "2000-01-01"}, None))
+
+    # The migration by schema ran last and replaced one of the uploads
+    assert reads == [1, 3, 4]
+    assert [(file.closed, file.close_calls) for file in files] == [(True, 1)] * 4
+
+
+@dataclasses.dataclass
+class _DataclassWithUpload:
+    upload: UploadFile
+
+
+class _NestedModelWithUploads(BaseModel):
+    upload: UploadFile
+    others: list[_DataclassWithUpload] = []
+
+
+class _FormModelWithNestedUploads(BaseModel):
+    name: str
+    nested: Union[_NestedModelWithUploads, None] = None
+
+
+def test__request_body_migration__with_uploads_put_into_nested_model_of_form_model__should_close_every_upload_once(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    files: list[_CloseCountingFile] = []
+    reads: list[int] = []
+
+    @router.post("/test")
+    async def endpoint(background_tasks: BackgroundTasks, form: Annotated[_FormModelWithNestedUploads, Form()]):
+        assert form.nested is not None
+        for upload in [form.nested.upload, *(other.upload for other in form.nested.others)]:
+            await _read_the_upload_in_background_task(upload, background_tasks, reads)
+
+    def make_upload(size: int) -> UploadFile:
+        files.append(_CloseCountingFile(BytesIO(b"x" * size)))
+        return UploadFile(cast("typing.BinaryIO", files[-1]), filename="new")
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def add_data_of_nested_model(request: RequestInfo):
+        request.body = {"name": "a", "nested": {"upload": make_upload(1), "others": [{"upload": make_upload(2)}]}}
+        # The head ignores the extra key
+        request.body["itself"] = request.body
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def replace_with_instance_of_nested_model(request: RequestInfo):
+        others = [_DataclassWithUpload(make_upload(4))]
+        request.body["nested"] = _NestedModelWithUploads(upload=make_upload(3), others=others)
+
+    app = create_versioned_app(
+        version_change(migrator=add_data_of_nested_model),
+        version_change(migrator=replace_with_instance_of_nested_model),
+    )
+
+    driver = _ASGIRequestDriver(form_fields={"name": "a"})
+    asyncio.run(_run_request(driver, app, {"x-api-version": "2000-01-01"}, None))
+
+    assert reads == [3, 4]
+    assert [(file.closed, file.close_calls) for file in files] == [(True, 1)] * 4
+
+
 def test__uploads__file_close_failure__should_propagate_error_and_keep_context(tmp_path: pathlib.Path):
     context = ContextVar("file_close_context", default="original")
     observed: list[str] = []
@@ -8669,6 +9025,7 @@ class _UploadThatIsCancelledTwice(UploadFile):
         ((_UploadThatIsCancelledTwice, _UploadWithFailingClose), asyncio.CancelledError, "^$"),
     ],
 )
+@in_both_behaviors
 def test__form_migration__with_uploads_whose_closing_fails_or_is_cancelled__should_close_the_other_uploads(
     create_versioned_app: CreateVersionedApp,
     router: VersionedAPIRouter,
@@ -8708,6 +9065,7 @@ class _UploadThatNeverCloses(UploadFile):
         await anyio.sleep_forever()
 
 
+@in_both_behaviors
 def test__form_migration__with_upload_that_never_closes__should_finish_the_request_and_log_it(
     create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter, caplog: pytest.LogCaptureFixture
 ):
@@ -9306,6 +9664,7 @@ def test__response_by_schema_migration__for_http_errors_of_union_member_and_of_u
         pytest.param(AliasChoices(AliasPath("p", 0, "q")), {"p": [{"q": 1}]}, id="alias_choices_with_path_only"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_alias_path_only_validation_aliases__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9328,6 +9687,7 @@ def test__request_body_migration__with_alias_path_only_validation_aliases__shoul
 
 
 @pytest.mark.parametrize("first_annotation", [str, Optional[str]])
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_alias_paths_and_a_field_missing_in_old_version__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9353,7 +9713,9 @@ def test__request_body_migration__with_alias_paths_and_a_field_missing_in_old_ve
         }
 
 
-def test__request_body_migration__with_alias_path_into_a_field_missing_in_old_version__should_stay_as_before(
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
+def test__request_body_migration__with_alias_path_into_a_field_missing_in_old_version__should_keep_its_value(
+    behavior_settings: dict[str, Any],
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -9375,13 +9737,15 @@ def test__request_body_migration__with_alias_path_into_a_field_missing_in_old_ve
     )
     payload = {"address": {"country": "US", "city": "X"}}
 
-    assert clients["2000-01-01"].post(test_path, json=payload).json() == {"address": None, "country": None}
+    country = "US" if behavior_settings != CADWYN_9_BEHAVIOR else None
+    assert clients["2000-01-01"].post(test_path, json=payload).json() == {"address": None, "country": country}
     assert clients["2001-01-01"].post(test_path, json=payload).json() == {
         "address": {"city": "X", "country": "US"},
         "country": "US",
     }
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_alias_paths_into_both_ends_of_a_list__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9402,6 +9766,7 @@ def test__request_body_migration__with_alias_paths_into_both_ends_of_a_list__sho
             assert version_client.post(test_path, json=payload).json() == {"first": None, "last": None}
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_extra_allow__should_neither_move_client_extras_into_fields_nor_replace_them(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9502,6 +9867,7 @@ class MoneyWithWrapSerializerOnNestedModel(BaseModel):
         pytest.param(MoneyWithWrapValidator, {"cents": 100}, 100_000, id="wrap_model_validator"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_custom_serialization_or_model_validators__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9530,6 +9896,7 @@ def test__request_body_migration__with_custom_serialization_or_model_validators_
         pytest.param(MoneyWithWrapSerializerOnNestedModel, id="wrap_serializer_on_nested_model"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_custom_serialization_in_nested_model__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9586,6 +9953,7 @@ class MoneyWithSerializerTwoLevelsDeepAndSafeMoney(BaseModel):
     other_money: Cents = Field(validation_alias="o", serialization_alias="p")
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_custom_serialization_two_levels_deep__should_only_restore_safe_fields(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9611,6 +9979,7 @@ def test__request_body_migration__with_custom_serialization_two_levels_deep__sho
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_fields_sharing_a_dumped_key__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9634,6 +10003,7 @@ def test__request_body_migration__with_fields_sharing_a_dumped_key__should_stay_
         assert version_client.post(test_path, json={"v": 1, "w": 2}).json() == {"a": 0, "b": 0}
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_chained_validation_aliases__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9654,6 +10024,7 @@ def test__request_body_migration__with_chained_validation_aliases__should_stay_a
         assert version_client.post(test_path, json={"b": 1, "c": 2}).json() == {"a": 2, "b": None}
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__that_sets_an_alias_path_to_none__should_keep_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -9682,6 +10053,7 @@ def test__request_body_migration__that_sets_an_alias_path_to_none__should_keep_i
         pytest.param(AliasChoices("w", AliasPath("other", "v")), {"w": 7}, id="key_and_path"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__that_sets_a_later_alias_choice__head_should_get_its_value_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10062,6 +10434,7 @@ class SchemaWithNestedModelsSharingAnAlias(BaseModel):
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_values_that_might_not_survive_the_dump__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10082,6 +10455,7 @@ def test__request_body_migration__with_values_that_might_not_survive_the_dump__s
         assert version_client.post(test_path, json=payload).json() == expected
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_union_of_models_as_body__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10240,24 +10614,23 @@ def test__request_body_migration__with_fields_of_all_kinds_of_core_schemas__head
     ],
 )
 def test__request_body_migration__with_model_core_schema_of_unexpected_shape__should_stay_as_before(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
     core_schema_: Any,
 ):
     class SchemaWithUnexpectedCoreSchema(BaseModel):
         value: Optional[int] = Field(default=None, validation_alias="v")
 
-    @router.post(test_path)
-    async def endpoint(body: SchemaWithUnexpectedCoreSchema):
-        return body.value
-
-    clients = create_versioned_clients(version_change())
     # Pydantic doesn't produce such schemas, but Cadwyn must not fail on them either
     SchemaWithUnexpectedCoreSchema.__pydantic_core_schema__ = core_schema_
 
-    for version_client in clients.values():
-        assert version_client.post(test_path, json={"v": 1}).json() is None
+    with pytest.warns(UserWarning, match="can't process the core schema of the body"):
+        migrated = migrate_request(
+            VersionBundle(Version("2001-01-01", version_change()), Version("2000-01-01")),
+            SchemaWithUnexpectedCoreSchema,
+            body={"v": 1},
+            version="2000-01-01",
+            pass_on_fields_with_aliases=True,
+        )
+    assert migrated.body.value is None
 
 
 @pytest.mark.parametrize(
@@ -10273,9 +10646,6 @@ def test__request_body_migration__with_model_core_schema_of_unexpected_shape__sh
     ],
 )
 def test__request_body_migration__with_field_core_schema_of_unexpected_shape__should_stay_as_before(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    router: VersionedAPIRouter,
     field_core_schema: Any,
 ):
     class SchemaWithUnexpectedFieldCoreSchema(BaseModel):
@@ -10283,11 +10653,6 @@ def test__request_body_migration__with_field_core_schema_of_unexpected_shape__sh
         # Required, so that the head surely rejects the body as it is and we restore it
         other: int = Field(validation_alias="o")
 
-    @router.post(test_path)
-    async def endpoint(body: SchemaWithUnexpectedFieldCoreSchema):
-        return body.model_dump()
-
-    clients = create_versioned_clients(version_change())
     # Pydantic doesn't produce such schemas, but Cadwyn must not fail on them either
     original_schema: Any = SchemaWithUnexpectedFieldCoreSchema.__pydantic_core_schema__
     fields = {
@@ -10297,10 +10662,18 @@ def test__request_body_migration__with_field_core_schema_of_unexpected_shape__sh
     unexpected_schema: Any = {**original_schema, "schema": {**original_schema["schema"], "fields": fields}}
     SchemaWithUnexpectedFieldCoreSchema.__pydantic_core_schema__ = unexpected_schema
 
-    for version_client in clients.values():
-        assert version_client.post(test_path, json={"v": 1, "o": 2}).json() == {"value": None, "other": 2}
+    with pytest.warns(UserWarning, match="can't process the core schema of the body"):
+        migrated = migrate_request(
+            VersionBundle(Version("2001-01-01", version_change()), Version("2000-01-01")),
+            SchemaWithUnexpectedFieldCoreSchema,
+            body={"v": 1, "o": 2},
+            version="2000-01-01",
+            pass_on_fields_with_aliases=True,
+        )
+    assert migrated.body.model_dump() == {"value": None, "other": 2}
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_nested_model_of_unexpected_core_schema__should_restore_its_siblings(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10402,6 +10775,7 @@ def test__request_body_migration__with_recursive_model__head_should_get_the_valu
         }
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_custom_serialization_shared_by_nested_models__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10499,6 +10873,7 @@ def test__request_body_migration__with_custom_init__should_stay_as_before(
         assert version_client.post(test_path, json=payload).json() == 7
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_bulk_items_without_the_renamed_keys__head_should_get_them_unchanged(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10608,6 +10983,7 @@ class SchemaWithComputedFieldBehindV1PostRootValidator(BaseModel):
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_dumps_that_the_core_schema_does_not_describe__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10755,6 +11131,7 @@ def test__request_body_migration__with_computed_fields__head_should_get_only_wha
         assert version_client.post(test_path, json=payload).json() == expected
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_computed_field_on_validation_alias_of_field__head_should_get_the_default(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -10981,6 +11358,7 @@ def _get_max_depth_that_pydantic_accepts() -> int:
     return accepted
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_body_as_deep_as_pydantic_accepts__head_should_get_it(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -11202,6 +11580,7 @@ SchemaWithFieldNamedLikeAComputedFieldOwner = create_model(
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_keys_that_field_info_does_not_describe__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -11221,6 +11600,7 @@ def test__request_body_migration__with_keys_that_field_info_does_not_describe__s
         assert version_client.post(test_path, json=payload).json() == expected
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_bulk_items_with_several_nested_models__head_should_get_the_values(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -11259,6 +11639,7 @@ def test__request_body_migration__with_bulk_items_with_several_nested_models__he
         }
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_safe_model_next_to_unsafe_one__should_restore_the_safe_one(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -11290,6 +11671,7 @@ def test__request_body_migration__with_safe_model_next_to_unsafe_one__should_res
         assert version_client.post(test_path, json=payload).json() == [0, 2]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_json_form_field__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -12611,6 +12993,7 @@ async def _json_tree_with_children_endpoint(body: JsonTree):
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_json_value_cadwyn_cant_encode__should_fail_with_json_type_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -12960,6 +13343,7 @@ def _read_body_as_dict(body: dict[str, Any] = Body()) -> dict[str, Any]:
     return body
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can lose fields of the request body")
 def test__request_body_migration__with_json_field_and_dependency_that_reads_the_body__should_fail_with_json_type_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13454,6 +13838,7 @@ class SchemaWithJsonDictOfLowerStrings(BaseModel):
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_json_field_dumped_differently_in_older_version__should_fail_with_json_type_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13489,6 +13874,7 @@ class OptionalOuterListWithRequiredInner(BaseModel):
         pytest.param(OptionalOuterListWithRequiredInner, {"j": [{"v": 5}]}, {"items": []}, id="nested_list"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_required_field_under_optional_field_with_validation_alias__should_stay(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13515,7 +13901,9 @@ class OuterWithShadowedRequiredInner(BaseModel):
     optional: int = Field(default=0, alias="o", validation_alias="ov")
 
 
-def test__request_body_migration__with_required_field_under_shadowed_validation_key__should_stay_as_before(
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
+def test__request_body_migration__with_required_field_under_shadowed_validation_key__should_keep_the_optional_one(
+    behavior_settings: dict[str, Any],
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
     router: VersionedAPIRouter,
@@ -13531,11 +13919,11 @@ def test__request_body_migration__with_required_field_under_shadowed_validation_
     clients = create_versioned_clients(version_change(migrator=migrator))
 
     # The migration sets the key that the head reads instead of the dumped one, so the head never validates
-    # the required field under the dumped key and the body passes as it is. We leave it as it is,
-    # so the optional field gets its default as before.
+    # the required field under the dumped key and the body passes as it is. In Cadwyn 9, the optional field gets its
+    # default then.
     assert clients["2000-01-01"].post(test_path, json={"inner": {"v": 2}, "ov": 5}).json() == {
         "inner": {"value": 1},
-        "optional": 0,
+        "optional": 5 if behavior_settings != CADWYN_9_BEHAVIOR else 0,
     }
 
 
@@ -13592,6 +13980,7 @@ def test__response_migration__with_required_field_under_shadowed_validation_key_
     assert clients["2000-01-01"].get(test_path).json() == {"inner": {"x": 1}, "o": 0}
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_optional_field_with_validation_alias__should_stay_as_before(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13733,6 +14122,7 @@ class SchemaWithCoreSchemaDefaultAndStricterHead(BaseModel):
     value: IntWithCoreSchemaDefault = Field(alias="x", validation_alias="v", ge=10)
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_field_that_gets_its_default_from_core_schema__head_should_get_the_value(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13751,6 +14141,7 @@ def test__request_body_migration__with_field_that_gets_its_default_from_core_sch
     assert clients["2001-01-01"].post(test_path, json={"v": 15}).json() == 15
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_field_that_gets_its_default_from_core_schema__should_raise_the_heads_error(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -13934,6 +14325,28 @@ def test__request_and_response_migrations__for_paths_with_variables__can_match(
     assert clients["2001-01-01"].post("/test/83").json() == [83, "wow"]
 
 
+@pytest.mark.parametrize("new_body", [{"name": "migrated"}, None])
+@in_both_behaviors
+def test__request_migration__assigning_body_of_request_with_separate_form_params__should_warn_that_it_has_no_effect(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, new_body: Any
+):
+    @router.post("/test")
+    async def endpoint(name: str = Form(), title: str = Form()):
+        return [name, title]
+
+    @convert_request_to_next_version_for("/test", ["POST"])
+    def migrate_request(request: RequestInfo):
+        request.body = new_body
+        assert request.form is not None
+        request.form[1] = ("title", "migrated")
+
+    client = create_versioned_clients(version_change(req=migrate_request))["2000-01-01"]
+    with pytest.warns(UserWarning, match=r"assignment to `request.body` has no effect.*Change that list") as warnings:
+        assert client.post("/test", data={"name": "a", "title": "b"}).json() == ["a", "migrated"]
+    # The warning must point to the migration
+    assert [warning.filename for warning in warnings] == [__file__]
+
+
 def test__request_and_response_migrations__for_endpoint_with_http_exception__can_migrate_to_200(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14003,6 +14416,7 @@ def test__request_and_response_migrations__for_endpoint_with_http_exception__can
     assert resp_2001.json() == {"detail": "Not Found"}
 
 
+@in_both_behaviors
 def test__http_error_migrations__setting_several_cookies__should_send_all_of_them(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
@@ -14023,37 +14437,75 @@ def test__http_error_migrations__setting_several_cookies__should_send_all_of_the
     assert dict(response.cookies) == {"a": "1", "b": "2"}
 
 
-def test__http_error_migrations__setting_several_cookies__should_give_exception_handler_dict_of_headers(
-    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+@pytest.mark.parametrize("status_code", [204, 302, 404])
+@in_both_behaviors
+def test__http_exception__without_migrations_for_it__should_reach_exception_handler_like_in_fastapi(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter, status_code: int
 ):
+    raised = HTTPException(status_code, {date(2020, 1, 1): (1, 2)}, headers={"X-Reason": "Missing"})
+    handled = []
+
     @router.get("/test")
     async def endpoint():
-        raise HTTPException(status_code=404)
+        raise raised
+
+    async def handle_http_exception(_request: Request, exc: HTTPException):
+        handled.append((exc, exc.detail, exc.headers))
+        return JSONResponse(repr(exc.detail), status_code=418, headers=exc.headers)
+
+    class ResponseMigration(VersionChange):
+        description = "This migration isn't for errors"
+        instructions_to_migrate_to_previous_version = ()
+
+        @convert_response_to_previous_version_for("/test", ["GET"])
+        def migrate_response(response: ResponseInfo):  # pragma: no cover # It must not run
+            raise NotImplementedError
+
+    app = create_versioned_app(version_change() if status_code < 300 else ResponseMigration)
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(router)
+    # Migrations without `migrate_http_errors=True` also run for exceptions with a successful status code
+    versions = ["2001-01-01"] if status_code < 300 else ["2001-01-01", "2000-01-01"]
+    responses = []
+    for app_, version in [(fastapi_app, ""), *((app, version) for version in versions)]:
+        app_.exception_handlers[HTTPException] = handle_http_exception
+        with TestClient(app_, headers={"x-api-version": version}, follow_redirects=False) as client:
+            response = client.get("/test")
+            responses.append((response.status_code, response.json(), response.headers["x-reason"]))
+
+    assert responses == [(418, "{datetime.date(2020, 1, 1): (1, 2)}", "Missing")] * (len(versions) + 1)
+    for exc, detail, headers in handled:
+        assert exc is raised
+        assert detail == {date(2020, 1, 1): (1, 2)}
+        assert headers == {"X-Reason": "Missing"}
+
+
+@in_both_behaviors
+def test__http_error_migrations__with_detail_that_is_not_json__should_give_it_to_migration_and_exception_handler(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    detail = {"at": date(2020, 1, 1)}
+
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(404, detail)
 
     @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
-    def add_headers(response: ResponseInfo):
-        response.headers["x-old"] = "1"
-        response.set_cookie("a", "1")
-        response.set_cookie("b", "2")
-        response.headers.append("x-replaced", "1")
-        response.headers.append("x-replaced", "2")
+    def migrate_response(response: ResponseInfo):
+        response.status_code = 410
+        response.body["detail"]["until"] = response.body["detail"].pop("at")
 
-    async def handle_http_exception(_request: Request, exc: Any):
-        headers = exc.headers
-        body = {"x-old": headers.pop("x-old"), "first_cookie": headers.copy()["set-cookie"].split(";")[0]}
-        headers["x-replaced"] = "new"
-        headers["x-new"] = "1"
-        return JSONResponse(body, exc.status_code, headers)
+    async def handle_http_exception(_request: Request, exc: HTTPException):
+        return JSONResponse(jsonable_encoder(exc.detail), status_code=exc.status_code)
 
-    app = create_versioned_app(version_change(resp=add_headers))
+    app = create_versioned_app(version_change(resp=migrate_response))
     app.exception_handlers[HTTPException] = handle_http_exception
-    with TestClient(app, headers={"x-api-version": "2000-01-01"}) as client:
-        response = client.get("/test")
-    assert response.json() == {"x-old": "1", "first_cookie": "a=1"}
-    assert dict(response.cookies) == {"a": "1", "b": "2"}
-    assert response.headers.get_list("x-replaced") == ["new"]
-    assert response.headers["x-new"] == "1"
-    assert "x-old" not in response.headers
+    with TestClient(app) as client:
+        old_response = client.get("/test", headers={"x-api-version": "2000-01-01"})
+        new_response = client.get("/test", headers={"x-api-version": "2001-01-01"})
+    assert (old_response.status_code, old_response.json()) == (410, {"until": "2020-01-01"})
+    assert (new_response.status_code, new_response.json()) == (404, {"at": "2020-01-01"})
+    assert detail == {"at": date(2020, 1, 1)}
 
 
 class _NotFoundError(HTTPException):
@@ -14075,6 +14527,7 @@ class _ErrorWithReadOnlyProperty(HTTPException):
         return self.__dict__["name"]
 
 
+@in_both_behaviors
 @pytest.mark.parametrize("exception_type", [_NotFoundError, _ErrorWithReadOnlyProperty])
 def test__http_error_migrations__with_exception_object_that_is_raised_for_every_request__should_not_change_it(
     create_versioned_app: CreateVersionedApp,
@@ -14125,7 +14578,7 @@ class _ErrorWithDel(HTTPException):
         super().__init__(403, "No access")
 
     def __del__(self) -> None:
-        pass
+        pass  # pragma: no cover # It depends on the garbage collector
 
 
 class _ErrorWithItsOwnHeaders(HTTPException):
@@ -14144,6 +14597,7 @@ class _ErrorWithItsOwnHeaders(HTTPException):
         self.options["headers"] = value
 
 
+@in_both_behaviors
 @pytest.mark.parametrize("exception_type", [_FileAccessError, _ErrorWithDel, _ErrorWithItsOwnHeaders])
 def test__http_error_migrations__with_exception_that_a_copy_could_break__should_raise_it_without_collecting_cookies(
     create_versioned_app: CreateVersionedApp,
@@ -14181,6 +14635,7 @@ def test__http_error_migrations__with_exception_that_a_copy_could_break__should_
     assert all(exc is raised and tuple(seen) == expected for exc, *seen in handled)
 
 
+@in_both_behaviors
 def test__http_error_migrations__exception_with_del__should_only_run_it_once(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
@@ -14204,6 +14659,133 @@ def test__http_error_migrations__exception_with_del__should_only_run_it_once(
     assert released == ["No slots!"]
 
 
+@pytest.mark.parametrize(
+    ("status_code", "body", "content", "content_type"),
+    [
+        (200, {"a": "é"}, '{"a":"é"}'.encode(), "application/json"),
+        (200, [], b"[]", "application/json"),
+        (200, "gone", b'"gone"', "application/json"),
+        (200, '{"a": 1}', b'{"a": 1}', "application/json"),
+        (200, b"\xff", b"\xff", None),
+        (200, "", b"", None),
+        (200, None, b"", None),
+        (204, None, b"", None),
+    ],
+)
+@in_both_behaviors
+def test__http_error_migrations__changing_error_to_success__should_send_body_with_content_type(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    status_code: int,
+    body: Any,
+    content: bytes,
+    content_type: Union[str, None],
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404)
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.status_code = status_code
+        response.body = body
+
+    response = create_versioned_clients(version_change(resp=migrate_response))["2000-01-01"].get("/test")
+    assert response.status_code == status_code
+    assert response.content == content
+    assert response.headers.get("content-type") == content_type
+
+
+@in_both_behaviors
+@pytest.mark.parametrize(
+    ("returned", "status_code", "content", "content_length"),
+    [
+        pytest.param(JSONResponse({"secret": 1}), 200, b"", "0", id="json"),
+        pytest.param(PlainTextResponse("secret"), 200, b"", "0", id="text"),
+        pytest.param(Response(), 200, b"", "0", id="empty"),
+        pytest.param(JSONResponse({"secret": 1}), 204, b"", None, id="status_without_body"),
+        # The migration doesn't remove anything here
+        pytest.param(JSONResponse(None), 200, b"null", "4", id="null"),
+        # As if the endpoint had returned None
+        pytest.param({"secret": 1}, 200, b"null", "4", id="no_response_object"),
+    ],
+)
+def test__response_migration__setting_body_to_none__should_remove_body_of_returned_response(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    returned: Any,
+    status_code: int,
+    content: bytes,
+    content_length: Union[str, None],
+):
+    @router.get("/test", response_model=None)
+    async def endpoint():
+        return copy.deepcopy(returned)
+
+    @convert_response_to_previous_version_for("/test", ["GET"])
+    def remove_body(response: ResponseInfo):
+        response.status_code = status_code
+        response.body = None
+
+    response = create_versioned_clients(version_change(resp=remove_body))["2000-01-01"].get("/test")
+    assert response.status_code == status_code
+    assert response.content == content
+    assert response.headers.get("content-length") == content_length
+
+
+@in_both_behaviors
+def test__http_error_migrations__changing_error_to_success_with_own_content_type__should_keep_it(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404)
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def migrate_response(response: ResponseInfo):
+        response.status_code = 200
+        response.headers["content-type"] = "application/problem+json"
+
+    response = create_versioned_clients(version_change(resp=migrate_response))["2000-01-01"].get("/test")
+    assert response.json() == {"detail": "Not Found"}
+    assert response.headers["content-type"] == "application/problem+json"
+
+
+@in_both_behaviors
+def test__http_error_migrations__setting_several_cookies__should_give_exception_handler_dict_of_headers(
+    create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
+):
+    @router.get("/test")
+    async def endpoint():
+        raise HTTPException(status_code=404)
+
+    @convert_response_to_previous_version_for("/test", ["GET"], migrate_http_errors=True)
+    def add_headers(response: ResponseInfo):
+        response.headers["x-old"] = "1"
+        response.set_cookie("a", "1")
+        response.set_cookie("b", "2")
+        response.headers.append("x-replaced", "1")
+        response.headers.append("x-replaced", "2")
+
+    async def handle_http_exception(_request: Request, exc: Any):
+        headers = exc.headers
+        body = {"x-old": headers.pop("x-old"), "first_cookie": headers.copy()["set-cookie"].split(";")[0]}
+        headers["x-replaced"] = "new"
+        headers["x-new"] = "1"
+        return JSONResponse(body, exc.status_code, headers)
+
+    app = create_versioned_app(version_change(resp=add_headers))
+    app.exception_handlers[HTTPException] = handle_http_exception
+    with TestClient(app, headers={"x-api-version": "2000-01-01"}) as client:
+        response = client.get("/test")
+    assert response.json() == {"x-old": "1", "first_cookie": "a=1"}
+    assert dict(response.cookies) == {"a": "1", "b": "2"}
+    assert response.headers.get_list("x-replaced") == ["new"]
+    assert response.headers["x-new"] == "1"
+    assert "x-old" not in response.headers
+
+
+@in_both_behaviors
 def test__http_error_migrations__changing_successful_exception_to_error__should_not_change_it(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
@@ -14226,6 +14808,7 @@ def test__http_error_migrations__changing_successful_exception_to_error__should_
         assert (new_response.status_code, new_response.json()) == (202, {"detail": "Accepted"})
 
 
+@in_both_behaviors
 def test__http_exception__without_migrations_for_it__should_reach_exception_handler_as_same_object(
     create_versioned_app: CreateVersionedApp, router: VersionedAPIRouter
 ):
@@ -14395,6 +14978,8 @@ _OPAQUE_RESPONSE_KINDS = [
     ),
     pytest.param(lambda: _UTF16Response(b"a\x00"), id="text_without_byte_order_mark"),
     pytest.param(lambda: _IndentedJSONResponse({"a": [1, float("nan")]}), id="indented_json_with_nan"),
+    pytest.param(lambda: _IndentedJSONResponse("abc", media_type="application/problem+json"), id="json_string"),
+    pytest.param(lambda: JSONResponse("abc", media_type="text/plain"), id="json_string_with_text_content_type"),
 ]
 
 
@@ -14406,6 +14991,7 @@ def _read_body(response: ResponseInfo):
     assert response.body is not None or not response._response.body
 
 
+@in_both_behaviors
 @pytest.mark.parametrize("migrate", [_leave_response_as_is, _read_body])
 @pytest.mark.parametrize("endpoint", [*_RESPONSE_KINDS, *_OPAQUE_RESPONSE_KINDS])
 def test__response_migrations__with_migration_that_leaves_response_as_is__should_return_what_fastapi_returns(
@@ -14435,6 +15021,7 @@ def test__response_migrations__with_migration_that_leaves_response_as_is__should
         assert resp.headers.get("content-length") == expected.headers.get("content-length")
 
 
+@in_both_behaviors
 @pytest.mark.parametrize(
     ("content_type", "body", "expected_content"),
     [
@@ -14472,6 +15059,7 @@ def test__response_migrations__with_migration_that_replaces_body__should_return_
     assert resp.headers.get("content-length") in {None, str(len(expected_content))}
 
 
+@in_both_behaviors
 @pytest.mark.parametrize("migrate", [_leave_response_as_is, _read_body])
 @pytest.mark.parametrize("response_class", [JSONResponse, _IndentedJSONResponse])
 def test__response_migrations__with_json_string_that_becomes_plain_text__should_return_it_without_quotes(
@@ -14496,19 +15084,6 @@ def test__response_migrations__with_json_string_that_becomes_plain_text__should_
     assert clients["2001-01-01"].post("/test").content == b'"abc"'
 
 
-def test__response_migrations__with_json_string_that_has_other_content_type__should_return_it_without_quotes(
-    create_versioned_clients: CreateVersionedClients,
-    router: VersionedAPIRouter,
-):
-    @router.post("/test")
-    async def endpoint():
-        return JSONResponse("abc", media_type="application/problem+json")
-
-    # Clients can already rely on it
-    for versioned_client in create_versioned_clients(version_change()).values():
-        assert versioned_client.post("/test").content == b"abc"
-
-
 def test__response_migrations__with_migration_that_edits_text_of_plain_json_response__should_return_the_edited_text(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14530,6 +15105,7 @@ def test__response_migrations__with_migration_that_edits_text_of_plain_json_resp
     assert clients["2001-01-01"].post("/test").content == b'{"a": 1}'
 
 
+@in_both_behaviors
 @pytest.mark.parametrize(
     ("body", "expected_content"),
     [(b"\xff\xd8\xff", b"\xff\xd8\xff"), ("é", "é".encode()), ("", b""), ({"a": 1}, b'{"a":1}')],
@@ -14555,6 +15131,44 @@ def test__response_migrations__with_migration_that_replaces_body_that_is_not_tex
     resp_2000 = clients["2000-01-01"].post("/test")
     assert (resp_2000.content, resp_2000.headers["content-length"]) == (expected_content, str(len(expected_content)))
     assert clients["2001-01-01"].post("/test").content == _IMAGE
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_content"),
+    [
+        pytest.param("not found", b'"not found"', id="string"),
+        # Migrations can also encode the JSON on their own
+        pytest.param('{"a": 1}', b'{"a": 1}', id="encoded_object"),
+        pytest.param('"not found"', b'"not found"', id="encoded_string"),
+        pytest.param("", b"", id="empty"),
+    ],
+)
+@pytest.mark.parametrize(
+    "content_type", ["application/problem+json", "application/json; charset=utf-8", "Application/JSON"]
+)
+@pytest.mark.parametrize("content", [{"title": "Not found"}, "Not found"], ids=["object", "string"])
+def test__response_migrations__with_migration_that_sets_string_in_json_response__should_return_json(
+    create_versioned_clients: CreateVersionedClients,
+    router: VersionedAPIRouter,
+    content: Any,
+    content_type: str,
+    body: str,
+    expected_content: bytes,
+):
+    @router.post("/test")
+    async def endpoint():
+        return JSONResponse(content, headers={"content-type": content_type})
+
+    @convert_response_to_previous_version_for("/test", ["POST"])
+    def response_converter(response: ResponseInfo):
+        response.body = body
+
+    clients = create_versioned_clients(version_change(resp=response_converter))
+
+    resp_2000 = clients["2000-01-01"].post("/test")
+    assert (resp_2000.content, resp_2000.headers["content-type"]) == (expected_content, content_type)
+    assert resp_2000.headers["content-length"] == str(len(expected_content))
+    assert clients["2001-01-01"].post("/test").json() == content
 
 
 class _Chunks:
@@ -14602,6 +15216,7 @@ class _CompressedResponse(PlainTextResponse):
     ids=["json", "text", "file", "streaming", "subclass"],
 )
 @pytest.mark.parametrize("read_headers_before", [False, True])
+@in_both_behaviors
 def test__response_migrations__endpoint_returns_same_response_again__should_not_change_it(
     create_versioned_clients: CreateVersionedClients,
     router: VersionedAPIRouter,
@@ -14674,6 +15289,7 @@ def test__response_with_api_version_header__unversioned_route_returns_it_later__
         assert "x-api-version" not in client.get("/unversioned").headers
 
 
+@in_both_behaviors
 def test__response_migrations__with_new_response_object__should_send_it_unchanged(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
@@ -14715,6 +15331,7 @@ def _make_response_whose_generator_adds_background_task(records: list[object]) -
     return response
 
 
+@in_both_behaviors
 @pytest.mark.parametrize(
     "make_response",
     [_make_response_that_records_its_sending, _make_response_whose_generator_adds_background_task],
@@ -14742,6 +15359,7 @@ def test__response_migrations__response_keeps_something_while_it_is_sent__others
     assert records == ["ran", "ran"]
 
 
+@in_both_behaviors
 def test__response_migrations__response_with_del__should_only_run_it_when_nothing_uses_the_response(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, tmp_path: pathlib.Path
 ):
@@ -14791,6 +15409,7 @@ class _CountingStreamingResponse(StreamingResponse):
         self.sent_chunk_counts.append(self.chunk_count)
 
 
+@in_both_behaviors
 def test__response_migrations__leave_response_as_is__should_send_the_object_of_the_endpoint(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
 ):
@@ -14809,6 +15428,7 @@ def test__response_migrations__leave_response_as_is__should_send_the_object_of_t
     assert sent_chunk_counts == [3, 3]
 
 
+@in_both_behaviors
 def test__response_migrations__file_is_deleted_with_the_response__should_delete_it_after_sending(
     create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, tmp_path: pathlib.Path
 ):
@@ -15190,6 +15810,7 @@ def _get_version_change_of_item_with_json() -> type[VersionChange]:
         ),
     ],
 )
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__for_body_that_a_route_gets__should_give_what_the_endpoint_gets(
     create_versioned_app: CreateVersionedApp,
     router: VersionedAPIRouter,
@@ -15209,12 +15830,50 @@ def test__migrate_request__for_body_that_a_route_gets__should_give_what_the_endp
     )
     assert route_result.status_code == 200
 
-    migrated = migrate_request(app.versions, model, body=body, version="2000-01-01").body
+    migrated = migrate_request(
+        app.versions,
+        model,
+        body=body,
+        version="2000-01-01",
+        pass_on_fields_with_aliases=app.pass_on_fields_with_aliases,
+    ).body
 
     assert type(migrated) is model
     assert {"item": repr(migrated), "fields_set": sorted(migrated.model_fields_set)} == route_result.json()
 
 
+def test__migrate_request__with_field_that_is_dumped_to_another_key__should_pass_it_on():
+    versions = _get_versions_of_item_for_manual_request_migrations()
+
+    for _ in range(2):
+        migrated = migrate_request(
+            versions,
+            _ItemForManualRequestMigrations,
+            body={"name": "John", "v": 7},
+            version="2000-01-01",
+            pass_on_fields_with_aliases=True,
+        ).body
+        assert migrated.value == 7
+
+
+def test__migrate_request__without_pass_on_fields_with_aliases__should_warn_once_that_the_field_gets_lost():
+    versions = _get_versions_of_item_for_manual_request_migrations()
+
+    def migrate() -> int:
+        return migrate_request(
+            versions,
+            _ItemForManualRequestMigrations,
+            body={"name": "John", "v": 7},
+            version="2000-01-01",
+            pass_on_fields_with_aliases=False,
+        ).body.value
+
+    with pytest.warns(UserWarning, match="Pass `pass_on_fields_with_aliases=True` to `migrate_request`"):
+        assert migrate() == 0
+    assert migrate() == 0
+
+
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__for_date_between_versions__should_migrate_from_the_closest_older_version():
     versions = _get_versions_of_item_for_manual_request_migrations()
 
@@ -15225,6 +15884,7 @@ def test__migrate_request__for_date_between_versions__should_migrate_from_the_cl
     assert migrated.full_name == "John"
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__from_latest_version__should_run_no_migrations():
     versions = _get_versions_of_item_for_manual_request_migrations()
 
@@ -15251,6 +15911,7 @@ def test__migrate_request__with_body_that_its_version_rejects__should_raise_vali
     assert [(error["type"], error["loc"]) for error in exc_info.value.errors()] == [("missing", ("name",))]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__with_migration_that_breaks_the_body__should_raise_head_error():
     @convert_request_to_next_version_for(_ItemForManualRequestMigrations)
     def migration(request: RequestInfo):
@@ -15281,6 +15942,7 @@ def test__migrate_request__with_migration_that_omits_the_body__should_raise_head
     assert [(error["type"], error["loc"]) for error in exc_info.value.errors] == [("missing", ())]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__with_migration_by_path__should_run_only_migrations_by_schema(
     test_path: str,
 ):
@@ -15303,6 +15965,7 @@ def test__migrate_request__with_migration_by_path__should_run_only_migrations_by
     assert migrated.age == 5
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__with_http_details__should_migrate_them_with_the_body():
     @convert_request_to_next_version_for(_ItemForManualRequestMigrations)
     def migration(request: RequestInfo):
@@ -15330,6 +15993,7 @@ def test__migrate_request__with_http_details__should_migrate_them_with_the_body(
     )
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__without_http_details__should_give_migrations_empty_ones():
     details: list[object] = []
 
@@ -15344,6 +16008,7 @@ def test__migrate_request__without_http_details__should_give_migrations_empty_on
     assert details == [[], {}, {}]
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__with_migration_that_reads_the_form__should_get_none():
     forms: list[object] = []
 
@@ -15492,6 +16157,7 @@ def test__migrate_response__to_unknown_version__should_raise_cadwyn_error(versio
 
 
 @pytest.mark.parametrize("version_being_served", [None, "2001-01-01"])
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request_and_response__should_run_migrations_in_the_version_that_they_migrate(
     version_being_served: Union[str, None],
 ):
@@ -15806,6 +16472,7 @@ def test__migrate_response__with_head_objects_in_data__should_migrate_the_data()
     assert migrated.body.model_dump(include={"full_name"}) == {"full_name": "John"}
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__migrate_request__with_object_of_the_model_of_its_version__should_migrate_it():
     versions = _get_versions_of_item_for_manual_request_migrations()
     body = generate_versioned_models(versions)["2000-01-01"][_ItemForManualRequestMigrations].model_validate(
@@ -16490,6 +17157,7 @@ def test__request_body_migration__with_recursive_lazy_model__should_keep_recursi
 
 
 @pytest.mark.parametrize("alias", [AliasPath("outer", "values"), "shared", AliasChoices("preferred", "values")])
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
 def test__request_body_migration__with_complex_or_shared_lazy_aliases__should_keep_defaults(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -16509,6 +17177,7 @@ def test__request_body_migration__with_complex_or_shared_lazy_aliases__should_ke
         assert version_client.post(test_path, json={}).json() == []
 
 
+@pytest.mark.filterwarnings("ignore:Cadwyn can lose fields of the request body")
 def test__request_body_migration__with_other_lazy_body_reader__should_give_both_head_members(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -16543,6 +17212,8 @@ def _collect_dropped_apps() -> None:
     gc.collect()
 
 
+@in_both_behaviors
+@pytest.mark.filterwarnings("ignore:Cadwyn can lose fields of the request body")
 def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_let_app_be_garbage_collected(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],
@@ -16570,6 +17241,7 @@ def test__request_body_migration__with_lazy_body_after_app_is_dropped__should_le
     assert app_ref() is None
 
 
+@in_both_behaviors
 def test__migrations_by_path__with_route_that_has_several_of_their_methods__should_run_once(
     create_versioned_clients: CreateVersionedClients, test_path: Literal["/test"], router: VersionedAPIRouter
 ):
@@ -16591,7 +17263,10 @@ def test__migrations_by_path__with_route_that_has_several_of_their_methods__shou
     assert client.put(test_path, json={"value": 0}).json() == {"value": 101}
 
 
-def test__migrations_by_path__with_many_dropped_apps_with_the_same_versions__should_run_once_for_their_route_only():
+@in_both_behaviors
+def test__migrations_by_path__with_many_dropped_apps_with_the_same_versions__should_run_once_for_their_route_only(
+    behavior_settings: dict[str, Any],
+):
     @convert_request_to_next_version_for("/migrated", ["POST"])
     def migrate_request(request: RequestInfo):
         request.body["value"] += 1
@@ -16612,7 +17287,7 @@ def test__migrations_by_path__with_many_dropped_apps_with_the_same_versions__sho
         router = VersionedAPIRouter()
         router.post("/migrated")(endpoint)
         router.post("/untouched")(endpoint)
-        app = Cadwyn(versions=version_bundle)
+        app = Cadwyn(versions=version_bundle, **behavior_settings)
         app.generate_and_include_versioned_routers(router)
         client = TestClient(app, headers={"x-api-version": "2000-01-01"})
         return tuple(client.post(path, json={"value": 0}).json()["value"] for path in ("/migrated", "/untouched"))
@@ -17789,6 +18464,7 @@ PLAIN_ENUMS_IN_MORE_CONTAINERS = {
         pytest.param(tuple[PlainEnum, int], ["a", 1], id="fixed_tuple"),
     ],
 )
+@pytest.mark.filterwarnings("ignore:.*Cadwyn doesn't version the types in a NamedTuple:FutureWarning")
 def test__request_body_migration__with_plain_enum_in_any_container__head_should_get_head_members_in_same_containers(
     create_versioned_clients: CreateVersionedClients,
     test_path: Literal["/test"],

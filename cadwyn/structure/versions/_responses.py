@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import functools
 import http
 import json
@@ -16,15 +17,16 @@ from fastapi._compat import (
     ModelField,
 )
 from fastapi.concurrency import run_in_threadpool
+from fastapi.dependencies.models import _is_coroutine_callable
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from fastapi.utils import is_body_allowed_for_status_code
 from pydantic import BaseModel
-from starlette._utils import is_async_callable
 from starlette.datastructures import Headers, MutableHeaders
 from typing_extensions import override
 
 from cadwyn_core.exceptions import CadwynError
-from cadwyn_core.structure.common import Endpoint
+from cadwyn_core.structure.common import Endpoint, VersionType
 from cadwyn_core.structure.data import (
     ResponseInfo,
 )
@@ -66,6 +68,15 @@ def _rescue_response(response_field: ModelField, head_response_model: object, co
     of its value.
     """
     return _keep_restored_dumps_of_head_models(_rescue_body(response_field, data), data, head_response_model, content)
+
+
+def _get_body_of_http_exception(exc: HTTPException) -> dict[str, Any]:
+    body = {"detail": exc.detail}
+    try:
+        return json.loads(json.dumps(body))
+    except (TypeError, ValueError):
+        # The app can have its own exception handler that encodes such a detail. FastAPI's one raises the error itself
+        return copy.deepcopy(body)
 
 
 _HEAP_TYPE_FLAG = 1 << 9
@@ -173,6 +184,25 @@ class _RepeatedHeaders(dict[str, str]):
         ]
 
 
+def _get_migrated_http_exception(exc: HTTPException, response_info: ResponseInfo) -> HTTPException:
+    # The endpoint can raise the same exception object for every request, so we change a copy of it if we can
+    can_copy = _can_copy_http_exception(exc)
+    migrated_exc = _copy_http_exception(exc) if can_copy else exc
+
+    body = response_info.body
+    detail = body["detail"] if isinstance(body, dict) and "detail" in body else body
+    if detail is None:
+        detail = http.HTTPStatus(response_info.status_code).phrase
+    migrated_exc.detail = cast("str", detail)
+    headers = dict(response_info.headers)
+    if can_copy and len(headers) < len(response_info.headers):
+        # An exception that we change in place would collect the cookies of all clients, so it only gets the first one
+        headers = _RepeatedHeaders(response_info.headers)
+    migrated_exc.headers = headers
+    migrated_exc.status_code = response_info.status_code
+    return migrated_exc
+
+
 _NOT_DECODED = object()
 
 
@@ -187,7 +217,7 @@ class _ReturnedResponseInfo(ResponseInfo):
     `_current_response` stays the object of the endpoint.
     """
 
-    __slots__ = ("_body", "_current_response", "_decoded_body", "_is_copied", "_is_json")
+    __slots__ = ("_body", "_current_response", "_decoded_body", "_is_copied", "_is_json", "_original_content_type")
 
     def __init__(self, response: FastapiResponse) -> None:
         self._body: Any = _NOT_DECODED
@@ -196,6 +226,7 @@ class _ReturnedResponseInfo(ResponseInfo):
         self._is_json = False
         self._is_copied = False
         self._current_response = response
+        self._original_content_type = response.headers.get("content-type")
 
     @property
     @override
@@ -274,17 +305,22 @@ class _ReturnedResponseInfo(ResponseInfo):
         return json.dumps(self._body) == json.dumps(json.loads(bytes(body)))
 
     def _is_sent_as_text(self) -> bool:
-        """Return whether clients get a JSON string without its quotes because of the content type of the response"""
+        """Return whether the migrations have turned a JSON string into plain text by changing its content type"""
+        content_type = self._current_response.headers.get("content-type")
         return (
-            isinstance(self._current_response, JSONResponse)
-            and self._current_response.headers.get("content-type") != "application/json"
+            content_type != self._original_content_type
+            and not _is_json_content_type(content_type)
+            and isinstance(self._current_response, JSONResponse)
             and isinstance(self.body, str)
             and self._is_json
         )
 
     def _update_response(self) -> None:
         """Give the response the body that the migrations have left"""
-        if self._is_sent_as_text() or not self._is_body_unchanged():
+        # `JSONResponse(None)` has had no other value that a migration could have removed, so it stays `null`
+        if self._body is None and self._decoded_body is not None:
+            _remove_body(self)
+        elif self._is_sent_as_text() or not self._is_body_unchanged():
             _set_body(self, is_json=self._is_json)
         elif self._current_response.body:
             _update_content_length(self)
@@ -307,7 +343,7 @@ def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
     response = response_info._response
     if isinstance(body, bytes):
         response.body = body
-    elif isinstance(body, str) and (not is_json or response.headers.get("content-type") != "application/json"):
+    elif isinstance(body, str) and (not is_json or _is_encoded(body, response.headers.get("content-type"))):
         response.body = body.encode(response.charset)
     else:
         response.body = json.dumps(
@@ -318,6 +354,41 @@ def _set_body(response_info: ResponseInfo, *, is_json: bool) -> None:
             separators=(",", ":"),
         ).encode("utf-8")
     _update_content_length(response_info)
+
+
+def _is_json_content_type(content_type: Union[str, None]) -> bool:
+    media_type = (content_type or "").partition(";")[0].strip().lower()
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+def _is_encoded(body: str, content_type: Union[str, None]) -> bool:
+    """Return whether the string that replaces JSON is the text of the new body, not a string to encode as JSON"""
+    if content_type == "application/json":
+        return False
+    if not _is_json_content_type(content_type):
+        return True
+    # Cadwyn used to send all strings as they are with these content types, e.g. "application/problem+json", so
+    # migrations can encode the JSON on their own. A string such as "1" could be both, so it stays as it is too.
+    return _is_json(body)
+
+
+def _is_json(body: str) -> bool:
+    try:
+        json.loads(body or "null")
+    except ValueError:
+        return False
+    return True
+
+
+def _set_content_type_of_json(response_info: ResponseInfo) -> None:
+    """Set the content type of an error that became a successful response, if the migrations have left it out"""
+    body = response_info.body
+    if body is None or body == "" or isinstance(body, bytes) or "content-type" in response_info.headers:
+        return
+    response_info.headers["content-type"] = "application/json"
+    if isinstance(body, str) and _is_json(body):
+        # The migration has encoded it on its own (see _is_encoded)
+        response_info.body = body.encode()
 
 
 def _update_content_length(response_info: ResponseInfo) -> None:
@@ -331,7 +402,23 @@ def _update_content_length(response_info: ResponseInfo) -> None:
         response_info.headers["content-length"] = content_length
 
 
-async def _convert_endpoint_response_to_version(  # noqa: C901
+def _remove_body(response_info: ResponseInfo) -> None:
+    response_info._response.body = b""
+    if is_body_allowed_for_status_code(response_info.status_code):
+        response_info.headers["content-length"] = "0"
+    else:
+        del response_info.headers["content-length"]
+
+
+async def _call_endpoint(endpoint: Endpoint, kwargs: dict[str, Any]) -> Any:
+    # Like FastAPI, we await a sync decorator of an async endpoint
+    if _is_coroutine_callable(endpoint):
+        return await endpoint(**kwargs)
+    # The endpoint can have a param with the same name as the ones of run_in_threadpool, e.g. `func`
+    return await run_in_threadpool(functools.partial(endpoint, **kwargs))
+
+
+async def _convert_endpoint_response_to_version(
     versions: "VersionBundle",
     func_to_get_response_from: Endpoint,
     head_route: APIRoute,
@@ -342,28 +429,28 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     fastapi_response_dependency: FastapiResponse,
     *,
     response_target: "_SchemaMigrationTarget",
+    # The version of the route, if we don't take it from the context of the request
+    api_version: Union[VersionType, None] = None,
 ) -> Any:
     raised_exception = None
     if response_param_name == _CADWYN_RESPONSE_PARAM_NAME:
         kwargs.pop(response_param_name)
+    if api_version is None:
+        api_version = versions.api_version_var.get()
     try:
-        if is_async_callable(func_to_get_response_from):
-            response_or_response_body: Union[FastapiResponse, object] = await func_to_get_response_from(**kwargs)
-        else:
-            response_or_response_body: Union[FastapiResponse, object] = await run_in_threadpool(
-                func_to_get_response_from,
-                **kwargs,
-            )
-    except HTTPException as exc:
-        raised_exception = exc
-        response_or_response_body = FastapiResponse(
-            content=json.dumps({"detail": raised_exception.detail}),
-            status_code=raised_exception.status_code,
-            headers=raised_exception.headers,
+        response_or_response_body: Union[FastapiResponse, object] = await _call_endpoint(
+            func_to_get_response_from, kwargs
         )
-        if (raised_exception.headers or {}).get("content-length") is None:  # pragma: no branch
-            del response_or_response_body.headers["content-length"]
-    api_version = versions.api_version_var.get()
+    except HTTPException as exc:
+        # The app's exception handlers must get the exception as it is, unless migrations change it
+        if api_version is None or not _may_migrate_http_exception(
+            versions, exc.status_code, api_version, head_route, response_target
+        ):
+            raise
+        raised_exception = exc
+        response_or_response_body = FastapiResponse(status_code=exc.status_code, headers=exc.headers)
+        # Migrations can change the length
+        del response_or_response_body.headers["content-length"]
     if api_version is None:
         return response_or_response_body
 
@@ -372,17 +459,12 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
     response_schema = _RESPONSE_SCHEMA_OF_ANYTHING
     if isinstance(response_or_response_body, FastapiResponse):
         if raised_exception is not None:
-            response_info = ResponseInfo(response_or_response_body, json.loads(bytes(response_or_response_body.body)))
+            response_info = ResponseInfo(response_or_response_body, _get_body_of_http_exception(raised_exception))
         else:
             response_info = _ReturnedResponseInfo(response_or_response_body)
     else:
-        if fastapi_response_dependency.status_code is not None:
-            status_code = fastapi_response_dependency.status_code
-        elif route.status_code is not None:
-            status_code = route.status_code
-        else:
-            status_code = 200
-        fastapi_response_dependency.status_code = status_code
+        if fastapi_response_dependency.status_code is None:
+            fastapi_response_dependency.status_code = 200 if route.status_code is None else route.status_code
         exclude_settings = {
             "exclude_unset": head_route.response_model_exclude_unset,
             "exclude_defaults": head_route.response_model_exclude_defaults,
@@ -413,32 +495,17 @@ async def _convert_endpoint_response_to_version(  # noqa: C901
         ),
     )
 
+    if raised_exception is not None and response_info.status_code >= 400:
+        raise _get_migrated_http_exception(raised_exception, response_info)
+
     if isinstance(response_info, _ReturnedResponseInfo):
         response_info._update_response()
         return response_info._current_response
     if raised_exception is not None:
+        if response_info.body is None:
+            _remove_body(response_info)
+        _set_content_type_of_json(response_info)
         _set_body(response_info, is_json=True)
-        if response_info.status_code >= 400:
-            if isinstance(response_info.body, dict) and "detail" in response_info.body:
-                detail = response_info.body["detail"]
-            else:
-                detail = response_info.body
-            if detail is None:
-                detail = http.HTTPStatus(response_info.status_code).phrase
-            headers = dict(response_info.headers)
-            if _may_migrate_http_exception(
-                versions, raised_exception.status_code, api_version, head_route, response_target
-            ) and _can_copy_http_exception(raised_exception):
-                # The endpoint can raise the same object for every request, so a migration must not change it. Without
-                # a copy, the object would also collect the cookies of all clients, so it only gets the first one
-                raised_exception = _copy_http_exception(raised_exception)
-                if len(headers) < len(response_info.headers):
-                    headers = _RepeatedHeaders(response_info.headers)
-            raised_exception.detail = cast("str", detail)
-            raised_exception.headers = headers
-            raised_exception.status_code = response_info.status_code
-
-            raise raised_exception
         return response_info._response
     body = replacements.replace(response_info.body, lambda: response_schema.place)
     if route.response_field is None:

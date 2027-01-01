@@ -1,9 +1,10 @@
+import functools
+import warnings
 import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from functools import update_wrapper
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -15,9 +16,10 @@ from typing import (
 )
 
 import fastapi.routing
-from fastapi import APIRouter
+from fastapi import APIRouter, params
 from fastapi._body_limit import wrap_app_with_body_limit
 from fastapi.datastructures import _Unset
+from fastapi.dependencies.utils import get_parameterless_sub_dependant
 from fastapi.routing import (
     APIRoute,
     APIWebSocketRoute,
@@ -32,6 +34,24 @@ from starlette.routing import BaseRoute, Host, Mount, Route, compile_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 from typing_extensions import TypeVar
 
+from cadwyn._engine._app_dependencies import AppDependencies
+from cadwyn._engine._dependency_bodies import (
+    find_fields_lost_in_second_run,
+    get_alias_of_body,
+    get_body_schemas_of_dependencies,
+    is_body_dumped,
+    warn_about_lost_fields,
+    without_other_bodies,
+)
+from cadwyn._engine._dump_validation import FieldsOfDumps
+from cadwyn._engine._routes import (
+    HAS_OWN_RESPONSE_MODEL_ATTR,
+    ComparisonWithHead,
+    EngineSettings,
+    RouteEngine,
+    RouteHandlerFactory,
+)
+from cadwyn._engine._unversioned_types import find_unversioned_types
 from cadwyn.exceptions import (
     CadwynError,
     RouteAlreadyExistsError,
@@ -47,8 +67,15 @@ from cadwyn.structure.versions._background import (
     _get_hidden_background_tasks_param_name,
 )
 from cadwyn.structure.versions._versioned_endpoints import _versioned
-from cadwyn_core._utils import DATACLASS_SLOTS, Sentinel, _callable_name, is_same_value, lenient_issubclass
-from cadwyn_core.schema_generation import generate_versioned_models, get_models_that_routes_request
+from cadwyn_core._utils import (
+    DATACLASS_SLOTS,
+    Sentinel,
+    _callable_name,
+    _schema_name,
+    is_same_value,
+    lenient_issubclass,
+)
+from cadwyn_core.schema_generation import SchemaGenerator, generate_versioned_models, get_models_that_routes_request
 from cadwyn_core.schema_generation._callables import _add_request_and_response_params
 from cadwyn_core.structure import Version, VersionBundle
 from cadwyn_core.structure.common import Endpoint, VersionType
@@ -98,6 +125,39 @@ def generate_versioned_routers(
     api_version_parameter_name: str = "X-API-Version",
     api_version_location: "APIVersionLocation" = "custom_header",
     run_background_tasks_of_latest_version_dependencies: bool = False,
+    serve_unchanged_routes_natively: bool = False,
+    run_dependencies_only_once: bool = False,
+    migrate_bodies_of_dependencies_by_schema: bool = False,
+    pass_on_fields_with_aliases: bool = False,
+    decode_json_fields_once: bool = False,
+) -> GeneratedRouters[_R, _WR]:
+    return _generate_versioned_routers(
+        router,
+        versions,
+        webhooks=webhooks,
+        api_version_parameter_name=api_version_parameter_name,
+        api_version_location=api_version_location,
+        engine_settings=EngineSettings(
+            serve_unchanged_routes_natively=serve_unchanged_routes_natively,
+            run_dependencies_only_once=run_dependencies_only_once,
+            migrate_bodies_of_dependencies_by_schema=migrate_bodies_of_dependencies_by_schema,
+            run_background_tasks_of_latest_version_dependencies=run_background_tasks_of_latest_version_dependencies,
+            pass_on_fields_with_aliases=pass_on_fields_with_aliases,
+            decode_json_fields_once=decode_json_fields_once,
+        ),
+    )
+
+
+def _generate_versioned_routers(
+    router: _R,
+    versions: VersionBundle,
+    *,
+    webhooks: Union[_WR, None],
+    api_version_parameter_name: str,
+    api_version_location: "APIVersionLocation",
+    engine_settings: EngineSettings,
+    # The app gives them to the routes when it includes the routers, but their bodies can have migrations too
+    app_dependencies: Sequence[params.Dependency] = (),
 ) -> GeneratedRouters[_R, _WR]:
     if webhooks is None:
         webhooks = cast("_WR", APIRouter())
@@ -107,7 +167,8 @@ def generate_versioned_routers(
         webhooks,
         api_version_parameter_name,
         api_version_location,
-        run_background_tasks_of_latest_version_dependencies=run_background_tasks_of_latest_version_dependencies,
+        engine_settings,
+        app_dependencies,
     ).transform()
 
 
@@ -187,7 +248,7 @@ def _limit_requests_of_route(route: BaseRoute, max_body_size: int | None, form_l
     elif isinstance(route, Host):
         route.app = _LimitedApp(route.app, route.app, max_body_size, form_limits)
     elif isinstance(route, Route):
-        route.app = route.endpoint = update_wrapper(
+        route.app = route.endpoint = functools.update_wrapper(
             _LimitedApp(route.app, route.endpoint, max_body_size, form_limits), route.endpoint, updated=()
         )
 
@@ -298,6 +359,32 @@ def _copy_effective_route_context_attr(attr_name: str, attr_value: Any) -> Any:
     return attr_value
 
 
+def _warn_about_lost_fields(
+    route: APIRoute,
+    head_route: APIRoute,
+    outer_dependencies: Sequence["Dependant"],
+    routes_with_lost_fields: set[int],
+    fields_of_dumps: FieldsOfDumps,
+) -> None:
+    alias = get_alias_of_body(route.dependant, head_route.dependant, outer_dependencies)
+    warn_about_lost_fields(
+        head_route,
+        routes_with_lost_fields,
+        find_fields_lost_in_second_run(route.dependant, head_route, outer_dependencies, alias),
+    )
+    if head_route.dependant.body_params and is_body_dumped(route.dependant, route, alias):
+        head_dependant = head_route.dependant if alias is None else without_other_bodies(head_route.dependant, alias)
+        fields_of_dumps.warn_about_lost_fields(
+            head_route,
+            head_dependant,
+            head_route.dependant.body_params[0],
+            route.dependant.body_params[0],
+            json_encoding=fields_of_dumps.get_json_encoding(
+                route, head_dependant, embed_body_fields=route._embed_body_fields and alias is None
+            ),
+        )
+
+
 def _refresh_route_app(route: APIRoute) -> None:
     # APIRoute and FastAPI's include context both apply the limit around the handler, so a rebuilt app needs it too
     route.app = wrap_app_with_body_limit(
@@ -348,18 +435,28 @@ class _EndpointTransformer(Generic[_R, _WR]):
         webhooks: _WR,
         api_version_parameter_name: str,
         api_version_location: "APIVersionLocation",
-        *,
-        run_background_tasks_of_latest_version_dependencies: bool,
+        engine_settings: EngineSettings,
+        app_dependencies: Sequence[params.Dependency],
     ) -> None:
         super().__init__()
         self.parent_router = parent_router
-        self.run_background_tasks_of_latest_version_dependencies = run_background_tasks_of_latest_version_dependencies
+        self.engine_settings = engine_settings
+        self.app_dependencies = app_dependencies
+        # Without any of the settings that need it, routes are served as before
+        self.uses_engine = (
+            engine_settings.serve_unchanged_routes_natively
+            or engine_settings.run_dependencies_only_once
+            or engine_settings.migrate_bodies_of_dependencies_by_schema
+            or engine_settings.pass_on_fields_with_aliases
+        )
         self.versions = versions
         self.parent_webhooks_router = webhooks
         self.api_version_parameter_name = api_version_parameter_name
         self.api_version_location: APIVersionLocation = api_version_location
         self.schema_generators = generate_versioned_models(versions)
         self.head_router = copy_router(parent_router)
+        # The older versions mostly have the same ones, so we only warn about the newest version that has them
+        self.reported_unversioned_types: list[Any] = []
 
         self.routes_that_never_existed = [
             route
@@ -373,6 +470,8 @@ class _EndpointTransformer(Generic[_R, _WR]):
         webhook_router = copy_router(self.parent_webhooks_router)
         routers: dict[VersionType, _R] = {}
         webhook_routers: dict[VersionType, _WR] = {}
+        # The schemas of the request bodies that the endpoints of each version declare
+        bodies_of_endpoints: list[set[Any]] = []
 
         for version in self.versions:
             for version_router in (router, webhook_router):
@@ -387,7 +486,9 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 annotation_transformer.migrate_router_to_version(router)
                 annotation_transformer.migrate_router_to_version(webhook_router)
 
-            self._attach_routes_to_data_converters(router, self.head_router, version)
+            self._warn_about_unversioned_types([*router.routes, *webhook_router.routes], schema_generator, version)
+
+            bodies_of_endpoints.append(self._attach_routes_to_data_converters(router, self.head_router, version))
 
             routers[version.value] = router
             webhook_routers[version.value] = webhook_router
@@ -395,6 +496,9 @@ class _EndpointTransformer(Generic[_R, _WR]):
             router = copy_router(router)
             webhook_router = copy_router(webhook_router)
             self._apply_endpoint_changes_to_router(router.routes + webhook_router.routes, version)
+
+        if self.engine_settings.migrate_bodies_of_dependencies_by_schema:
+            self._validate_converters_with_bodies_of_dependencies(list(routers.values()), bodies_of_endpoints)
 
         if self.routes_that_never_existed:
             raise RouterGenerationError(
@@ -405,19 +509,53 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 f"{self.routes_that_never_existed}",
             )
 
+        models_of_dependencies: dict[Any, Any] = {}
+        routes_with_lost_fields: set[int] = set()
+        fields_of_dumps = FieldsOfDumps(
+            pass_on_fields_with_aliases=self.engine_settings.pass_on_fields_with_aliases,
+            decode_json_fields_once=self.engine_settings.decode_json_fields_once,
+        )
+        outer_dependencies = [
+            get_parameterless_sub_dependant(depends=dependency, path="") for dependency in self.app_dependencies
+        ]
+        comparisons = {
+            version: ComparisonWithHead(self.schema_generators[str(version)], models_of_dependencies)
+            for version in routers
+        }
+        dependencies_of_app = AppDependencies(outer_dependencies, self.versions, comparisons, self.engine_settings)
         for route_index, head_route in enumerate(self.head_router.routes):
             if not isinstance(head_route, APIRoute):
                 continue
             _validate_no_http_error_migrations_of_union_members(
                 head_route, _get_version_changes_that_migrate_route(route_index, self.versions, routers)
             )
-            _add_request_and_response_params(head_route)
+            routes_of_versions = {
+                version: cast("APIRoute", router.routes[route_index]) for version, router in routers.items()
+            }
+            dependencies_of_app.compare_with_route(
+                head_route,
+                {version: route for version, route in routes_of_versions.items() if not _route_is_deleted(route)},
+            )
+            if not self.uses_engine:
+                _add_request_and_response_params(head_route)
             copy_of_dependant = copy(head_route.dependant)
             dropped_background_tasks_warning = _DroppedBackgroundTasksWarning(
                 f'"{list(_route_methods(head_route))} {head_route.path}"'
             )
 
-            for older_router in list(routers.values()):
+            create_engines = functools.partial(
+                self._create_engines,
+                head_route,
+                routes_of_versions,
+                comparisons,
+                dropped_background_tasks_warning,
+                routes_with_lost_fields,
+                fields_of_dumps,
+                outer_dependencies,
+            )
+            engines = create_engines() if self.uses_engine else {}
+
+            for version_value, older_router in routers.items():
                 older_route = older_router.routes[route_index]
 
                 # We know they are APIRoutes because of the check at the very beginning of the top loop.
@@ -425,15 +563,14 @@ class _EndpointTransformer(Generic[_R, _WR]):
                 older_route = cast("APIRoute", older_route)
                 if _DELETED_ROUTE_TAG in older_route.tags:
                     continue
-                # Wait.. Why do we need this code again?
-                if older_route.body_field is not None and _route_has_a_simple_body_schema(older_route):
-                    annotation = older_route.body_field.field_info.annotation
-                    if hasattr(annotation, "__cadwyn_original_model__"):
-                        template_older_body_model = annotation.__cadwyn_original_model__
-                    else:
-                        template_older_body_model = annotation
-                else:
-                    template_older_body_model = None
+                if self.uses_engine:
+                    older_route.get_route_handler = RouteHandlerFactory(engines[version_value], older_route)
+                    _refresh_route_app(older_route)
+                    continue
+                template_older_body_model = _get_template_body_model(older_route)
+                _warn_about_lost_fields(
+                    older_route, head_route, outer_dependencies, routes_with_lost_fields, fields_of_dumps
+                )
                 _add_data_migrations_to_route(
                     older_route,
                     # NOTE: The fact that we use latest here assumes that the route can never change its response schema
@@ -443,10 +580,12 @@ class _EndpointTransformer(Generic[_R, _WR]):
                     copy_of_dependant,
                     self.versions,
                     run_background_tasks_of_latest_version_dependencies=(
-                        self.run_background_tasks_of_latest_version_dependencies
+                        self.engine_settings.run_background_tasks_of_latest_version_dependencies
                     ),
                     dropped_background_tasks_warning=dropped_background_tasks_warning,
+                    decode_json_fields_once=self.engine_settings.decode_json_fields_once,
                 )
+        dependencies_of_app.warn()
         for router in routers.values():
             router.routes = [
                 route
@@ -461,7 +600,56 @@ class _EndpointTransformer(Generic[_R, _WR]):
             ]
         return GeneratedRouters(routers, webhook_routers)
 
-    def _attach_routes_to_data_converters(self, router: APIRouter, head_router: APIRouter, version: Version):
+    def _create_engines(
+        self,
+        head_route: APIRoute,
+        # From the latest version to the oldest one
+        routes: Mapping[VersionType, APIRoute],
+        comparisons: Mapping[VersionType, ComparisonWithHead],
+        dropped_background_tasks_warning: _DroppedBackgroundTasksWarning,
+        routes_with_lost_fields: set[int],
+        fields_of_dumps: FieldsOfDumps,
+        outer_dependencies: Sequence["Dependant"],
+    ) -> dict[VersionType, RouteEngine]:
+        """Return the engine of the route for each version that has it"""
+        engines: dict[VersionType, RouteEngine] = {}
+
+        routes_of_versions = list(routes.values())
+        for version_index, (version, route) in enumerate(routes.items()):
+            if _route_is_deleted(route):
+                continue
+            engines[version] = RouteEngine(
+                self.engine_settings,
+                self.versions,
+                version,
+                comparisons[version],
+                routes_of_versions[: version_index + 1],
+                head_route,
+                _get_template_body_model(route),
+                dropped_background_tasks_warning,
+                routes_with_lost_fields,
+                fields_of_dumps,
+            )
+        return engines
+
+    def _warn_about_unversioned_types(
+        self, routes: Sequence[BaseRoute], generator: SchemaGenerator, version: Version
+    ) -> None:
+        existing_routes = [route for route in routes if isinstance(route, APIRoute) and not _route_is_deleted(route)]
+        for unversioned_type in find_unversioned_types(existing_routes, generator):
+            if unversioned_type.type_ in self.reported_unversioned_types:
+                continue
+            self.reported_unversioned_types.append(unversioned_type.type_)
+            warnings.warn(
+                f"{unversioned_type.describe(str(version.value))} Cadwyn 10 will raise an error instead.",
+                FutureWarning,
+                stacklevel=1,
+            )
+
+    def _attach_routes_to_data_converters(
+        self, router: APIRouter, head_router: APIRouter, version: Version
+    ) -> set[Any]:
+        """Attach the converters by path to the routes, and return the schemas of the bodies of the endpoints"""
         # This method is way out of its league in terms of complexity. We gotta refactor it.
 
         path_to_route_methods_mapping, head_response_models, head_request_bodies = (
@@ -478,19 +666,9 @@ class _EndpointTransformer(Generic[_R, _WR]):
                         head_router, path_to_route_methods_mapping, version_change, by_path_converter
                     )
 
-            for by_schema_converters in version_change.alter_request_by_schema_instructions.values():
-                for by_schema_converter in by_schema_converters:
-                    if not by_schema_converter.check_usage:  # pragma: no cover
-                        continue
-                    missing_models = set(by_schema_converter.schemas) - head_request_bodies
-                    if missing_models:
-                        raise RouteRequestBySchemaConverterDoesNotApplyToAnythingError(
-                            f"Request by body schema converter "
-                            f'"{version_change.__name__}.{_callable_name(by_schema_converter.transformer)}" '
-                            f"failed to find routes with the following body schemas: "
-                            f"{[_schema_name(m) for m in missing_models]}. "
-                            f"This means that you are trying to apply this converter to non-existing endpoint(s). "
-                        )
+            # With the setting, we need the routers of all versions for this, so `transform` does it
+            if not self.engine_settings.migrate_bodies_of_dependencies_by_schema:
+                self._validate_request_by_schema_converters(version_change, head_request_bodies, [router])
             for by_schema_converters in version_change.alter_response_by_schema_instructions.values():
                 for by_schema_converter in by_schema_converters:
                     if not by_schema_converter.check_usage:  # pragma: no cover
@@ -507,6 +685,70 @@ class _EndpointTransformer(Generic[_R, _WR]):
                             "pass check_usage=False argument to "
                             f"{version_change.__name__}.{_callable_name(by_schema_converter.transformer)}"
                         )
+
+        return head_request_bodies
+
+    def _validate_converters_with_bodies_of_dependencies(
+        self, routers: Sequence[APIRouter], bodies_of_endpoints: Sequence[set[Any]]
+    ) -> None:
+        for index, (version, bodies) in enumerate(zip(self.versions, bodies_of_endpoints, strict=True)):
+            for version_change in version.changes:
+                # Only the version that the converters migrate from can have the dependency that declares the body
+                self._validate_request_by_schema_converters(version_change, bodies, routers[index : index + 2])
+
+    def _validate_request_by_schema_converters(
+        self,
+        version_change: type[VersionChange],
+        # The schemas of the bodies that endpoints declare
+        head_request_bodies: set[Any],
+        # The routers whose routes can declare the bodies in dependencies
+        routers: Sequence[APIRouter],
+    ) -> None:
+        for by_schema_converters in version_change.alter_request_by_schema_instructions.values():
+            for by_schema_converter in by_schema_converters:
+                if not by_schema_converter.check_usage:  # pragma: no cover
+                    continue
+                missing_models = set(by_schema_converter.schemas) - head_request_bodies
+                if not missing_models:
+                    continue
+                bodies_of_dependencies, bodies_of_app = self._get_body_schemas_of_dependencies(routers)
+                hint = ""
+                if self.engine_settings.migrate_bodies_of_dependencies_by_schema:
+                    missing_models -= bodies_of_dependencies
+                    if not missing_models:
+                        continue
+                elif missing_models & bodies_of_dependencies:
+                    names = [_schema_name(m) for m in missing_models & bodies_of_dependencies]
+                    hint = (
+                        f"Only dependencies declare {names} as the request body, and converters by schema don't run "
+                        "for them by default. Pass `migrate_bodies_of_dependencies_by_schema=True` to `Cadwyn` to "
+                        "run them, or migrate the requests by path."
+                    )
+                if not hint and missing_models & bodies_of_app:
+                    names = [_schema_name(m) for m in missing_models & bodies_of_app]
+                    hint = (
+                        f"Only `Cadwyn(dependencies=[...])` declares {names} as the request body. The clients of every "
+                        "version send the latest version of it, so there is nothing to convert. Remove the converter, "
+                        "or declare the body in the dependencies of a router instead."
+                    )
+                raise RouteRequestBySchemaConverterDoesNotApplyToAnythingError(
+                    f"Request by body schema converter "
+                    f'"{version_change.__name__}.{_callable_name(by_schema_converter.transformer)}" '
+                    f"failed to find routes with the following body schemas: "
+                    f"{[_schema_name(m) for m in missing_models]}. "
+                    f"This means that you are trying to apply this converter to non-existing endpoint(s). {hint}"
+                )
+
+    def _get_body_schemas_of_dependencies(self, routers: Sequence[APIRouter]) -> tuple[set[Any], set[Any]]:
+        return get_body_schemas_of_dependencies(
+            (
+                (route, cast("APIRoute", head_route))
+                for router in routers
+                for route, head_route in zip(router.routes, self.head_router.routes, strict=True)
+                if isinstance(route, APIRoute)
+            ),
+            self.app_dependencies,
+        )
 
     def _attach_routes_by_path_converter(
         self,
@@ -650,6 +892,11 @@ class _EndpointTransformer(Generic[_R, _WR]):
             assert_never(instruction)
         if missing_methods := instruction.endpoint_methods - changed_methods:
             raise error(missing_methods, action, problem_of_missing_methods)
+        changed_routes = deleted_routes if isinstance(instruction, EndpointExistedInstruction) else existing_routes
+        # FastAPI allows routes without methods if they have an operation_id. They respond to all methods.
+        if not instruction.endpoint_methods and not changed_routes:
+            problem = 'has no methods, so it matches no endpoint. Pass the methods of the endpoint, e.g. ["GET"].'
+            raise error([], action, problem)
 
     def _forget_restored_endpoint(self, route: APIRoute | APIWebSocketRoute, version_change_name: str) -> None:
         methods = _route_methods(route)
@@ -704,6 +951,7 @@ def _add_data_migrations_to_route(
     *,
     run_background_tasks_of_latest_version_dependencies: bool,
     dropped_background_tasks_warning: _DroppedBackgroundTasksWarning,
+    decode_json_fields_once: bool,
 ):
     if not (route.dependant.request_param_name and route.dependant.response_param_name):  # pragma: no cover
         raise CadwynError(
@@ -731,6 +979,7 @@ def _add_data_migrations_to_route(
         hidden_background_tasks_param_name=hidden_background_tasks_param_name,
         response_param_name=route.dependant.response_param_name,
         dropped_background_tasks_warning=dropped_background_tasks_warning,
+        decode_json_fields_once=decode_json_fields_once,
     )(route.endpoint)
     route.dependant.call = route.endpoint
 
@@ -765,7 +1014,7 @@ def _apply_endpoint_had_instruction(
                 else:
                     original_path_params = {p.alias for p in original_route.dependant.path_params}
                     # FastAPI also reads the names from the path without the convertors, such as `:path`
-                    new_path_params = get_path_param_names(compile_path(attr)[1])
+                    new_path_params = get_path_param_names(path_parts[1])
                     if api_version_location == "path":
                         new_path_params.discard(api_version_parameter_name)
                 if new_path_params != original_path_params:
@@ -785,6 +1034,8 @@ def _apply_endpoint_had_instruction(
                 # Callback routes are migrated in place; keep the caller's routes unchanged.
                 attr = [copy_route(callback) for callback in attr]
             setattr(original_route, attr_name, attr)
+            if attr_name == "response_model":
+                setattr(original_route, HAS_OWN_RESPONSE_MODEL_ATTR, True)
 
 
 def _get_routes(
@@ -870,10 +1121,14 @@ def _validate_no_http_error_migrations_of_union_members(
                     )
 
 
-def _schema_name(schema: object) -> str:
-    return schema.__name__ if isinstance(schema, type) else repr(schema)
-
-
 def _route_has_a_simple_body_schema(route: APIRoute) -> bool:
     # Remember this: if len(body_params) == 1, then route.body_schema == route.dependant.body_params[0]
     return len(route.dependant.body_params) == 1
+
+
+def _get_template_body_model(route: APIRoute) -> object:
+    """Return the head's model of the only body param of the route, or None if there isn't exactly one"""
+    if route.body_field is None or not _route_has_a_simple_body_schema(route):
+        return None
+    annotation = route.body_field.field_info.annotation
+    return getattr(annotation, "__cadwyn_original_model__", annotation)

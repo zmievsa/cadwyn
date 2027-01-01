@@ -54,6 +54,7 @@ def _versioned(
     hidden_background_tasks_param_name: Union[str, None],
     response_param_name: str,
     dropped_background_tasks_warning: "_DroppedBackgroundTasksWarning",
+    decode_json_fields_once: bool,
 ) -> "Callable[[Endpoint[_P, _R]], Callable[..., Coroutine[Any, Any, _R]]]":
     request_target = _get_request_body_target(head_body_field, head_route)
     response_target = _get_schema_migration_target(head_route.response_model)
@@ -100,6 +101,7 @@ def _versioned(
                     embed_body_fields=route._embed_body_fields,
                     background_tasks=background_tasks_of_latest_version,
                     request_target=request_target,
+                    decode_json_fields_once=decode_json_fields_once,
                 )
 
                 response = await _convert_endpoint_response_to_version(

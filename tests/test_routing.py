@@ -1,6 +1,6 @@
 import asyncio
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -15,6 +15,7 @@ from cadwyn.exceptions import CadwynError
 from cadwyn.route_generation import VersionedAPIRouter
 from cadwyn_core.structure.versions import HeadVersion, Version, VersionBundle
 from tests._resources.app_for_testing_routing import mixed_hosts_app
+from tests.conftest import in_both_behaviors
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -251,8 +252,9 @@ def test__default_version__unversioned_route__should_take_priority_over_versione
 
 
 @pytest.mark.parametrize("default_version_kind", ["constant", "callable"])
+@in_both_behaviors
 def test__header_routing__explicit_version_in_context_of_request_with_default_version__should_use_versioned_routes(
-    default_version_kind: str,
+    default_version_kind: str, behavior_settings: dict[str, Any]
 ):
     async def get_default_version(request: Request) -> str:
         return "2022-11-16"
@@ -260,6 +262,7 @@ def test__header_routing__explicit_version_in_context_of_request_with_default_ve
     app = Cadwyn(
         versions=VersionBundle(Version("2023-04-14"), Version("2022-11-16")),
         api_version_default_value="2022-11-16" if default_version_kind == "constant" else get_default_version,
+        **behavior_settings,
     )
     versioned_router = VersionedAPIRouter()
     unversioned_router = APIRouter()

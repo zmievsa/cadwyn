@@ -54,6 +54,9 @@ from cadwyn_core.structure.data import RequestInfo
 from cadwyn_core.structure.versions._core_schema import _KEYS_OF_SCHEMAS
 from tests.conftest import CreateVersionedClients, version_change
 
+# These models have fields that only the settings of Cadwyn 9.3 pass on
+pytestmark = pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields:UserWarning")
+
 MASK = PlainSerializer(lambda _: "***")
 Masked = Annotated[str, MASK]
 

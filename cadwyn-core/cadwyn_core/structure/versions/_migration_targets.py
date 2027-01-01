@@ -1,6 +1,7 @@
 from collections.abc import (
-    Callable,  # noqa: TC003 # Needed by runtime annotation introspection.
-    Iterable,  # noqa: TC003 # Needed by runtime annotation introspection.
+    Callable,  # Needed by runtime annotation introspection.
+    Iterable,  # Needed by runtime annotation introspection.
+    Mapping,  # Needed by runtime annotation introspection.
 )
 from typing import (
     TYPE_CHECKING,
@@ -8,6 +9,7 @@ from typing import (
     Any,
     NamedTuple,
     NoReturn,
+    Self,
     Union,
     get_args,
     get_origin,
@@ -56,6 +58,14 @@ class _SchemaMigrationTarget(NamedTuple):
     keys: tuple[object, ...] = ()
     # The latest versions of the models that are members of the annotation if it's a union, e.g. `Optional[A]`
     union_members: tuple[type[BaseModel], ...] = ()
+
+    def can_have_migrations(self, _version_change: object, instructions: Mapping[Any, Any]) -> bool:
+        """Whether any of the schema instructions of the version change is for the body, or for a member of its union"""
+        return any(key in instructions for key in (*self.keys, *self.union_members))
+
+    def of_change(self, _version_change: object, _request_info: object) -> Self:
+        """Return itself: all versions of the endpoint declare the same body"""
+        return self
 
 
 def _get_schema_migration_target(annotation: object) -> _SchemaMigrationTarget:

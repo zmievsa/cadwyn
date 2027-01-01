@@ -1,6 +1,8 @@
+import ast
 import collections.abc
 import copy
 import decimal
+import re
 import sys
 import types
 import typing
@@ -22,7 +24,7 @@ from pydantic._internal._config import ConfigWrapper
 from pydantic._internal._fields import rebuild_model_fields
 from pydantic._internal._generics import get_model_typevars_map
 from pydantic._internal._model_construction import unpack_lenient_weakvaluedict
-from pydantic._internal._namespace_utils import NsResolver
+from pydantic._internal._namespace_utils import NamespacesTuple, NsResolver
 from pydantic._internal._typing_extra import try_eval_type as pydantic_try_eval_type
 from pydantic.fields import FieldInfo
 from typing_extensions import (
@@ -151,11 +153,15 @@ def _get_model_annotations(
             return _get_annotation_with_metadata(field_info)
         return value  # pragma: no cover
 
-    # Pydantic has already resolved the annotations of the fields so we prefer them over unresolved annotations
-    annotations = {
-        name: _rebuild_annotated(name, value) if _is_unresolved_annotation(value) else value
-        for name, value in _get_annotations_without_evaluating(model).items()
-    }
+    def _resolve(name: str, value: Any):
+        # Pydantic has already resolved the annotations of the fields so we prefer them over unresolved annotations
+        if _is_unresolved_annotation(value):
+            return _rebuild_annotated(name, value)
+        if name in fields and _contains_forward_refs(value):
+            return _resolve_quoted_names(value, fields[name], model)
+        return value
+
+    annotations = {name: _resolve(name, value) for name, value in _get_annotations_without_evaluating(model).items()}
     # The inherited fields that the copy redefines (see _ReferenceCycles.get_redefined_fields)
     return annotations | dict(redefined_fields)
 
@@ -163,11 +169,130 @@ def _get_model_annotations(
 def _is_unresolved_annotation(annotation: Any) -> bool:
     """Whether the annotation is a string or a forward ref that annotationlib created for undefined names.
 
-    Forward refs that the user wrote (e.g. `ForwardRef("Model")` in create_model) stay as they are, as on main.
+    We resolve the forward refs that the user wrote, e.g. `list["Model"]`, in _resolve_quoted_names.
     """
     if isinstance(annotation, str):
         return True
     return isinstance(annotation, ForwardRef) and getattr(annotation, "__owner__", None) is not None
+
+
+def _get_ns_resolver(model: type[BaseModel]) -> NsResolver:
+    return NsResolver(parent_namespace=unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {})
+
+
+def _get_namespaces(model: type[BaseModel]) -> NamespacesTuple:
+    """Return the globals and locals where pydantic looks up the names in the annotations of the model.
+
+    The name of the model itself comes first, then the body of its class, and the function around it comes last.
+    """
+    ns_resolver = _get_ns_resolver(model)
+    with ns_resolver.push(model):
+        return ns_resolver.types_namespace
+
+
+def _resolve_quoted_names(annotation: Any, field: FieldInfo, model: type[BaseModel]) -> Any:
+    """Replace the names quoted inside the annotation of the field, e.g. in `list["Item"]`, with what they refer to.
+
+    Pydantic would resolve them in the module of the model, so its copy would silently use the head models.
+
+    The quoted names that refer to the model itself stay quoted, because pydantic resolves the name of a class to the
+    class that it is building, i.e. to the copy. So such models, e.g. `children: list["Node"]` in `Node`, do not
+    become reference cycles, which Cadwyn cannot always copy (see _CycleCopier). It also applies to the type args
+    of generics, e.g. `Optional["Page[Node]"]` in `Node`, which otherwise keep the head models.
+    """
+    globalns, localns = _get_namespaces(model)
+    model_name_pattern = re.compile(rf"\b{re.escape(model.__name__)}\b")
+    are_all_resolved = True
+
+    def evaluate(value: Any) -> Any:
+        return _evaluate_user_annotations(lambda: pydantic_try_eval_type(value, globalns, localns)[0])
+
+    def quote_model(value: Any) -> Any:
+        return ForwardRef(model.__name__) if value is model else value
+
+    def resolve(value: Any) -> Any:
+        nonlocal are_all_resolved
+        if not isinstance(value, str | ForwardRef):
+            return value
+        resolved_value = evaluate(value)
+        if resolved_value is _UNRESOLVED or _contains_forward_refs(resolved_value):
+            are_all_resolved = False
+            return value
+        if resolved_value is model:
+            # Not e.g. `Node[T]`, so that renaming the model only has to replace its name
+            return value if value == model.__name__ else ForwardRef(model.__name__)
+        source = value if isinstance(value, str) else value.__forward_arg__
+        resolved_value = _replace_in_evaluated_positions(resolved_value, quote_model)
+        # Pydantic only finds the copy by the name of the model, not by e.g. `NodePage = Page[Node]`
+        if not model_name_pattern.search(source) or not _contains_model(resolved_value, model):
+            return resolved_value
+        # Only the generics with the model in their args stay quoted: pydantic would resolve the other names in the
+        # string, e.g. `Item` in `Union[Item, Page[Node]]`, to the head models
+        quoted_generics = [
+            (generic, ForwardRef(subscript))
+            for subscript in _get_subscripts(source, model_name_pattern)
+            # Not e.g. the whole `Union[Item, Page[Node]]`, which typing caches before Python 3.14
+            if lenient_issubclass(generic := evaluate(subscript), BaseModel)
+        ]
+
+        def quote_generic(value: Any) -> Any:
+            return next((quoted for generic, quoted in quoted_generics if generic is value), value)
+
+        # A generic from an alias, e.g. `NodePage` in `Union[Item, NodePage, Node]`, isn't in the string, so it stays
+        return _replace_in_evaluated_positions(resolved_value, quote_generic)
+
+    resolved_annotation = _replace_in_evaluated_positions(annotation, resolve)
+    if are_all_resolved:
+        return resolved_annotation
+    # E.g. the user rebuilt the model with `_types_namespace`, so only pydantic knew what the names refer to
+    resolved_annotation = _get_annotation_with_metadata(field)
+    if _contains_forward_refs(resolved_annotation):
+        # The names are not defined yet
+        return annotation
+    return _replace_in_evaluated_positions(resolved_annotation, quote_model)
+
+
+def _get_subscripts(annotation: str, name_pattern: re.Pattern[str]) -> list[str]:
+    """Return the subscripts that have the name, e.g. `Union[Item, Page[Node]]` and `Page[Node]` for the former.
+
+    Strings inside the annotation can be quoted annotations too, e.g. in `Union[Item, 'Page[Node]']`.
+    """
+    if not name_pattern.search(annotation):
+        return []
+    subscripts: list[str] = []
+    try:
+        # Within a tuple, because `*tuple[Item, ...]` is an annotation but not an expression
+        tree = ast.parse(f"({annotation}\n,)", mode="eval")
+    except (SyntaxError, ValueError):
+        # E.g. the text of a `Literal`
+        return []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and name_pattern.search(subscript := ast.unparse(node)):
+            subscripts.append(subscript)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            subscripts.extend(_get_subscripts(node.value, name_pattern))
+    return subscripts
+
+
+def _contains_model(annotation: Any, model: type[BaseModel]) -> bool:
+    """Whether the annotation refers to the model, including in the type args of generic models"""
+    if annotation is model:
+        return True
+    if lenient_issubclass(annotation, BaseModel):
+        generic_metadata = annotation.__pydantic_generic_metadata__
+        args = (generic_metadata["origin"], *generic_metadata["args"])
+    else:
+        # E.g. the list of args in Callable[[Item], None]
+        args = annotation if isinstance(annotation, list) else get_args(annotation)
+    return any(_contains_model(arg, model) for arg in args)
+
+
+def _rename_quoted_name(annotation: Any, name: str, new_name: str) -> Any:
+    """Rename the quoted name of the model itself, which _resolve_quoted_names keeps, in the annotation"""
+    return _replace_in_evaluated_positions(
+        annotation,
+        lambda value: ForwardRef(new_name) if value == name or value == ForwardRef(name) else value,
+    )
 
 
 def _get_model_field_names(
@@ -188,7 +313,7 @@ def _get_rebuilt_model_fields(model: type[BaseModel]) -> Union[dict[str, FieldIn
     """
     if model.__pydantic_fields_complete__:
         return model.model_fields
-    ns_resolver = NsResolver(parent_namespace=unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {})
+    ns_resolver = _get_ns_resolver(model)
     typevars_map = get_model_typevars_map(model)
     config_wrapper = ConfigWrapper(model.model_config, check=False)
     # Pydantic evaluates the annotations of the fields in there
@@ -225,6 +350,13 @@ def _is_type_position_in_generic(origin: Any, index: int) -> bool:
     return getattr(origin, "__module__", None) in _TYPE_POSITION_GENERIC_MODULES
 
 
+def _is_evaluated_position_in_generic(origin: Any, index: int) -> bool:
+    """Whether typing evaluates the arg of the generic at the index if it is a string or a forward ref"""
+    from typing_inspection.typing_objects import is_annotated, is_literal
+
+    return not is_literal(origin) and (index == 0 or not is_annotated(origin))
+
+
 def _rebuild_generic_alias(annotation: Any, new_args: tuple[Any, ...]) -> Any:
     """Rebuild a generic alias such as list[Item] or Optional[Item] with new args"""
     origin = get_origin(annotation)
@@ -257,18 +389,29 @@ def _replace_forward_refs(annotation: Any, models_by_name: dict[str, type[BaseMo
 
 def _replace_in_type_positions(annotation: Any, replace: Callable[[Any], Any]) -> Any:
     """Replace the values in the type positions of the annotation, keeping the annotation if nothing changes"""
+    return _replace_in_positions(annotation, replace, _is_type_position_in_generic)
+
+
+def _replace_in_evaluated_positions(annotation: Any, replace: Callable[[Any], Any]) -> Any:
+    """Like _replace_in_type_positions but wherever typing evaluates strings and forward refs, in any generic"""
+    return _replace_in_positions(annotation, replace, _is_evaluated_position_in_generic)
+
+
+def _replace_in_positions(
+    annotation: Any, replace: Callable[[Any], Any], is_replaced_position: Callable[[Any, int], bool]
+) -> Any:
     replaced = replace(annotation)
     if replaced is not annotation:
         return replaced
     if isinstance(annotation, list):
         # E.g. the args of Callable[[Item], None]
-        return [_replace_in_type_positions(arg, replace) for arg in annotation]
+        return [_replace_in_positions(arg, replace, is_replaced_position) for arg in annotation]
     if not isinstance(annotation, (*GenericAliasUnionArgs, UnionType)):
         return annotation
     origin = get_origin(annotation)
     args = get_args(annotation)
     new_args = tuple(
-        _replace_in_type_positions(arg, replace) if _is_type_position_in_generic(origin, index) else arg
+        _replace_in_positions(arg, replace, is_replaced_position) if is_replaced_position(origin, index) else arg
         for index, arg in enumerate(args)
     )
     if all(new_arg is arg for new_arg, arg in zip(new_args, args, strict=True)):
@@ -404,8 +547,7 @@ def _eval_forward_refs(annotation: Any, model: type[BaseModel]) -> Any:
     """Resolve the forward refs in the annotation of a model the way pydantic does, keeping the unresolvable ones"""
     if not _contains_forward_refs(annotation):
         return annotation
-    globalns = getattr(sys.modules.get(model.__module__), "__dict__", None)
-    localns = {model.__name__: model} | (unpack_lenient_weakvaluedict(model.__pydantic_parent_namespace__) or {})
+    globalns, localns = _get_namespaces(model)
     evaluated_annotation = _evaluate_user_annotations(lambda: pydantic_try_eval_type(annotation, globalns, localns)[0])
     # The forward refs that are left make discovery keep the head args, like main
     return annotation if evaluated_annotation is _UNRESOLVED else evaluated_annotation
@@ -416,17 +558,14 @@ def _contains_forward_refs(annotation: Any) -> bool:
 
     So the strings in the args of Literal and in the metadata of Annotated do not count.
     """
-    from typing_inspection.typing_objects import is_annotated, is_literal
-
     if isinstance(annotation, str | ForwardRef):
         return True
     origin = get_origin(annotation)
-    if is_literal(origin):
-        return False
-    args = get_args(annotation)
-    if is_annotated(origin):
-        args = args[:1]
-    return any(_contains_forward_refs(arg) for arg in args)
+    return any(
+        _contains_forward_refs(arg)
+        for index, arg in enumerate(get_args(annotation))
+        if _is_evaluated_position_in_generic(origin, index)
+    )
 
 
 def _try_eval_type_for_discovery(value: Any, globals: dict[str, Any]) -> Any:

@@ -34,6 +34,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
+from fastapi_pagination import add_pagination
 from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 from starlette.endpoints import HTTPEndpoint
@@ -58,7 +59,7 @@ from tests._resources.versioned_app.app import (
     client_without_headers_and_with_custom_api_version_var,
     versioned_router,
 )
-from tests.conftest import version_change, versions
+from tests.conftest import in_both_behaviors, version_change, versions
 
 
 def _two_versions() -> VersionBundle:
@@ -1327,8 +1328,11 @@ def _get_openapi_text(client: TestClient, version: str, path: str = "") -> str:
     return response.text
 
 
+@in_both_behaviors
 @pytest.mark.parametrize("customizer", [None, lambda schema, _: schema])
-def test__get_openapi__repeated_requests__should_only_generate_each_document_once(customizer: Any):
+def test__get_openapi__repeated_requests__should_only_generate_each_document_once(
+    customizer: Any, behavior_settings: dict[str, Any]
+):
     generated_schemas: list[dict[str, Any]] = []
 
     class Item(BaseModel):
@@ -1339,7 +1343,7 @@ def test__get_openapi__repeated_requests__should_only_generate_each_document_onc
 
     router = VersionedAPIRouter()
     webhooks = VersionedAPIRouter()
-    app = Cadwyn(versions=_two_versions(), webhooks=webhooks, openapi_customizer=customizer)
+    app = Cadwyn(versions=_two_versions(), webhooks=webhooks, openapi_customizer=customizer, **behavior_settings)
 
     @router.post("/items")
     @app.post("/unversioned_items")
@@ -1660,9 +1664,10 @@ def test__current_dependency_solver__cadwyn_app_called_from_endpoint_of_another_
     assert solvers == [("fastapi", "fastapi"), ("cadwyn", "cadwyn")]
 
 
+@in_both_behaviors
 @pytest.mark.parametrize("passes_its_scope", [False, True])
 def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_app__should_be_fastapi(
-    passes_its_scope: bool,
+    passes_its_scope: bool, behavior_settings: dict[str, Any]
 ):
     fastapi_app = FastAPI()
 
@@ -1680,7 +1685,8 @@ def test__current_dependency_solver__fastapi_app_called_from_endpoint_of_cadwyn_
         async with httpx.AsyncClient(transport=httpx.ASGITransport(call_fastapi_app), base_url="http://test") as client:
             return (await client.get("/test")).json()
 
-    assert _client_of(router).get("/test", headers=BASIC_HEADERS).json() == "fastapi"
+    client = _client_of(router, **behavior_settings)
+    assert client.get("/test", headers=BASIC_HEADERS).json() == "fastapi"
 
 
 def _add_background_task(
@@ -1725,11 +1731,11 @@ def background_task_calls() -> Iterator[list[str]]:
 def _client_of(
     router: VersionedAPIRouter,
     *version_changes: type[VersionChange],
-    run_background_tasks_of_latest_version_dependencies: bool = False,
+    **behavior_settings: Any,
 ) -> TestClient:
     app = Cadwyn(
         versions=VersionBundle(Version("2022-02-02", *version_changes), Version(DEFAULT_API_VERSION)),
-        run_background_tasks_of_latest_version_dependencies=run_background_tasks_of_latest_version_dependencies,
+        **behavior_settings,
     )
     app.generate_and_include_versioned_routers(router)
     return TestClient(app, headers=BASIC_HEADERS)
@@ -2365,16 +2371,6 @@ def test__webhooks():
         )
 
 
-@pytest.mark.parametrize("version", ["2022-02-02", "2021-01-01", "unversioned"])
-def test__openapi__with_external_docs__should_have_them_in_every_document(version: str):
-    external_docs = {"description": "Guides", "url": "https://example.com/guides"}
-    app = Cadwyn(versions=_two_versions(), openapi_external_docs=external_docs)
-    app.get("/unversioned")(lambda: None)
-
-    with TestClient(app) as client:
-        assert client.get(f"/openapi.json?version={version}").json()["externalDocs"] == external_docs
-
-
 @pytest.mark.parametrize("dashboard", ["/docs", "/redoc"])
 def test__docs_dashboards__string_versions__should_be_listed_in_order_of_version_bundle(dashboard: str):
     app = Cadwyn(versions=VersionBundle(Version("v10"), Version("v9"), Version("v1")), api_version_format="string")
@@ -2524,6 +2520,74 @@ def test__on_startup_and_on_shutdown__should_run_exactly_once_per_startup():
     assert shutdowns == 1
 
 
+class _LifespanObject:
+    @asynccontextmanager
+    async def __call__(self, app: FastAPI):
+        raise NotImplementedError
+        yield
+
+
+@asynccontextmanager
+async def _open_database(app: FastAPI):
+    yield
+
+
+def _connect(): ...
+
+
+def _disconnect(): ...
+
+
+def _create_router_with_nested_hooks() -> APIRouter:
+    router = VersionedAPIRouter(on_startup=[_connect])
+    router.include_router(APIRouter(lifespan=_open_database))
+    router.include_router(APIRouter(on_shutdown=[_disconnect]))
+    return router
+
+
+@pytest.mark.parametrize(
+    ("create_router", "expected_hooks"),
+    [
+        pytest.param(lambda: APIRouter(lifespan=_open_database), "`_open_database` (lifespan)", id="lifespan"),
+        pytest.param(lambda: APIRouter(lifespan=_LifespanObject()), "`_LifespanObject` (lifespan)", id="object"),
+        pytest.param(
+            lambda: VersionedAPIRouter(on_startup=[_connect], on_shutdown=[_disconnect]),
+            "`_connect` (on_startup), `_disconnect` (on_shutdown)",
+            id="handlers",
+        ),
+        pytest.param(
+            _create_router_with_nested_hooks,
+            "`_connect` (on_startup), `_disconnect` (on_shutdown), `_open_database` (lifespan)",
+            id="nested",
+        ),
+        pytest.param(
+            lambda: add_pagination(APIRouter(lifespan=_open_database)), "`_open_database` (lifespan)", id="pagination"
+        ),
+    ],
+)
+def test__startup_and_shutdown_hooks__of_versioned_router__should_warn_that_cadwyn_10_runs_them(
+    create_router: Callable[[], APIRouter], expected_hooks: str
+):
+    app = Cadwyn(versions=_multi_version_bundle())
+    app.generate_and_include_versioned_routers(create_router(), APIRouter())
+    with (
+        pytest.warns(FutureWarning, match=re.escape(f"hooks of versioned routers: {expected_hooks}. Cadwyn 10 will")),
+        TestClient(app),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("create_router", [APIRouter, lambda: add_pagination(APIRouter())], ids=["empty", "pagination"])
+def test__startup_and_shutdown_hooks__with_versioned_router_without_own_ones__should_not_warn(
+    create_router: Callable[[], APIRouter],
+):
+    app = Cadwyn(versions=_multi_version_bundle(), lifespan=_open_database)
+    app.include_router(APIRouter(lifespan=_open_database))
+    app.generate_and_include_versioned_routers(create_router())
+    with TestClient(app) as client:
+        assert client.get("/docs").status_code == 200
+
+
 def test__api_version_default_value_with_path_location__should_raise_error():
     with pytest.raises(
         CadwynStructureError,
@@ -2600,71 +2664,6 @@ def test__cadwyn_router__deleted__should_be_missing():
     assert not hasattr(app, "router")
 
 
-def test__cadwyn_initialization__first_request_fails_and_next_one_succeeds__should_have_routes_only_once():
-    class PathChange(VersionChange):
-        description = "The endpoint had another path"
-        instructions_to_migrate_to_previous_version = (endpoint("/new", ["GET"]).had(path="/old"),)
-
-    failures = [RuntimeError("Not ready yet")]
-
-    def generate_unique_id(route: APIRoute) -> str:
-        # The routes of the newer version are added before the ones of the older version
-        if route.path == "/old" and failures:
-            raise failures.pop()
-        return route.name
-
-    app = Cadwyn(
-        versions=VersionBundle(Version("2022-02-02", PathChange), Version("2021-01-01")),
-        generate_unique_id_function=generate_unique_id,
-    )
-    router = VersionedAPIRouter()
-    router.get("/new")(lambda: "response")
-    app.generate_and_include_versioned_routers(router)
-
-    client = TestClient(app)
-    with pytest.raises(RuntimeError, match="Not ready yet"):
-        client.get("/old", headers={"x-api-version": "2021-01-01"})
-    assert client.get("/old", headers={"x-api-version": "2021-01-01"}).json() == "response"
-
-    paths = [cast("APIRoute", route).path for route in app.routes]
-    unversioned_paths = ["/docs/oauth2-redirect", "/openapi.json", "/docs", "/redoc"]
-    assert paths == [*unversioned_paths, "/openapi.json", "/new", "/openapi.json", "/old"]
-    assert [cast("APIRoute", route).path for route in app.router.versioned_routers["2022-02-02"].routes] == [
-        "/openapi.json",
-        "/new",
-    ]
-
-
-def test__cadwyn_initialization__first_requests_in_several_threads__should_have_routes_only_once():
-    threads_count = 4
-    are_threads_ready = threading.Barrier(threads_count)
-
-    def generate_unique_id(route: APIRoute) -> str:
-        time.sleep(0.01)  # Lets the other threads run while the app adds its routes
-        return route.name
-
-    app = Cadwyn(
-        versions=VersionBundle(Version("2022-02-02"), Version("2021-01-01")),
-        generate_unique_id_function=generate_unique_id,
-    )
-    router = VersionedAPIRouter()
-    router.get("/first")(lambda: "first")
-    router.get("/second")(lambda: "second")
-    app.generate_and_include_versioned_routers(router)
-
-    def send_request(_: int) -> Any:
-        client = TestClient(app)
-        are_threads_ready.wait(timeout=10)
-        return client.get("/second", headers={"x-api-version": "2021-01-01"}).json()
-
-    with ThreadPoolExecutor(threads_count) as executor:
-        assert list(executor.map(send_request, range(threads_count))) == ["second"] * threads_count
-
-    for router_of_version in app.router.versioned_routers.values():
-        paths = [cast("APIRoute", route).path for route in router_of_version.routes]
-        assert paths == ["/openapi.json", "/first", "/second"]
-
-
 _SMALL_FORM_PARTS: Any = {"max_part_size": 10}
 _BIG_FORM_PARTS: Any = {"max_part_size": 1000}
 
@@ -2692,6 +2691,7 @@ async def _form_endpoint(field: Annotated[str, Form()]):
         (None, _SMALL_FORM_PARTS, {"max_fields": 5}, {"max_files": 2}, {"max_fields": 6}, 400),
     ],
 )
+@in_both_behaviors
 def test__form_limits__of_app_and_routers__should_limit_forms_of_every_version_like_in_fastapi(
     app_limits: Any,
     outer_router_limits: Any,
@@ -2699,6 +2699,7 @@ def test__form_limits__of_app_and_routers__should_limit_forms_of_every_version_l
     router_limits: Any,
     route_limits: Any,
     expected_status_code: int,
+    behavior_settings: dict[str, Any],
 ):
     router = VersionedAPIRouter(form_limits=router_limits)
     router.post("/form", form_limits=route_limits)(_form_endpoint)
@@ -2707,7 +2708,7 @@ def test__form_limits__of_app_and_routers__should_limit_forms_of_every_version_l
 
     fastapi_app = FastAPI(form_limits=app_limits)
     fastapi_app.include_router(outer_router)
-    app = Cadwyn(versions=_two_versions(), form_limits=app_limits)
+    app = Cadwyn(versions=_two_versions(), form_limits=app_limits, **behavior_settings)
     app.generate_and_include_versioned_routers(outer_router)
 
     with TestClient(fastapi_app) as fastapi_client, TestClient(app) as client:
@@ -2764,6 +2765,89 @@ def test__form_limits__of_app_and_unversioned_routers__should_limit_forms_like_i
     assert [r.json() for r in responses[1]] == [r.json() for r in responses[0]]
 
 
+@pytest.mark.parametrize("version", ["2022-02-02", "2021-01-01", "unversioned"])
+def test__openapi__with_external_docs__should_have_them_in_every_document(version: str):
+    external_docs = {"description": "Guides", "url": "https://example.com/guides"}
+    app = Cadwyn(versions=_two_versions(), openapi_external_docs=external_docs)
+    app.post("/form")(_form_endpoint)
+
+    with TestClient(app) as client:
+        assert client.get(f"/openapi.json?version={version}").json()["externalDocs"] == external_docs
+
+
+@in_both_behaviors
+def test__cadwyn_initialization__first_request_fails_and_next_one_succeeds__should_have_routes_only_once(
+    behavior_settings: dict[str, Any],
+):
+    class PathChange(VersionChange):
+        description = "The endpoint had another path"
+        instructions_to_migrate_to_previous_version = (endpoint("/new", ["GET"]).had(path="/old"),)
+
+    failures = [RuntimeError("Not ready yet")]
+
+    def generate_unique_id(route: APIRoute) -> str:
+        # The routes of the newer version are added before the ones of the older version
+        if route.path == "/old" and failures:
+            raise failures.pop()
+        return route.name
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2022-02-02", PathChange), Version("2021-01-01")),
+        generate_unique_id_function=generate_unique_id,
+        **behavior_settings,
+    )
+    router = VersionedAPIRouter()
+    router.get("/new")(lambda: "response")
+    app.generate_and_include_versioned_routers(router)
+
+    client = TestClient(app)
+    with pytest.raises(RuntimeError, match="Not ready yet"):
+        client.get("/old", headers={"x-api-version": "2021-01-01"})
+    assert client.get("/old", headers={"x-api-version": "2021-01-01"}).json() == "response"
+
+    paths = [cast("APIRoute", route).path for route in app.routes]
+    unversioned_paths = ["/docs/oauth2-redirect", "/openapi.json", "/docs", "/redoc"]
+    assert paths == [*unversioned_paths, "/openapi.json", "/new", "/openapi.json", "/old"]
+    assert [cast("APIRoute", route).path for route in app.router.versioned_routers["2022-02-02"].routes] == [
+        "/openapi.json",
+        "/new",
+    ]
+
+
+@in_both_behaviors
+def test__cadwyn_initialization__first_requests_in_several_threads__should_have_routes_only_once(
+    behavior_settings: dict[str, Any],
+):
+    threads_count = 4
+    are_threads_ready = threading.Barrier(threads_count)
+
+    def generate_unique_id(route: APIRoute) -> str:
+        time.sleep(0.01)  # Lets the other threads run while the app adds its routes
+        return route.name
+
+    app = Cadwyn(
+        versions=VersionBundle(Version("2022-02-02"), Version("2021-01-01")),
+        generate_unique_id_function=generate_unique_id,
+        **behavior_settings,
+    )
+    router = VersionedAPIRouter()
+    router.get("/first")(lambda: "first")
+    router.get("/second")(lambda: "second")
+    app.generate_and_include_versioned_routers(router)
+
+    def send_request(_: int) -> Any:
+        client = TestClient(app)
+        are_threads_ready.wait(timeout=10)
+        return client.get("/second", headers={"x-api-version": "2021-01-01"}).json()
+
+    with ThreadPoolExecutor(threads_count) as executor:
+        assert list(executor.map(send_request, range(threads_count))) == ["second"] * threads_count
+
+    for router_of_version in app.router.versioned_routers.values():
+        paths = [cast("APIRoute", route).path for route in router_of_version.routes]
+        assert paths == ["/openapi.json", "/first", "/second"]
+
+
 async def _plain_endpoint(request: Request) -> StarletteResponse:
     return PlainTextResponse(str(len(await request.body())))
 
@@ -2806,8 +2890,14 @@ _BIG_LIMITS: Any = {"max_body_size": 3000, "form_limits": _BIG_FORM_PARTS}
         ({}, _BIG_LIMITS, {}, _SMALL_LIMITS, True),
     ],
 )
+@in_both_behaviors
 def test__limits__of_routers_with_plain_routes_and_mounts__should_limit_their_requests_like_in_fastapi(
-    app_limits: Any, outer_router_limits: Any, include_limits: Any, router_limits: Any, is_limited: bool
+    app_limits: Any,
+    outer_router_limits: Any,
+    include_limits: Any,
+    router_limits: Any,
+    is_limited: bool,
+    behavior_settings: dict[str, Any],
 ):
     outer_router = VersionedAPIRouter(**outer_router_limits)
     outer_router.include_router(
@@ -2815,10 +2905,10 @@ def test__limits__of_routers_with_plain_routes_and_mounts__should_limit_their_re
     )
     fastapi_app = FastAPI(**app_limits)
     fastapi_app.include_router(outer_router)
-    app = Cadwyn(versions=_two_versions(), **app_limits)
+    app = Cadwyn(versions=_two_versions(), **app_limits, **behavior_settings)
     app.generate_and_include_versioned_routers(outer_router)
     app_with_generated_router = FastAPI(**app_limits)
-    generated_routers = generate_versioned_routers(outer_router, _two_versions()).endpoints
+    generated_routers = generate_versioned_routers(outer_router, _two_versions(), **behavior_settings).endpoints
     app_with_generated_router.include_router(generated_routers["2021-01-01"])
 
     def send_requests(app_: FastAPI, api_version: str) -> list[tuple[int, str]]:

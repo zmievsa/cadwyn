@@ -98,6 +98,22 @@ Pydantic resolves the return types of computed fields on its own, so Cadwyn cann
 
 If older versions need the older shape of such data, expose it as a regular field instead of a computed field, e.g. `best: Item` filled in by a validator or by the endpoint. Cadwyn versions regular fields and migrates their data like any other.
 
+### Types that aren't versioned
+
+Cadwyn doesn't copy a `TypedDict`, a `NamedTuple`, a dataclass, or a `NewType`, so the models and enums in it stay the HEAD ones in every version:
+
+```python
+class Basket(TypedDict):
+    items: list[Item]
+```
+
+If a route uses `Basket`, and a version changes `Item`, this version still validates and documents the latest `Item` there. Cadwyn raises a `FutureWarning` about it at startup, and Cadwyn 10 will refuse to start. There are two ways out:
+
+* Make `Basket` a Pydantic model.
+* Make it generic, and pass the model as a type arg, e.g. `class Basket(TypedDict, Generic[ItemT])` with `items: list[ItemT]`, used as `Basket[Item]`. Cadwyn versions the type args.
+
+Use the model itself instead of a `NewType` of it, and a tuple, such as `tuple[Item, int]`, or a Pydantic model instead of a `NamedTuple`.
+
 ### Defaults
 
 Every version gets its own copies of the lists, tuples, and dicts in the defaults of fields and of the params of endpoints and dependencies. Plain lists, tuples, and dicts get rebuilt, so where they hold a model class, an enum class, or a function, e.g. `default=[Item]`, the copy holds the version's own `Item`. Any other subclass of `list`, `tuple`, or `dict` (e.g. a `NamedTuple`, an `OrderedDict`, a `defaultdict`, or your own class), and any list, tuple, or dict that contains itself, gets its own `copy.deepcopy()` in every version, with its type and attributes, as Pydantic copies mutable defaults. Cadwyn can't rebuild such a container with the version's copies, so it raises a `SchemaGenerationError` if the container holds a model class (every version has its own copies of all models), an enum class with instructions, a function or another callable (except the ones from FastAPI, Pydantic, and Starlette, and the ones without an inspectable signature), or a type that contains one of them (e.g. `list[Item]` or `Annotated[int, Item]`), or if `deepcopy` fails. The same applies to the other attributes of fields, such as `examples` and `json_schema_extra`, and to the metadata of `Annotated`. Cadwyn doesn't look into any other objects in defaults, so they keep the HEAD classes (see [Known limitations](../theory/design_decisions.md#known-limitations)).
@@ -108,12 +124,14 @@ A default factory whose defaults contain a container leading back to that factor
 
 Models can refer to themselves, directly or through other models, e.g. `children: "list[Category]"` or `Author.books: list[Book]` with `Book.author: Author`. When such models need versioning, Cadwyn copies all of them together, and their copies refer to each other. So if `Category` had a `title` field instead of `name` in an older version, that version uses `title` at every depth of the tree.
 
+Quoting only the names inside an annotation, e.g. `books: list["Book"]`, works the same as quoting all of it, except for a model that quotes its own name, e.g. `children: list["Category"]` in `Category`. Its copy keeps the quoted name, which Pydantic resolves to the copy itself. So the restrictions below don't apply to a model that refers only to itself this way. If a version renames such a model, the new name must be a valid Python name.
+
 [Parametrized generic models](#generic-models) such as `Page[Category]` use these copies as their type args when the models with instructions or the routes of the version refer to such models. Otherwise, e.g. when such models only need versioning because they refer to a model with instructions and only `migrate_response_body` uses them directly, the type args of generics keep the HEAD models, as they always did. If a model with instructions refers to such models only through the type args of a generic, while a route uses them directly, Cadwyn raises a `SchemaGenerationError` instead of using both the HEAD and the older versions of them in one version.
 
 Cadwyn raises a `SchemaGenerationError` when it generates the versions if it cannot copy such models:
 
 * when they refer to each other in places that need the classes themselves rather than annotations, e.g. in default factories, in the metadata of `Annotated`, in type aliases, or in the type args of generics that are not from `typing` or `collections.abc`;
-* when their copies, or the other copies of the version that use them, would still use the HEAD versions of such models, which Cadwyn cannot version there: e.g. in the return types of computed fields and serializers, in names quoted inside other annotations (`list["Book"]`, which you can write as `"list[Book]"` instead), in generic fields whose type args lead back to the generic itself, such as `children: Page["Category"]` in a `Category` that also refers to itself in another way, or in a generic that keeps the HEAD models next to a field that uses their copies, such as `category: Category` along with `related: Page[Category]` when only `migrate_response_body` uses them;
+* when their copies, or the other copies of the version that use them, would still use the HEAD versions of such models, which Cadwyn cannot version there: e.g. in the return types of computed fields and serializers, in generic fields whose type args lead back to the generic itself, such as `children: Page["Category"]` in a `Category` that also refers to itself in another way, or in a generic that keeps the HEAD models next to a field that uses their copies, such as `category: Category` along with `related: Page[Category]` when only `migrate_response_body` uses them;
 * when a field of such a model that uses models that need versioning, or a field of another model that uses such models, has a default that contains an instance of the HEAD version of a model that needs versioning (e.g. `settings: Settings = Settings()`, also within other models and containers), or a default factory that Cadwyn cannot verify. Cadwyn only accepts `list`, `dict`, `set`, `tuple`, and `frozenset`, the classes of the models themselves (e.g. `Field(default_factory=Settings)`, which Cadwyn versions), pydantic's constructors of the models that do not need versioning (e.g. `Unchanged.model_construct`), and `functools.partial` of these with arguments that pass the same check. The defaults of all other fields are used as Cadwyn always did, except that their values must not contain the HEAD versions of such models (e.g. `raw: dict = {"category": Category(...)}`). Enum members are serialized by their values so they are used as Cadwyn always did;
 * when their annotations, or the annotations of the functions that they use, refer to names that are not defined yet.
 

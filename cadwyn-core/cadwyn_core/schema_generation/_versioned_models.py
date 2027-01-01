@@ -2,6 +2,7 @@ import collections.abc  # noqa: TC003 # Needed by runtime annotation introspecti
 import contextlib
 import copy
 import functools
+import warnings
 from collections.abc import Callable, Mapping  # Needed by runtime annotation introspection.
 from datetime import date
 from enum import Enum
@@ -14,9 +15,17 @@ from typing import (
 )
 
 import pydantic
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
+from pydantic.plugin._schema_validator import PluggableSchemaValidator
+from pydantic_core import SchemaValidator
 from typing_extensions import TypeVar
 
+from cadwyn_core._dump_validation import (
+    JsonEncoding,
+    describe_lost_fields,
+    get_dump_validation,
+    get_json_encoding,
+)
 from cadwyn_core._utils import lenient_issubclass
 from cadwyn_core.exceptions import CadwynError, CadwynHeadRequestValidationError
 from cadwyn_core.structure.common import VersionType
@@ -114,6 +123,8 @@ def migrate_request(
     headers: Union[Mapping[str, str], list[tuple[str, str]], None] = None,
     cookies: Union[Mapping[str, str], None] = None,
     query_params: Union[Mapping[str, str], None] = None,
+    pass_on_fields_with_aliases: bool = False,
+    decode_json_fields_once: bool = False,
 ) -> "MigratedRequest[_ModelT]": ...
 
 
@@ -129,6 +140,8 @@ def migrate_request(
     headers: Union[Mapping[str, str], list[tuple[str, str]], None] = None,
     cookies: Union[Mapping[str, str], None] = None,
     query_params: Union[Mapping[str, str], None] = None,
+    pass_on_fields_with_aliases: bool = False,
+    decode_json_fields_once: bool = False,
 ) -> "MigratedRequest[BaseModel]": ...
 
 
@@ -142,13 +155,16 @@ def migrate_request(
     headers: Union[Mapping[str, str], list[tuple[str, str]], None] = None,
     cookies: Union[Mapping[str, str], None] = None,
     query_params: Union[Mapping[str, str], None] = None,
+    pass_on_fields_with_aliases: bool = False,
+    decode_json_fields_once: bool = False,
 ) -> "Union[MigratedRequest[_ModelT], MigratedRequest[BaseModel]]":
     """Migrate a request from a version up to to_version or head, without FastAPI
 
     Validate the body with the passed version of latest_request_model, apply all version changes from that version
     up to to_version (head by default) to the body and the passed HTTP details, and validate the body with that
     version of latest_request_model, as a route does before it calls its endpoint. Migrations get empty HTTP details
-    for the ones that you don't pass.
+    for the ones that you don't pass. pass_on_fields_with_aliases and decode_json_fields_once do the same as
+    the settings of the app.
     """
     _check_that_it_is_a_model(latest_request_model, "migrate_request")
     version = _get_version_to_migrate(versions, version)
@@ -172,15 +188,20 @@ def migrate_request(
         _check_that_request_body_is_of_version(body, versioned_models[version], version)
         sent_body = _copy_sent_body(body, versioned_request_model)
         validated_body = versioned_request_model.__pydantic_validator__.validate_python(body)
-        with _without_extra_keys_of_fields(validated_body):
-            dumped_body, replacements = _dump_client_body(validated_body, sent_body)
+        with _without_extra_keys_of_fields(validated_body, finds_dumped_keys=pass_on_fields_with_aliases):
+            dumped_body, replacements = _dump_client_body(
+                validated_body, sent_body, finds_dumped_keys=pass_on_fields_with_aliases
+            )
         target = _get_schema_migration_target(latest_request_model)
         if replacements and _has_newer_migrations(versions, version, target, None, "request"):
             dumped_body = replacements.track(dumped_body)
-        json_values_plan = _get_json_values_plan(target_model, versioned_request_model)
+        get_json_values_plans = functools.partial(_get_json_values_plan, target_model, versioned_request_model)
+        json_values_plans = get_json_values_plans(
+            finds_dumped_keys=pass_on_fields_with_aliases, decodes_once=decode_json_fields_once
+        )
         client_json_strings = _ClientJsonStrings()
         request_info = _get_standalone_request_info(
-            _copy_decoded_json_strings(json_values_plan, dumped_body, client_json_strings),
+            _copy_decoded_json_strings(json_values_plans, dumped_body, client_json_strings),
             headers,
             dict(cookies or {}),
             dict(query_params or {}),
@@ -219,13 +240,28 @@ def migrate_request(
             else None,
             get_target_enum=get_target_enum,
         )
-        migrated_body = _rescue_model_data(target_model, migrated_body)
-        if json_values_plan is not None:
+        if json_values_plans is not None:
+            # The plan has the keys of the dump, which `_rescue_model_data` can rename
             migrated_body = _encode_planned_json_values(
-                json_values_plan, migrated_body, client_json_strings, has_other_body_readers=lambda: False
+                json_values_plans, migrated_body, client_json_strings, has_other_body_readers=lambda: False
             )
+            migrated_body = client_json_strings.unmark(migrated_body)
+        migrated_body = _rescue_model_data(target_model, migrated_body)
+        validator = _get_validator_of_dumps(
+            versions,
+            target_model,
+            pass_on_fields_with_aliases=pass_on_fields_with_aliases,
+            json_encoding=get_json_encoding(
+                # If it needs the keys of the dump, the warning recommends `pass_on_fields_with_aliases`
+                lambda decodes_once: (
+                    get_json_values_plans(finds_dumped_keys=True, decodes_once=decodes_once) is not None
+                ),
+                [target_model.__pydantic_core_schema__, versioned_request_model.__pydantic_core_schema__],
+                decodes_once=decode_json_fields_once,
+            ),
+        )
         try:
-            head_body = _validate_like_fastapi(target_model, migrated_body)
+            head_body = validator.validate_python(migrated_body, from_attributes=True)
         except pydantic.ValidationError as exc:
             if client_body is request_info.body:
                 raise CadwynHeadRequestValidationError(exc.errors(), body=client_body, version=version) from exc
@@ -239,6 +275,24 @@ def migrate_request(
             )
         # We raise it here, so that logs don't have the error of pydantic with the values of the client in it
         raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=version)
+
+
+def _get_validator_of_dumps(
+    versions: "VersionBundle", model: type[BaseModel], *, pass_on_fields_with_aliases: bool, json_encoding: JsonEncoding
+) -> Union[SchemaValidator, PluggableSchemaValidator]:
+    """Return what validates the dumps of a model, and warn when we first need it if it doesn't find all fields"""
+    key = model, pass_on_fields_with_aliases, json_encoding
+    if key not in versions._validators_of_dumps:
+        validation = get_dump_validation(
+            TypeAdapter(model),
+            pass_on_fields_with_aliases=pass_on_fields_with_aliases,
+            json_encoding=json_encoding,
+        )
+        versions._validators_of_dumps[key] = validation.validator or model.__pydantic_validator__
+        warning = describe_lost_fields([validation], f"requests with {model.__name__}", "migrate_request")
+        if warning is not None:
+            warnings.warn(warning, UserWarning, stacklevel=3)
+    return versions._validators_of_dumps[key]
 
 
 def _validate_like_fastapi(model: type[_ModelT], body: Any) -> _ModelT:

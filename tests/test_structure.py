@@ -3,10 +3,12 @@ from contextvars import ContextVar
 from typing import Any, Union, get_args
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from cadwyn.applications import Cadwyn
 from cadwyn.exceptions import CadwynError, CadwynStructureError, LintingError
+from cadwyn.route_generation import VersionedAPIRouter
 from cadwyn_core.structure import (
     Version,
     VersionBundle,
@@ -20,6 +22,7 @@ from cadwyn_core.structure import (
 from cadwyn_core.structure.schemas import FieldChanges, PossibleFieldAttributes
 from cadwyn_core.structure.versions import HeadVersion
 from tests._data.sqlalchemy_models import ImperativelyMappedModel, MappedChild, MappedModel, ModelFields
+from tests.conftest import in_both_behaviors
 
 
 class DummySubClass2000_001(VersionChangeWithSideEffects):  # noqa: N801
@@ -271,6 +274,50 @@ class TestVersionChangeWithSideEffects:
         ):
             assert dummy_sub_class_without_version.is_applied
 
+    @pytest.mark.parametrize("location", ["custom_header", "path"])
+    @in_both_behaviors
+    def test__is_applied__string_versions_that_do_not_sort_as_strings__should_follow_order_of_version_bundle(
+        self, location: Any, behavior_settings: dict[str, Any]
+    ):
+        class V10Change(VersionChangeWithSideEffects):
+            description = "New behavior in v10"
+            instructions_to_migrate_to_previous_version = ()
+
+        class V9Change(VersionChangeWithSideEffects):
+            description = "New behavior in v9"
+            instructions_to_migrate_to_previous_version = ()
+
+        app = Cadwyn(
+            versions=VersionBundle(Version("v10", V10Change), Version("v9", V9Change), Version("v1")),
+            api_version_location=location,
+            api_version_parameter_name="version",
+            api_version_format="string",
+            **behavior_settings,
+        )
+        router = VersionedAPIRouter(prefix="/{version}" if location == "path" else "")
+        router.get("/applied")(lambda: [V10Change.is_applied, V9Change.is_applied])
+        app.generate_and_include_versioned_routers(router)
+
+        with TestClient(app) as client:
+            applied = {
+                version: client.get(
+                    f"/{version}/applied" if location == "path" else "/applied", headers={"version": version}
+                ).json()
+                for version in ("v1", "v9", "v10")
+            }
+        assert applied == {"v1": [False, False], "v9": [False, True], "v10": [True, True]}
+
+    def test__is_applied__version_not_in_bundle_whose_versions_do_not_sort_as_strings__should_raise_error(self):
+        class V10Change(VersionChangeWithSideEffects):
+            description = "New behavior in v10"
+            instructions_to_migrate_to_previous_version = ()
+
+        versions = VersionBundle(Version("v10", V10Change), Version("v2"), Version("v1"))
+        versions.api_version_var.set("v3")
+
+        with pytest.raises(CadwynError, match="Version 'v3' is not in the VersionBundle, and Cadwyn can't tell"):
+            assert V10Change.is_applied
+
 
 class TestVersionBundle:
     @pytest.mark.parametrize("invalid", ["duplicate_version", "changes_in_first_version", "change_in_two_versions"])
@@ -464,6 +511,12 @@ def test__endpoint_instruction_factory_interface__with_wrong_http_methods__shoul
         ),
     ):
         endpoint("/test", ["DEATH", "STRAND"])
+
+
+@pytest.mark.parametrize("converter", [convert_request_to_next_version_for, convert_response_to_previous_version_for])
+def test__migration_by_path__without_methods__should_raise_error(converter):
+    with pytest.raises(LintingError, match=re.escape('The migration of "/test" has no HTTP methods')):
+        converter("/test", [])
 
 
 def test__schema_validator_existed__non_validator_was_passed__should_raise_error():

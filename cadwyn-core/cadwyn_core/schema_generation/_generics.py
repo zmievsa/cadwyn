@@ -141,6 +141,8 @@ def _substitute_type_vars_of_inherited_annotation(
     annotation of its parent with the type vars that the parametrizations between them substitute.
     """
     parent = next(parent for parent in model._get_parents(schemas) if field_name in parent.annotations).cls
+    # The parent can refer to itself by its quoted name, which only pydantic's copy of the parent resolves
+    annotation = _eval_forward_refs(annotation, parent)
     # Like pydantic, each class inherits the field from its first base that has it. The other bases, e.g. `A[int]`
     # in `class M(A[int], B[T])`, do not substitute its type vars even if they reuse them.
     classes_on_the_way: list[type] = []

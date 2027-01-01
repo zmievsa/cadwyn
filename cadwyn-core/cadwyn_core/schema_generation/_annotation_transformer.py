@@ -1206,3 +1206,12 @@ def _get_models_validated_by_fields(model: type[BaseModel]) -> set[type[Union[Ba
         for annotation in annotations:
             collector.annotation_transformer.change_version_of_annotation(annotation)
     return collector.models | collector.arg_models
+
+
+def _get_models_of_dependency(
+    dependency: Callable[..., Any],
+) -> "collections.abc.Set[type[Union[BaseModel, Enum]]]":
+    """Return the models and enums in the annotations of a dependency, or of an endpoint, and of its sub-dependencies"""
+    collector = _ReferencedModelCollector(expands_type_aliases=True)
+    collector.annotation_transformer.record_dependency(dependency)
+    return collector.models | collector.arg_models

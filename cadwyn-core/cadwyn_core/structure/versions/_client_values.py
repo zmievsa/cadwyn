@@ -34,9 +34,11 @@ from ._core_schema import (
     _CHILD_SCHEMA_KEYS,
     _KEYS_OF_SCHEMAS,
     _SCALAR_TYPES,
+    _TYPES_WITH_FIELDS,
     _CoreSchema,
     _get_dumped_key,
     _get_extras_schema,
+    _get_fields_schema,
     _get_head_model,
     _get_item_schema,
     _get_referred_schema,
@@ -46,6 +48,7 @@ from ._core_schema import (
     _iter_fields,
     _iter_nested_schemas,
     _iter_schemas_of_value,
+    _normalize_validation_alias,
     _overrides_dumping,
 )
 from ._migrations import _dump_request_body
@@ -112,6 +115,8 @@ class _Field(NamedTuple):
     config: dict[str, Any]
     is_validated_before: bool
     is_rebuilt: bool
+    # Whether the client can also send the field under the key that it has in the dump
+    is_read_from_dumped_key: bool = True
 
 
 class _LatestPlace(_ValuePlace):
@@ -165,16 +170,19 @@ class _LatestPlace(_ValuePlace):
         return change.value if self._results[key] else _KEPT
 
 
-def _dump_client_body(body: BaseModel, sent_body: Any) -> tuple[Any, _Replacements]:
+def _dump_client_body(body: BaseModel, sent_body: Any, *, finds_dumped_keys: bool = False) -> tuple[Any, _Replacements]:
     """Return the dump of the body, and the values of the client to put into it after the migrations.
 
-    `sent_body` is the body as the client has sent it, before any validator could change it.
+    `sent_body` is the body as the client has sent it, before any validator could change it. With `finds_dumped_keys`,
+    the latest models also read every field from the key that it has in the dump.
     """
     dump = _dump_request_body(body)
     node = _Node()
     if _can_dump_change_values(type(body)):
         schema = cast("_CoreSchema", body.__pydantic_core_schema__)
-        _ClientValueFinder().add(node, _Item(0, dump, body, sent_body, schema, {}, is_validated_before=False))
+        _ClientValueFinder(finds_dumped_keys=finds_dumped_keys).add(
+            node, _Item(0, dump, body, sent_body, schema, {}, is_validated_before=False)
+        )
     return dump, _Replacements(node, only_by_identity=True)
 
 
@@ -233,8 +241,9 @@ class _ClientValueFinder:
     replace such a value as a whole. Otherwise, the password of one user could end up at another one.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, finds_dumped_keys: bool) -> None:
         super().__init__()
+        self._finds_dumped_keys = finds_dumped_keys
         # The results of `_has_validators_before` with the schemas, by the ids of these
         self._validators_before: dict[int, tuple[_CoreSchema, bool]] = {}
         # The same for `_has_serializer_around`, and for whether there is one around any value with items
@@ -255,8 +264,10 @@ class _ClientValueFinder:
             and not _is_same(item.dump, item.value)
             and (not item.is_validated_before or _is_same(item.sent, item.value))
         ):
-            is_default = _can_be_default(item.value, item.schema)
-            node.changes[item.key] = _ClientValue(item.sent, item.schema, item.config, is_default)
+            sent = _with_dumped_keys(item.sent, item.schema) if self._finds_dumped_keys else item.sent
+            if sent is not PydanticUndefined:
+                is_default = _can_be_default(item.value, item.schema)
+                node.changes[item.key] = _ClientValue(sent, item.schema, item.config, is_default)
 
     def _iter_items(self, item: "_Item") -> Union[Iterator["_Item"], None]:
         """Yield the items in the value, or return None if it has none"""
@@ -272,7 +283,14 @@ class _ClientValueFinder:
         if isinstance(value, BaseModel):
             sent_fields = item.sent if isinstance(item.sent, dict) else {}
             return (
-                _iter_changed_fields(value, dump, sent_fields, is_validated_before, is_rebuilt)
+                _iter_changed_fields(
+                    value,
+                    dump,
+                    sent_fields,
+                    is_validated_before,
+                    is_rebuilt,
+                    finds_dumped_keys=self._finds_dumped_keys,
+                )
                 if isinstance(dump, dict)
                 else None
             )
@@ -325,7 +343,13 @@ class _ClientValueFinder:
 
 
 def _iter_changed_fields(
-    model: BaseModel, dump: dict[Any, Any], sent: dict[Any, Any], is_validated_before: bool, is_rebuilt: bool
+    model: BaseModel,
+    dump: dict[Any, Any],
+    sent: dict[Any, Any],
+    is_validated_before: bool,
+    is_rebuilt: bool,
+    *,
+    finds_dumped_keys: bool,
 ) -> Iterator["_Item"]:
     fields = type(model).__dict__.get(_FIELDS)
     if fields is None:
@@ -334,8 +358,11 @@ def _iter_changed_fields(
     # We don't use `getattr`, because a model can override it
     values = model.__dict__
     for field in fields:
+        # A validator can take a key that the client can't use for the format of the serializer
+        is_read = field.is_read_from_dumped_key or (finds_dumped_keys and not field.is_validated_before)
         if (
-            field.name in model.model_fields_set
+            is_read
+            and field.name in model.model_fields_set
             and field.name in values
             and field.dumped_key in dump
             and dump[field.dumped_key] is not values[field.name]
@@ -355,8 +382,79 @@ def _iter_changed_fields(
             )
 
 
+def _with_dumped_keys(sent: Any, schema: _CoreSchema) -> Any:
+    """Return what the client has sent with each field under the key that the dump has it under, like the other fields.
+
+    The latest models look for the keys of the dump, so the client's ones could set other fields. Return a marker if we
+    can't tell which keys the fields have.
+    """
+    nested_schemas = list(_iter_nested_schemas([schema]))
+    if not any(map(_has_fields_with_other_dumped_keys, nested_schemas)):
+        return sent
+    if type(sent) not in (dict, list):
+        # A string can be the JSON of anything
+        return PydanticUndefined if any(nested["type"] == "json" for nested in nested_schemas) else sent
+    schemas = [inner for inner in _iter_schemas_of_value(schema) if inner["type"] not in _TYPES_WITHOUT_ITEMS]
+    if len(schemas) != 1 or _has_validators_before(schema):
+        return PydanticUndefined
+    [schema] = schemas
+    if isinstance(sent, dict) and schema["type"] not in (*_TYPES_WITH_FIELDS, "dict"):
+        return PydanticUndefined  # pragma: no cover # No type with such fields that we know of takes a dict otherwise
+    if isinstance(sent, list):
+        items = [_with_dumped_keys(item, _get_item_schema(schema, i) or _ANY_SCHEMA) for i, item in enumerate(sent)]
+        return PydanticUndefined if PydanticUndefined in items else items
+    if schema["type"] in _TYPES_WITH_FIELDS:
+        return _with_dumped_keys_of_fields(sent, schema)
+    values = {key: _with_dumped_keys(value, schema.get("values_schema", _ANY_SCHEMA)) for key, value in sent.items()}
+    return PydanticUndefined if PydanticUndefined in values.values() else values
+
+
+def _with_dumped_keys_of_fields(sent: dict[Any, Any], schema: _CoreSchema) -> Any:
+    dumped_keys = _get_dumped_keys(schema)
+    if len(set(dumped_keys.values())) != len(dumped_keys) or None in dumped_keys.values():
+        return PydanticUndefined
+    values: dict[Any, Any] = {}
+    keys_of_fields: set[Any] = set(dumped_keys.values())
+    for name, path, field_schema in _iter_fields(schema):
+        keys_of_fields.add(path[0])
+        value = AliasPath(*cast("tuple[str, ...]", path)).search_dict_for_path(sent)
+        # Pydantic takes the value of the first path that the client has sent
+        if value is not PydanticUndefined and dumped_keys[name] not in values:
+            values[dumped_keys[name]] = _with_dumped_keys(value, field_schema)
+    if _get_extras_schema(schema) is not None:
+        values.update((key, value) for key, value in sent.items() if key not in keys_of_fields)
+    return PydanticUndefined if PydanticUndefined in values.values() else values
+
+
+def _has_fields_with_other_dumped_keys(schema: _CoreSchema) -> bool:
+    """Whether the schema has fields that the latest models also have to look for under the keys of the dump"""
+    if schema["type"] not in _TYPES_WITH_FIELDS or schema.get("root_model"):
+        return False
+    by_alias = schema.get("config", {}).get("validate_by_alias", True)
+    dumped_keys = _get_dumped_keys(schema)
+    # A field that is also read by its name still needs the key, because the name can be a key of another field
+    return any(
+        [dumped_keys[name]] not in cast("list[Any]", _normalize_validation_alias(alias if by_alias and alias else name))
+        for name, field in _iter_raw_fields(schema)
+        for alias in [field.get("validation_alias")]
+    )
+
+
+def _get_dumped_keys(schema: _CoreSchema) -> dict[str, Union[str, None]]:
+    """Return the keys that the dump has the fields of the type under, or None for the ones that it doesn't have"""
+    return {
+        name: None if field.get("serialization_exclude") else field.get("serialization_alias", name)
+        for name, field in _iter_raw_fields(schema)
+    }
+
+
+def _iter_raw_fields(schema: _CoreSchema) -> Iterator[tuple[str, dict[str, Any]]]:
+    fields: Any = _get_fields_schema(schema)["fields"]
+    yield from fields.items() if isinstance(fields, dict) else ((field["name"], field) for field in fields)
+
+
 def _find_fields_with_serializers(model: type[BaseModel]) -> tuple["_Field", ...]:
-    """Return the fields whose values can change in the dump, and that the client can send under the same key"""
+    """Return the fields whose values can change in the dump"""
     schema = cast("_CoreSchema", model.__pydantic_core_schema__)
     # The dump that the latest models get doesn't tell what the validators of the client's version have done
     has_validators_of_head = (
@@ -374,8 +472,9 @@ def _find_fields_with_serializers(model: type[BaseModel]) -> tuple["_Field", ...
                 new_field = _Field(name, key, (), field_schema, config, is_validated_before, has_own_serializer)
                 field = fields.get(name, new_field)
                 fields[name] = field._replace(paths=(*field.paths, AliasPath(*cast("tuple[str, ...]", path))))
-    # Validators can take a key that the client can't use for the format of the serializer
-    return tuple(field for field in fields.values() if AliasPath(field.dumped_key) in field.paths)
+    return tuple(
+        field._replace(is_read_from_dumped_key=AliasPath(field.dumped_key) in field.paths) for field in fields.values()
+    )
 
 
 def _has_serializer_around(schema: _CoreSchema, seen: Union[set[int], None] = None) -> bool:

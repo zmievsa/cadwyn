@@ -1,5 +1,6 @@
 import dataclasses
 import functools
+from collections.abc import Sequence
 from typing import (
     Any,
     TypeAlias,
@@ -13,6 +14,7 @@ from fastapi._compat import (
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, RootModel
+from pydantic.errors import PydanticUserError
 
 from cadwyn_core._utils import (
     is_same_value,
@@ -23,6 +25,7 @@ from cadwyn_core.structure.versions._core_schema import (
     _CORE_SCHEMA_ERRORS,
     _UNION_SCHEMA_TYPES,
     _do_compiled_aliases_match,
+    _get_dumped_key,
     _get_model_inner_core_schema,
     _get_schema_shape,
     _get_validation_paths,
@@ -51,7 +54,13 @@ class _ModelInputPlan:
 
 
 def _to_head_input(
-    route: APIRoute, head_dependant: Dependant, head_route: APIRoute, body: Any, *, embed_body_fields: bool
+    route: APIRoute,
+    head_dependant: Dependant,
+    head_route: APIRoute,
+    body: Any,
+    *,
+    embed_body_fields: bool,
+    finds_dumped_keys: bool,
 ) -> Any:
     """Return the migrated body with the models of the request's version in it replaced by the data of their fields.
 
@@ -79,7 +88,7 @@ def _to_head_input(
     # Recursive schemas let the data be as deep as pydantic accepts. Nothing here has side effects, so we can just
     # leave such a body as it is.
     try:
-        return _to_input_by_plan(body, plan)
+        return _to_input_by_plan(body, plan, finds_dumped_keys=finds_dumped_keys)
     except RecursionError:  # pragma: no cover # Python 3.12+ raises it only for bodies that pydantic rejects
         return body
 
@@ -101,6 +110,31 @@ def _do_body_readers_share_plan(
         for dependant in _iter_dependants_that_fastapi_solves(head_dependant, head_route)
         for reader_field in dependant.body_params
     )
+
+
+def get_models_with_client_data(
+    body_field: ModelField, head_body_fields: Sequence[ModelField], *, finds_dumped_keys: bool
+) -> frozenset[Any]:
+    """Return the models of the head for which the body has what the client has sent, not objects of the version"""
+    try:
+        plans = {_get_body_input_plan(body_field, head_body_field) for head_body_field in head_body_fields}
+    except PydanticUserError:  # Pydantic can't resolve the names in the type, so every request fails
+        return frozenset()
+    models: set[Any] = set()
+    # All params that read the body have to validate it by the same plan, as in requests
+    to_visit = list(plans) if len(plans) == 1 else []
+    while to_visit:
+        plan = to_visit.pop()
+        if plan is None:
+            continue
+        if plan[0] != "model":
+            to_visit += plan[1] if plan[0] == "union" else (plan[1],)
+        elif plan[2] not in models:
+            model_plan = _get_model_input_plan(plan[1], plan[2], finds_dumped_keys=finds_dumped_keys)
+            if model_plan is not None:
+                models.add(plan[2])
+                to_visit += [field_plan for _, _, field_plan in model_plan.fields]
+    return frozenset(models)
 
 
 def _get_body_input_plan(body_field: ModelField, head_body_field: ModelField) -> _InputPlan:
@@ -220,24 +254,28 @@ def _unwrap_input_schema(
         return schema, visiting
 
 
-def _to_input_by_plan(data: Any, plan: _InputPlan) -> Any:
+def _to_input_by_plan(data: Any, plan: _InputPlan, *, finds_dumped_keys: bool) -> Any:
     if plan is None:
         return data
     kind = plan[0]
     if kind == "union":
         # We only walk into the member that the data surely belongs to
         matching_plans = [member for member in plan[1] if _plan_matches(member, data)]
-        return _to_input_by_plan(data, matching_plans[0]) if len(matching_plans) == 1 else data
+        if len(matching_plans) != 1:
+            return data
+        return _to_input_by_plan(data, matching_plans[0], finds_dumped_keys=finds_dumped_keys)
     if not _plan_matches(plan, data):
         return data
     if kind == "model":
-        model_plan = _get_model_input_plan(plan[1], plan[2])
-        return data if model_plan is None else _model_to_input(data, model_plan)
+        model_plan = _get_model_input_plan(plan[1], plan[2], finds_dumped_keys=finds_dumped_keys)
+        return data if model_plan is None else _model_to_input(data, model_plan, finds_dumped_keys=finds_dumped_keys)
     if kind == "values":
-        values = {key: _to_input_by_plan(value, plan[1]) for key, value in data.items()}
+        values = {
+            key: _to_input_by_plan(value, plan[1], finds_dumped_keys=finds_dumped_keys) for key, value in data.items()
+        }
         has_changed = any(values[key] is not value for key, value in data.items())
         return values if has_changed else data
-    items = [_to_input_by_plan(item, plan[1]) for item in data]
+    items = [_to_input_by_plan(item, plan[1], finds_dumped_keys=finds_dumped_keys) for item in data]
     return items if any(item is not original for item, original in zip(items, data, strict=True)) else data
 
 
@@ -249,14 +287,14 @@ def _plan_matches(plan: tuple[Any, ...], data: Any) -> bool:
     return type(data) is (list if kind == "items" else dict)
 
 
-def _model_to_input(model: BaseModel, plan: _ModelInputPlan) -> Any:
+def _model_to_input(model: BaseModel, plan: _ModelInputPlan, *, finds_dumped_keys: bool) -> Any:
     extra = model.__pydantic_extra__
     # The head would take an extra key that a field validates as the field's value
     if extra and not plan.validated_keys.isdisjoint(extra):
         return model
     fields_set = model.model_fields_set
     data = {
-        key: _to_input_by_plan(getattr(model, name), field_plan)
+        key: _to_input_by_plan(getattr(model, name), field_plan, finds_dumped_keys=finds_dumped_keys)
         for name, key, field_plan in plan.fields
         if name in fields_set
     }
@@ -266,7 +304,9 @@ def _model_to_input(model: BaseModel, plan: _ModelInputPlan) -> Any:
 
 
 @functools.cache
-def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -> Union[_ModelInputPlan, None]:
+def _get_model_input_plan(
+    model: type[BaseModel], head_model: type[BaseModel], *, finds_dumped_keys: bool
+) -> Union[_ModelInputPlan, None]:
     """Return how the head validates the data of the fields of a model of the request's version, if it surely does.
 
     Only copies of the head's models need it, because FastAPI takes the head's own models as they are. A copy must
@@ -305,7 +345,7 @@ def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -
         is_rejected_by_head = False
         for name, field in model.model_fields.items():
             paths = _get_validation_paths(model, name, field)
-            dumped_key = field.serialization_alias or name
+            dumped_key = _get_dumped_key(name, field)
             plain_keys = [path[0] for path in paths if len(path) == 1 and isinstance(path[0], str)]
             if [dumped_key] in paths:
                 key = dumped_key
@@ -320,7 +360,9 @@ def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -
             fields.append((name, key, plan))
     except _CORE_SCHEMA_ERRORS:  # pragma: no cover # FastAPI and Pydantic don't build such schemas
         return None
-    if not is_rejected_by_head and (_is_validate_by_alias_ignored(model) or _is_validate_by_alias_ignored(head_model)):
+    if not (is_rejected_by_head or finds_dumped_keys) and (
+        _is_validate_by_alias_ignored(model) or _is_validate_by_alias_ignored(head_model)
+    ):
         return None
     if any(
         key in other_keys
@@ -345,7 +387,7 @@ def _has_fields_of_head_model(model: type[BaseModel], head_model: type[BaseModel
     for name, field in model.model_fields.items():
         head_field = head_model.model_fields[name]
         if (
-            (field.serialization_alias or name) != (head_field.serialization_alias or name)
+            _get_dumped_key(name, field) != _get_dumped_key(name, head_field)
             or _get_validation_paths(model, name, field) != _get_validation_paths(head_model, name, head_field)
             or _unwrap_default_factory(field.default_factory) is not _unwrap_default_factory(head_field.default_factory)
             # Defaults can be equal but different, e.g. `Decimal("1.00")` and `Decimal("1.0")`

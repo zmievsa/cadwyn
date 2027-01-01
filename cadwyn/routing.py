@@ -1,5 +1,5 @@
 import bisect
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from datetime import date
@@ -8,14 +8,15 @@ from logging import getLogger
 from typing import Any, Union
 
 import anyio
-from fastapi.routing import APIRouter, _apply_router_form_limits, _update_scope
+from fastapi.routing import APIRouter, _apply_router_form_limits, _EffectiveRouteContext, _IncludedRouter, _update_scope
+from fastapi.telemetry._api import _route_selected
 from pydantic import TypeAdapter, ValidationError
 from starlette import status
 from starlette.datastructures import URL
 from starlette.exceptions import WebSocketException
 from starlette.requests import Request
 from starlette.responses import RedirectResponse
-from starlette.routing import BaseRoute, Match
+from starlette.routing import BaseRoute, Match, Mount
 from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocket
 from typing_extensions import override
@@ -36,6 +37,40 @@ from cadwyn_core.structure.common import VersionType
 
 _logger = getLogger(__name__)
 _DATE_ADAPTER = TypeAdapter(date)
+
+
+class _FrontendsRouter(APIRouter):
+    """Serves only the frontends of the given routers, and leaves everything else to the root router's default app"""
+
+    def __init__(self, root_router: APIRouter, *routers: APIRouter) -> None:
+        async def default(scope: Scope, receive: Receive, send: Send) -> None:
+            await root_router.default(scope, receive, send)
+
+        super().__init__(default=default, redirect_slashes=False)
+        self._routers = routers
+
+    @override
+    def _iter_low_priority_routes(self) -> Iterator[BaseRoute | _EffectiveRouteContext]:
+        for router in self._routers:
+            yield from router._iter_low_priority_routes()
+
+
+def _tell_telemetry_about_route(scope: Scope, route: BaseRoute) -> None:
+    """Name the span and the metrics of the request after the route, like FastAPI's router does"""
+    _route_selected(scope=scope, path=getattr(route, "path_format", None), mount=isinstance(route, Mount))
+
+
+def _tell_telemetry_about_redirect(scope: Scope, redirect_scope: Scope, route: BaseRoute) -> None:
+    if scope.get("fastapi.telemetry") is None:
+        return
+    telemetry_route: Any = route
+    # Included routers only tell telemetry about their routes when they handle a request, and a redirect doesn't
+    while isinstance(telemetry_route, _IncludedRouter):
+        _, _, matched_route, matched_context = telemetry_route._match(redirect_scope)
+        telemetry_route = (
+            matched_route if matched_context is None else matched_context.starlette_route or matched_context
+        )
+    _route_selected(scope=scope, path=getattr(telemetry_route, "path_format", None))
 
 
 class _RootCadwynAPIRouter(APIRouter):
@@ -64,6 +99,15 @@ class _RootCadwynAPIRouter(APIRouter):
         else:
             self.api_version_manager = HeaderVersionManager(api_version_parameter_name=api_version_parameter_name)
         self._api_version_default_value = api_version_default_value
+        # Cadwyn includes its routers with versioned routes here too. Version changes can't change frontends, so all
+        # versions share them. They get the app's dependencies like versioned routes do
+        self.versioned_frontends_router = APIRouter(
+            dependencies=self.dependencies, dependency_overrides_provider=self.dependency_overrides_provider
+        )
+        self._no_frontends = _FrontendsRouter(self)
+        self._unversioned_frontends = _FrontendsRouter(self, self)
+        self._versioned_frontends = _FrontendsRouter(self, self.versioned_frontends_router)
+        self._all_frontends = _FrontendsRouter(self, self, self.versioned_frontends_router)
 
     async def _get_routes_from_closest_suitable_version(self, version: VersionType) -> list[BaseRoute]:
         """Pick the versioned routes for the given version in case we failed to pick a concrete version
@@ -112,10 +156,14 @@ class _RootCadwynAPIRouter(APIRouter):
         # if there will be a value, we search for the most suitable version
         if not version:
             routes = self.unversioned_routes
+            frontends = self._unversioned_frontends
         elif version in self.versioned_routers:
             routes = self.versioned_routers[version].routes
+            frontends = self._versioned_frontends
         else:
             routes = await self._get_routes_from_closest_suitable_version(version)
+            has_closest_version = self.api_version_var.get(None) in self.versioned_routers
+            frontends = self._versioned_frontends if has_closest_version else self._no_frontends
         scope["cadwyn.api_version"] = self.api_version_var.get(None)
         if default_version_that_was_picked:
             # We add unversioned routes to versioned routes because otherwise unversioned routes
@@ -125,16 +173,18 @@ class _RootCadwynAPIRouter(APIRouter):
             # We use this order because if versioned routes go first and there is a versioned route that is
             # the same as an unversioned route -- the unversioned one becomes impossible to match.
             routes = self.unversioned_routes + routes
+            # Frontends still go after all of these routes. The one with the most specific path wins
+            frontends = self._all_frontends
         # FastAPI closes the uploads of its forms with this stack after the response. `VersionPickingMiddleware`
         # (a `BaseHTTPMiddleware`) cancels the request when the client disconnects, which would interrupt that, so we
         # exit the stack here, shielded from the cancellation, like `async with` would. FastAPI then exits the empty
         # stack as usual
         file_stack = scope.get("fastapi_middleware_astack")
         if not isinstance(file_stack, AsyncExitStack):  # E.g. the router is used as an ASGI app on its own
-            await self.process_request(scope=scope, receive=receive, send=send, routes=routes)
+            await self.process_request(scope=scope, receive=receive, send=send, routes=routes, frontends=frontends)
             return
         try:
-            await self.process_request(scope=scope, receive=receive, send=send, routes=routes)
+            await self.process_request(scope=scope, receive=receive, send=send, routes=routes, frontends=frontends)
         except BaseException as exc:
             suppressed = False
             with anyio.move_on_after(_UPLOAD_CLOSE_TIMEOUT_SECONDS, shield=True):
@@ -245,7 +295,14 @@ class _RootCadwynAPIRouter(APIRouter):
         super().add_websocket_route(*args, **kwargs)
         self.unversioned_routes.append(self.routes[-1])
 
-    async def process_request(self, scope: Scope, receive: Receive, send: Send, routes: Sequence[BaseRoute]) -> None:
+    async def process_request(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        routes: Sequence[BaseRoute],
+        frontends: _FrontendsRouter | None = None,
+    ) -> None:
         # It's a copy-paste from starlette.routing.Router
         # but in this version self.routes were replaced with routes from the function arguments
 
@@ -260,6 +317,7 @@ class _RootCadwynAPIRouter(APIRouter):
             and path_version_match.key == _match_key(scope)
         ):
             _update_scope(scope, path_version_match.child_scope)
+            _tell_telemetry_about_route(scope, path_version_match.route)
             await path_version_match.route.handle(scope, receive, send)
             return None
 
@@ -271,6 +329,7 @@ class _RootCadwynAPIRouter(APIRouter):
             match, child_scope = route.matches(scope)
             if match == Match.FULL:
                 _update_scope(scope, child_scope)
+                _tell_telemetry_about_route(scope, route)
                 await route.handle(scope, receive, send)
                 return None
             if match == Match.PARTIAL and partial is None:
@@ -282,6 +341,7 @@ class _RootCadwynAPIRouter(APIRouter):
             # able to handle the request, but is not a preferred option.
             # We use this in particular to deal with "405 Method Not Allowed".
             _update_scope(scope, partial_scope)
+            _tell_telemetry_about_route(scope, partial)
             return await partial.handle(scope, receive, send)
 
         if scope["type"] == "http" and self.redirect_slashes and scope["path"] != "/":
@@ -294,12 +354,14 @@ class _RootCadwynAPIRouter(APIRouter):
             for route in routes:
                 match, child_scope = route.matches(redirect_scope)
                 if match != Match.NONE:
+                    _tell_telemetry_about_redirect(scope, redirect_scope, route)
                     redirect_url = URL(scope=redirect_scope)
                     response = RedirectResponse(url=str(redirect_url))
                     await response(scope, receive, send)
                     return None
 
-        return await self.default(scope, receive, send)
+        # FastAPI tries frontends after all other routes and redirects, and so do we
+        return await (frontends or self._no_frontends).app(scope, receive, send)
 
     def extend_routes(self, routes: Sequence[BaseRoute]) -> None:
         self.routes.extend(routes)

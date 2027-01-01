@@ -957,6 +957,9 @@ def _get_form_union_body(  # pragma: no cover # FastAPI >= 0.153
     fields_of_readers = {reader: _get_form_model_fields(reader.model) for reader in readers}
     readers_of_keys = {
         key: [reader for reader in readers if fields_of_readers[reader].reads(key)]
+        # If another model takes repeated values for the key, no list suits both. FastAPI would then give these
+        # models a single item too, so they don't make us reject a body that suits the other model
+        or [reader for reader in readers if key in fields_of_readers[reader].aliases_next_to_alias_path]
         for key, value in body.items()
         if isinstance(value, _FORM_VALUE_COLLECTIONS)
     }
@@ -1122,6 +1125,8 @@ class _FormModelFields:  # pragma: no cover # FastAPI >= 0.153
     repeated_value_fields: frozenset[int]
     # The keys that Pydantic reads through an `AliasPath`, which FastAPI takes as extra fields
     alias_path_keys: frozenset[str]
+    # The string aliases next to an `AliasPath` in `AliasChoices`, which FastAPI takes as extra fields too
+    aliases_next_to_alias_path: frozenset[str]
 
     def reads(self, key: str) -> bool:
         return self.allows_extra_fields or key in self.fields_of_keys or key in self.alias_path_keys
@@ -1153,14 +1158,15 @@ def _build_form_model_fields(model: type[BaseModel]) -> _FormModelFields:  # pra
     aliases_of_fields: dict[int, tuple[str, ...]] = {}
     repeated_value_fields: set[int] = set()
     alias_path_keys: set[str] = set()
+    aliases_next_to_alias_path: set[str] = set()
     for field in _get_cached_model_fields(model):
         validation_alias = field.field_info.validation_alias
         choices = validation_alias.choices if isinstance(validation_alias, AliasChoices) else [validation_alias]
         alias_path_keys.update(
             choice.path[0] for choice in choices if isinstance(choice, AliasPath) and isinstance(choice.path[0], str)
         )
-        possible_keys: list[Union[str, None]] = [choice for choice in choices if isinstance(choice, str)]
-        possible_keys += [field.field_info.alias, field.alias, field.name]
+        string_choices = [choice for choice in choices if isinstance(choice, str)]
+        possible_keys = [*string_choices, field.field_info.alias, field.alias, field.name]
         aliases = tuple(
             key
             for key in dict.fromkeys(possible_keys)
@@ -1171,6 +1177,8 @@ def _build_form_model_fields(model: type[BaseModel]) -> _FormModelFields:  # pra
             )
         )
         aliases_of_fields[id(field)] = aliases
+        if model.model_config.get("validate_by_alias") is not False:
+            aliases_next_to_alias_path.update(choice for choice in string_choices if choice not in aliases)
         for alias in aliases:
             fields_of_keys.setdefault(alias, []).append(field)
         if aliases and isinstance(
@@ -1183,6 +1191,7 @@ def _build_form_model_fields(model: type[BaseModel]) -> _FormModelFields:  # pra
         aliases_of_fields=aliases_of_fields,
         repeated_value_fields=frozenset(repeated_value_fields),
         alias_path_keys=frozenset(alias_path_keys),
+        aliases_next_to_alias_path=frozenset(aliases_next_to_alias_path),
     )
 
 

@@ -407,3 +407,7 @@ def get_member_with_same_value(enum_cls: type[Enum], member: Enum) -> Union[Enum
     except Exception:  # noqa: BLE001 # E.g. a value whose `__eq__` fails, or a flag boundary that rejects the bits
         return None
     return candidate if is_same_value else None
+
+
+def _schema_name(schema: object) -> str:
+    return schema.__name__ if isinstance(schema, type) else repr(schema)

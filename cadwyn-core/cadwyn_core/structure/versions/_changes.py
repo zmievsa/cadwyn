@@ -211,7 +211,9 @@ class VersionChangeWithSideEffects(VersionChange, _abstract=True):
         api_version = cls._bound_version_bundle.api_version_var.get()
         if api_version is None:
             return True
-        return cls._bound_version_bundle._version_changes_to_version_mapping[cls] <= api_version
+        return cls._bound_version_bundle._is_version_applied(
+            cls._bound_version_bundle._version_changes_to_version_mapping[cls], api_version
+        )
 
 
 class Version:

@@ -127,6 +127,7 @@ nav:
       - "CLI": "concepts/cli.md"
       - "Schema generation": "concepts/schema_generation.md"
       - "Version Changes": "concepts/version_changes.md"
+      - "Cadwyn 10 behavior": "concepts/cadwyn_10_behavior.md"
       - "Endpoint migrations": "concepts/endpoint_migrations.md"
       - "Enum migrations": "concepts/enum_migrations.md"
       - "Schema migrations": "concepts/schema_migrations.md"

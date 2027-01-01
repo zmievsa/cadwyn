@@ -482,6 +482,12 @@ def _add_field_to_model(
 
     # Special handling for ClassVar fields
     if get_origin(alter_schema_instruction.field.annotation) is ClassVar:
+        # A ClassVar of a parent is fine: the model overrides it, like in Python
+        if alter_schema_instruction.name in model.annotations:
+            raise InvalidGenerationInstructionError(
+                f'You tried to add a ClassVar "{alter_schema_instruction.name}" to "{model.name}" '
+                f'in "{version_change_name}" but it already has an attribute with that name.',
+            )
         # ClassVar fields should not be in model.fields, only in annotations and other_attributes
         model.annotations[alter_schema_instruction.name] = alter_schema_instruction.field.annotation
         # Set the actual ClassVar value in other_attributes

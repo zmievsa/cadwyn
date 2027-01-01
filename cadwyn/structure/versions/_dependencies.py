@@ -2,12 +2,14 @@ from collections.abc import (
     Hashable,
     Iterator,
 )
+from collections.abc import Set as AbstractSet
 from typing import (
     Any,
     Union,
     cast,
 )
 
+from fastapi._compat import ModelField
 from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import get_dependant
 from fastapi.routing import APIRoute
@@ -82,24 +84,31 @@ def _iter_dependencies(
 _OVERRIDE_KEY = object()
 
 
-def _has_other_body_readers(head_dependant: Dependant, head_route: APIRoute) -> bool:
+def _has_other_body_readers(
+    head_dependant: Dependant, head_route: APIRoute, readers_of_client_json: AbstractSet[int]
+) -> bool:
     """Whether a dependency of the head reads the body with another type than the body param (e.g. a dict).
 
     It would read the JSON that we encode instead of what the client has sent. A dependency that reads the body into
     the same type validates it as the body param does. FastAPI builds the dependants of the overrides from what they
     are on each request (e.g. their signatures), so we check them on each request that we encode as well.
+
+    The params with these ids of their infos read the JSON that the client has sent, and expect nothing else.
     """
-    field_info = head_dependant.body_params[0].field_info
     return any(
-        field.field_info.annotation is not field_info.annotation
-        or len(field.field_info.metadata) != len(field_info.metadata)
-        or any(
-            item is not body_item
-            for item, body_item in zip(field.field_info.metadata, field_info.metadata, strict=True)
-        )
+        id(field.field_info) not in readers_of_client_json and not _has_same_type(field, head_dependant.body_params[0])
         for dependant in _iter_dependants_that_fastapi_solves(head_dependant, head_route)
         if dependant is not head_dependant
         for field in dependant.body_params
+    )
+
+
+def _has_same_type(field: ModelField, other_field: ModelField) -> bool:
+    field_info, other_field_info = field.field_info, other_field.field_info
+    return (
+        field_info.annotation is other_field_info.annotation
+        and len(field_info.metadata) == len(other_field_info.metadata)
+        and all(item is other for item, other in zip(field_info.metadata, other_field_info.metadata, strict=True))
     )
 
 
