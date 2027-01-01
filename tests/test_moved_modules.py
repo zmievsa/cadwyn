@@ -57,12 +57,16 @@ _MOVED_MODULES = [
             "_aliases",
             "_bundle",
             "_changes",
+            "_client_values",
             "_common",
             "_core_schema",
             "_enums",
+            "_extra_keys",
             "_json",
             "_migration_targets",
             "_migrations",
+            "_replacements",
+            "_returned_values",
         )
     ),
 ]

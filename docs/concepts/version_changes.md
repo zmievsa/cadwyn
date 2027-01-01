@@ -217,7 +217,7 @@ In order to solve this issue, Cadwyn uses a concept of **internal representation
 
 So all your requests get migrated to HEAD, which is the internal representation of latest, rather than the latest itself. Its data is very similar to that of latest. The same applies to your responses: instead of responding with and migrating from the latest version of your data, you use its **internal representation** which is pretty similar to the actual latest schemas.
 
-For responses, returning the internal representation is simple: return your database model or a dictionary with everything you need for all your versions. In the user address example, it is recommended to continue storing the list of addresses in the database and include a single address in a response. The latest schemas will strip it while previous schemas will be able to use it.
+For responses, returning the internal representation is simple: return your database model or a dictionary with everything you need for all your versions. In the user address example, it is recommended to continue storing the list of addresses in the database and include a single address in a response. The latest schemas will strip it while previous schemas will be able to use it. If a schema has `extra="allow"`, Cadwyn leaves out the additional fields of a returned model where the schema of the client's version doesn't have them, like FastAPI does. Dictionaries keep all of their keys then.
 
 ```python
 {! ./docs_src/concepts/version_changes/block009.py [ln:18-] !}
@@ -304,6 +304,8 @@ To solve this issue, you can use the `cadwyn.current_dependency_solver` dependen
 but the majority of your dependencies will not need this as most dependencies should not have side effects or network calls within them.
 
 Dependencies that read uploaded files or move their position (e.g. to skip a header) need care: both runs see the same files. Do such work in the run that gives your endpoint its arguments, i.e. when `current_dependency_solver` is `"cadwyn"`, or `"fastapi"` for requests that Cadwyn doesn't migrate (requests without an API version). Before the `"cadwyn"` run, Cadwyn moves the files that FastAPI has read for `bytes` params back to their start, so a file that a dependency has moved only in the `"fastapi"` run can be moved back.
+
+Dependencies in `Cadwyn(dependencies=[...])` are different: they run once, before the migrations, and they read the client's body with your HEAD schemas in every version. If an older version has another key for a field, they get another value than your endpoint, or none. So don't check the body there, e.g. whether an account belongs to the user. Do it in the endpoint, in `@router.post(..., dependencies=[...])`, or in `VersionedAPIRouter(dependencies=[...])`, whose second run gets the migrated body. If an older version has the field under another name, a check that reads the field fails with a 500 in the first run, which gets the model of that version. So let the dependency return if `current_dependency_solver` is `"fastapi"`, but never do that in `Cadwyn(dependencies=[...])`, where it would turn the check off.
 
 ### Background tasks added by dependencies
 

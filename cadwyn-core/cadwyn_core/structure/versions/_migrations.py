@@ -11,6 +11,7 @@ from collections.abc import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     Protocol,
     Union,
 )
@@ -98,6 +99,29 @@ def _run_request_migrations(
                     _run_request_migration(instruction, request_info, uploads)
                     has_run_migrations = True
     return has_run_migrations
+
+
+def _has_newer_migrations(
+    versions: "VersionBundle",
+    version: VersionType,
+    target: _SchemaMigrationTarget,
+    head_route: "Union[APIRoute, None]",
+    kind: Literal["request", "response"],
+) -> bool:
+    """Whether newer versions than this one have migrations for the body, or for a member of its union"""
+    return any(
+        not instructions.keys().isdisjoint((*target.keys, *target.union_members)) or id(head_route) in mapping
+        for newer_version in versions.versions[: versions.version_values.index(version)]
+        for version_change in newer_version.changes
+        for instructions, mapping in [
+            (version_change.alter_request_by_schema_instructions, version_change._route_to_request_migration_mapping)
+            if kind == "request"
+            else (
+                version_change.alter_response_by_schema_instructions,
+                version_change._route_to_response_migration_mapping,
+            )
+        ]
+    )
 
 
 def _may_migrate_http_exception(

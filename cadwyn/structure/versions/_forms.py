@@ -73,6 +73,21 @@ async def _fastapi_got_no_body(request: FastapiRequest, route: APIRoute, *, embe
     return embed_body_fields and not is_form
 
 
+async def _get_data_of_form_model(param: ModelField, model: type[BaseModel], form: FormData) -> Any:
+    """Return the data of the form that FastAPI has validated as the model of the param, or a marker if we can't tell.
+
+    Only FastAPI knows which of its keys a field gets, and whether it gets all of their values or only the last one.
+    """
+    models = _get_form_models(param)
+    if model not in models:
+        return PydanticUndefined
+    fields = _get_cached_model_fields(model)
+    # The models of a union get their uploads as they are
+    if len(models) > 1:
+        return {alias: value for alias, value, _ in _extract_form_items(fields, form)}
+    return {alias: value async for alias, value, _ in _extract_form_body(fields, form)}
+
+
 class _FormModelOmission(Enum):
     """Whether FastAPI has given the form model body param its default because the form doesn't supply it."""
 
