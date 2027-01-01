@@ -221,6 +221,8 @@ class DividedDependants(NamedTuple):
     early_dependants: list[Dependant]
     # What runs right after the migrations. They are in `after_migrations` too
     checks_of_migrations: list[Dependant]
+    # The params of the version for the bodies that the waiting dependencies read
+    late_body_params: list[ModelField]
 
 
 def divide_dependants(
@@ -272,6 +274,7 @@ class _DependantDivider:
         # Whether every dependency from here on waits
         self._have_migrations_run = False
         self._early_dependants: list[Dependant] = []
+        self._late_body_params: list[ModelField] = []
         # The trees of the early dependencies that FastAPI would cache, by what it caches their results by
         self._cached_dependants: dict[object, Dependant] = {}
         # The numbers of the results that late dependencies need, by the ids of the early trees that give them
@@ -318,6 +321,7 @@ class _DependantDivider:
             early_names,
             self._early_dependants,
             [],
+            self._late_body_params,
         )
 
     def _waits(self, dependant: Dependant) -> bool:
@@ -344,6 +348,8 @@ class _DependantDivider:
                 before.append(child)
                 after.append(self._create_dependant_of_result(child))
         self._have_migrations_run = True
+        if not (head_dependant.use_cache and _get_result_key(head_dependant) in self._cached_dependants):
+            self._late_body_params += version_dependant.body_params
         number = next(self._numbers)
         validating = Dependant(
             path_params=version_dependant.path_params,

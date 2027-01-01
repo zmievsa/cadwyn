@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import decimal
 import functools
 import itertools
 import pickle
@@ -4103,6 +4104,20 @@ def test__keeps_everything_of__recursive_union__should_distinguish_reading_dumps
             {"value": "a"},
             _CAN_LOSE,
             id="enum as other enum",
+        ),
+        pytest.param(
+            _create_model_of_value(decimal.Decimal),
+            _create_model_of_value(int | str),
+            {"value": "5"},
+            _CAN_LOSE,
+            id="decimal as int or string",
+        ),
+        pytest.param(
+            _create_model_of_value(int | str),
+            _create_model_of_value(str),
+            {"value": "5"},
+            None,
+            id="int or string as string",
         ),
         pytest.param(
             _create_model_of_value(str),

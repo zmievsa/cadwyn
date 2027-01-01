@@ -134,14 +134,12 @@ def get_dump_validation(
     json_encoding: JsonEncoding = _NO_JSON_ENCODING,
 ) -> DumpValidation:
     try:
-        passed_on_keys = (
-            None
-            if source is None
-            else _Rewriter(cast("_Schema", source.core_schema), json_encoding=json_encoding).passed_on_keys
+        source_rewriter = (
+            None if source is None else _Rewriter(cast("_Schema", source.core_schema), json_encoding=json_encoding)
         )
         rewriter = _Rewriter(
             cast("_Schema", type_adapter.core_schema),
-            passed_on_keys,
+            source_rewriter,
             models_with_client_data,
             json_encoding=json_encoding,
         )
@@ -269,7 +267,7 @@ class _Rewriter:
     def __init__(
         self,
         schema: _Schema,
-        keys_of_source: Union[dict[str, set[str]], None] = None,
+        source: "Union[_Rewriter, None]" = None,
         models_with_client_data: frozenset[Any] = frozenset(),
         *,
         json_encoding: JsonEncoding = _NO_JSON_ENCODING,
@@ -277,9 +275,10 @@ class _Rewriter:
         super().__init__()
         # Only fields of the type that has validated the body are passed on under other keys. All other keys, e.g. the
         # ones in a `dict`, are the client's own ones, so a field that doesn't read them for the client must not do it.
-        # Each key has the ones that its value can come from
-        self._keys_of_source = keys_of_source
-        self.passed_on_keys: dict[str, set[str]] = {}
+        self._source = source
+        # The keys that the values can come from, by the types and the keys that they are passed on as
+        self.passed_on_keys: dict[Any, dict[str, set[str]]] = {}
+        self.root_types = _get_root_types(schema)
         self.has_changes = False
         self.classes: list[Any] = []
         self.models_with_extra_keys: list[type[BaseModel]] = []
@@ -398,11 +397,11 @@ class _Rewriter:
     def _add_keys(self, schema: _Schema, owner: _Owner) -> None:
         fields = [_Field(name, field, owner.config) for name, field in _iter_fields(schema)]
         if self._has_objects:
-            self._pass_on((field.name, field) for field in fields)
+            self._pass_on(owner, [(field.name, field) for field in fields])
             if schema["type"] == "model-fields" and _get_extra_behavior(schema, owner) == "allow":
                 self.models_with_extra_keys.append(owner.cls)
         if self._has_dumps:
-            self._pass_on((field.dumped_key, field) for field in fields)
+            self._pass_on(owner, [(field.dumped_key, field) for field in fields])
             for field in fields:
                 if field.schema.get("serialization_exclude"):
                     self._lose(owner, field, "it has `exclude=True`")
@@ -416,7 +415,7 @@ class _Rewriter:
             keys_of_dump = {
                 field.dumped_key
                 for field in fields
-                if [field.dumped_key] not in field.paths and self._is_passed_on(field.dumped_key, field)
+                if [field.dumped_key] not in field.paths and self._is_passed_on(field.dumped_key, field, owner)
             }
             for field in fields:
                 field.paths = [
@@ -425,7 +424,8 @@ class _Rewriter:
         if self._has_dumps:
             self._add_dumped_keys(owner, fields, others, added_keys)
         added_keys = {
-            field.name: [key for key in added_keys[field.name] if self._is_passed_on(key, field)] for field in fields
+            field.name: [key for key in added_keys[field.name] if self._is_passed_on(key, field, owner)]
+            for field in fields
         }
         # The head also gets the keys of the client for models in e.g. lists if the version doesn't change their fields
         has_client_data = owner.cls in self._models_with_client_data and not self._has_dumps
@@ -467,13 +467,23 @@ class _Rewriter:
             {key for field in fields for key in field.keys},
         )
 
-    def _pass_on(self, fields: Iterable[tuple[str, _Field]]) -> None:
+    def _pass_on(self, owner: _Owner, fields: Iterable[tuple[str, _Field]]) -> None:
+        keys = self.passed_on_keys.setdefault(owner.cls, {})
         for key, field in fields:
-            self.passed_on_keys.setdefault(key, set()).update(field.original_keys)
+            keys.setdefault(key, set()).update(field.original_keys)
 
-    def _is_passed_on(self, key: str, field: _Field) -> bool:
+    def _is_passed_on(self, key: str, field: _Field, owner: _Owner) -> bool:
         """Whether the key can have a value that the client has sent under one of the field's own keys"""
-        return self._keys_of_source is None or not self._keys_of_source.get(key, set()).isdisjoint(field.original_keys)
+        if self._source is None:
+            return True
+        keys_of_types = self._source.passed_on_keys
+        if owner.cls in keys_of_types:
+            types = {owner.cls}
+        elif owner.cls in self.root_types and self._source.root_types:
+            types = self._source.root_types
+        else:  # It can be in the place of any of them
+            types = keys_of_types.keys()
+        return any(not keys_of_types[type_].get(key, set()).isdisjoint(field.original_keys) for type_ in types)
 
     def _add_dumped_keys(
         self, owner: _Owner, fields: list[_Field], others: dict[str, list[_Field]], added_keys: dict[str, list[str]]
@@ -652,6 +662,21 @@ def _iter_fields(schema: _Schema) -> Iterator[tuple[str, _Schema]]:
         yield from fields.items()
     else:
         yield from ((field["name"], field) for field in fields if field.get("init", True))
+
+
+def _get_root_types(schema: _Schema) -> set[Any]:
+    """Return the models that the body is or that it's a list or a dict of, or nothing if it can be anything else"""
+    definitions = {
+        definition["ref"]: definition
+        for child in _iter_schemas(schema)
+        if child["type"] == "definitions"
+        for definition in child["definitions"]
+    }
+    members = list(_iter_members(schema, definitions))
+    if len(members) == 1 and (key := {"list": "items_schema", "dict": "values_schema"}.get(members[0]["type"])):
+        members = list(_iter_members(members[0].get(key, {"type": "any"}), definitions))
+    have_fields = all(member["type"] == "model" and not member.get("root_model") for member in members)
+    return {member["cls"] for member in members} if have_fields else set()
 
 
 def _iter_members(schema: _Schema, definitions: dict[str, _Schema]) -> Iterator[_Schema]:

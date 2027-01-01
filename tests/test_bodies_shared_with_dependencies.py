@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from enum import Enum
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import pytest
@@ -22,7 +23,7 @@ from pydantic import (
 
 from cadwyn import Cadwyn, VersionedAPIRouter
 from cadwyn.exceptions import CadwynStructureError
-from cadwyn_core.structure import convert_request_to_next_version_for, schema
+from cadwyn_core.structure import convert_request_to_next_version_for, enum, schema
 from cadwyn_core.structure.data import RequestInfo
 from tests.test_client_values_with_settings import create_client, with_all_settings
 
@@ -38,7 +39,7 @@ ignores_lost_fields = pytest.mark.filterwarnings("ignore:Cadwyn (loses|can lose)
 ignores_app_dependencies = pytest.mark.filterwarnings(r"ignore:The dependencies in `Cadwyn\(dependencies")
 HIDDEN = "hidden"
 # When the app refuses to start if dependencies run only once, because the dependency would lose fields
-_Refusal = Literal["never", "with a migration", "always"]
+_Refusal = Literal["never", "always"]
 
 
 class Login(BaseModel):
@@ -139,7 +140,7 @@ _ALLOWS_MORE_KEYS = schema(StrictLogin).had(config=ConfigDict(extra="ignore"))
         pytest.param(Login, Login, _HIDES_ROLE, _ADMIN, "never", id="hidden-same model"),
         pytest.param(Login, LoginWithCoupon, _HIDES_ROLE, _ADMIN, "always", id="hidden-subclass"),
         pytest.param(Login, OtherLogin, _HIDES_ROLE, _ADMIN, "always", id="hidden-other model"),
-        pytest.param(Login, Coupon, _HIDES_ROLE, _ADMIN, "with a migration", id="hidden-model without common fields"),
+        pytest.param(Login, Coupon, _HIDES_ROLE, _ADMIN, "always", id="hidden-model without common fields"),
         pytest.param(Login, AnyLogin, _HIDES_ROLE, _ADMIN, "never", id="hidden-model with extra fields"),
         pytest.param(Login, Login | Card, _HIDES_ROLE, _ADMIN, "never", id="hidden-union"),
         pytest.param(Login, dict[str, Any], _RENAMES_ROLE, _ADMIN, "never", id="renamed-dict"),
@@ -241,7 +242,7 @@ def test__body_read_by_dependency__endpoint_should_get_the_same_as_without_the_d
     assert expected.status_code == 200
     client = create(settings, Depends(read_body))
 
-    if "run_dependencies_only_once" in settings and refusal in ("always", *(["with a migration"] * has_migration)):
+    if "run_dependencies_only_once" in settings and refusal == "always":
         with pytest.raises(CadwynStructureError, match="they would lose these fields"):
             client.post("/", json=body)
         return
@@ -275,6 +276,115 @@ def test__hidden_field_checked_by_dependency__client_sends_allowed_value__check_
     client = create_client(router, settings, _HIDES_ROLE)
 
     assert client.post("/logins", json={"name": "Eve", "role": "admin"}).status_code == 403
+
+
+@ignores_lost_fields
+def test__hidden_field_of_nested_model__client_sends_it__dependency_should_get_the_default():
+    router = VersionedAPIRouter()
+
+    class Team(BaseModel):
+        owner: Login
+
+    class OwnerRole(BaseModel):
+        role: str = HIDDEN
+
+    class TeamOwner(BaseModel):
+        owner: OwnerRole
+
+    async def check_role(team: TeamOwner) -> None:
+        raise HTTPException(403, team.owner.role)
+
+    @router.post("/teams", dependencies=[Depends(check_role)])
+    async def create_team(team: Team) -> Any:
+        raise NotImplementedError
+
+    client = create_client(router, {"run_dependencies_only_once": True}, _HIDES_ROLE)
+
+    response = client.post("/teams", json={"owner": {"name": "Eve", "role": "admin"}})
+    assert (response.status_code, response.json()["detail"]) == (403, HIDDEN)
+
+
+class Language(Enum):
+    EN = "en"
+    DE = "de"
+
+
+@pytest.mark.parametrize("has_earlier_dependency", [False, True])
+@pytest.mark.parametrize("waits", [False, True])
+def test__dependency_with_own_fields__waits_because_of_earlier_dependency__app_should_not_start(
+    has_earlier_dependency: bool, waits: bool
+):
+    """The version doesn't change the body, so a dependency only loses fields of it if it can't run before the rest"""
+    router = VersionedAPIRouter()
+    coupons: list[str] = []
+
+    async def read_language(language: Language) -> None:
+        pass
+
+    async def read_coupon(login: Coupon) -> None:
+        coupons.append(login.coupon)
+
+    async def read_coupon_again(coupon: Annotated[None, Depends(read_coupon)]) -> None:
+        pass
+
+    dependencies = [Depends(read_coupon)] if has_earlier_dependency else []
+
+    @router.post(
+        "/logins",
+        dependencies=[*dependencies, *([Depends(read_language)] if waits else []), Depends(read_coupon_again)],
+    )
+    async def log_in(login: Login, language: Language) -> Any:
+        return login.name
+
+    client = create_client(router, {"run_dependencies_only_once": True}, enum(Language).didnt_have("DE"))
+
+    def log_in_with_coupon() -> Any:
+        return client.post("/logins?language=en", json={"name": "Eve", "coupon": "A"}).json()
+
+    if waits and not has_earlier_dependency:
+        with pytest.raises(CadwynStructureError, match="which has fields that Login of the endpoint doesn't have"):
+            log_in_with_coupon()
+    else:
+        assert log_in_with_coupon() == "Eve"
+        assert coupons == ["A"]
+
+
+@ignores_lost_fields
+def test__only_dependencies_declare_body__app_dependency_would_lose_fields__app_should_not_start():
+    router = VersionedAPIRouter()
+
+    async def read_login(login: Login) -> None:
+        raise NotImplementedError
+
+    async def read_coupon(login: LoginWithCoupon) -> None:
+        raise NotImplementedError
+
+    @router.post("/logins", dependencies=[Depends(read_login)])
+    async def log_in() -> Any:
+        raise NotImplementedError
+
+    settings = {"run_dependencies_only_once": True, "migrate_bodies_of_dependencies_by_schema": True}
+    client = create_client(router, settings, _HIDES_ROLE, dependencies=[Depends(read_coupon)])
+
+    with pytest.raises(CadwynStructureError, match="fields that Login of the other dependencies doesn't have"):
+        client.get("/")
+
+
+def test__app_dependency_reads_hidden_field__with_single_run__should_get_the_same_as_endpoint_without_a_warning():
+    router = VersionedAPIRouter()
+    roles: list[str] = []
+
+    async def read_role(login: LoginRole) -> None:
+        roles.append(login.role)
+
+    @router.post("/logins")
+    async def log_in(login: Login) -> Any:
+        return login.role
+
+    client = create_client(router, {"run_dependencies_only_once": True}, _HIDES_ROLE, dependencies=[Depends(read_role)])
+
+    assert client.post("/logins", json={"name": "Eve", "role": "admin"}).json() == HIDDEN
+    assert roles == [HIDDEN]
 
 
 @pytest.mark.parametrize("has_migration", [False, True])
@@ -338,6 +448,53 @@ def test__dependency_reads_the_dumped_name_from_another_key__client_sends_the_na
     assert client.post("/logins", json={"name": "Eve", "userName": "Adam"}).json() == "Eve"
     assert set(bodies[: len(bodies) // 2]) == {"nobody"}
     assert set(bodies[len(bodies) // 2 :]) == {"Adam"}
+
+
+class NestedLogin(BaseModel):
+    name: str = Field(default="nobody", validation_alias="userName")
+
+
+class LoginWithNestedOne(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    inviter: NestedLogin | None = None
+
+
+class LoginAndInviter(BaseModel):
+    name: str = Field(default="nobody", validation_alias="userName")
+    inviter: NestedLogin | None = None
+
+
+@with_all_settings
+@pytest.mark.parametrize("is_list", [False, True])
+@pytest.mark.filterwarnings("ignore:Cadwyn can't pass these fields")
+@ignores_lost_fields
+def test__nested_model_has_the_same_name_with_another_key__client_sends_the_name__dependency_should_not_get_it(
+    settings: dict[str, Any], is_list: bool
+):
+    router = VersionedAPIRouter()
+    bodies: list[LoginAndInviter] = []
+    type_of_endpoint: Any = list[LoginWithNestedOne] if is_list else LoginWithNestedOne
+    type_of_dependency: Any = list[LoginAndInviter] if is_list else LoginAndInviter
+
+    async def read_name(login: type_of_dependency) -> None:
+        bodies.append(login[0] if is_list else login)
+
+    @router.post("/logins", dependencies=[Depends(read_name)])
+    async def log_in(login: type_of_endpoint) -> Any:
+        login = login[0] if is_list else login
+        return login.name, login.inviter.name
+
+    client = create_client(router, settings, schema(NestedLogin).field("name").had(description="Old"))
+    login = {"name": "Eve", "inviter": {"userName": "Adam"}}
+
+    response = client.post("/logins", json=[login] if is_list else login)
+
+    assert bodies[-1].name == "nobody"
+    if "pass_on_fields_with_aliases" in settings:
+        assert response.json() == ["Eve", "Adam"]
+        assert bodies[-1].inviter == NestedLogin(userName="Adam")
 
 
 class LoginWithUnresolvedType(Login):

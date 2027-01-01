@@ -86,16 +86,6 @@ def find_lost_fields(source: object, reader: object) -> Union[AbstractSet[str], 
     }
 
 
-def has_none_of(source: object, reader: object) -> bool:
-    """Whether the types are models and certainly have no fields in common"""
-    model = _get_model(reader)
-    return (
-        model is not None
-        and model.model_config.get("extra") != "allow"
-        and find_lost_fields(source, model) == model.model_fields.keys()
-    )
-
-
 def _get_model(type_: object) -> Union[type[BaseModel], None]:
     members = _get_members(_resolve(type_))
     if len(members) == 1 and lenient_issubclass(members[0], BaseModel) and not issubclass(members[0], RootModel):
@@ -171,15 +161,21 @@ def _compare_unions(
     source: object, reader: object, reads_objects: Union[bool, None], compared: _Compared
 ) -> Union[bool, None]:
     members, members_of_reader = _get_members(source), _get_members(reader)
-    scalars_of_reader = list(filter(is_scalar, members_of_reader))
-    answers: set[Union[bool, None]] = set()
-    for member in members:
-        if is_scalar(member) and scalars_of_reader:
-            # Pydantic tries all of them
-            takes_values = any(_compare(member, scalar, reads_objects, compared) for scalar in scalars_of_reader)
-            answers.add(takes_values or None)
-        else:
-            answers |= {_compare(member, other, reads_objects, compared) for other in members_of_reader}
+    scalars, scalars_of_reader = [list(filter(is_scalar, types)) for types in (members, members_of_reader)]
+    answers: set[Union[bool, None]] = {
+        _compare(member, other, reads_objects, compared)
+        for member in members
+        for other in members_of_reader
+        if not (is_scalar(member) and is_scalar(other))
+    }
+    if scalars and scalars_of_reader:
+        # Pydantic prefers the type that the value already has. Otherwise, the value can be one that only another member
+        # has taken from the JSON, e.g. a `Decimal` for `int | str`
+        takes_values = set(scalars_of_reader) <= set(scalars) or all(
+            member in scalars_of_reader or all(_takes_values_of(scalar, member) for scalar in scalars_of_reader)
+            for member in scalars
+        )
+        answers.add(takes_values or None)
     # We can't tell which member the body becomes
     return answers.pop() if len(answers) == 1 else None
 

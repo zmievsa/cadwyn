@@ -250,12 +250,12 @@ class _AccountWithAliases(BaseModel):
     [
         (_TransferWithAliases, {}, [*_changed("_TransferWithAliases.account"), _SETTING]),
         (_TransferWithAliases, {"run_dependencies_only_once": True}, []),
-        # Nothing makes this one wait, so the setting doesn't help
-        (_AccountWithAliases, {}, _changed("_TransferWithAliases.account")),
-        (_AccountWithAliases, {"run_dependencies_only_once": True}, _changed("_TransferWithAliases.account")),
+        # It waits because the version changes the model of the endpoint
+        (_AccountWithAliases, {}, [*_changed("_TransferWithAliases.account"), _SETTING]),
+        (_AccountWithAliases, {"run_dependencies_only_once": True}, []),
     ],
 )
-def test__app_dependency__without_migrations__should_only_name_the_setting_if_it_helps(
+def test__app_dependency__without_migrations__should_name_the_setting_that_helps(
     router: VersionedAPIRouter, type_of_dependency: Any, settings: dict[str, bool], lines: list[str]
 ):
     _add_route(router, _TransferWithAliases)
@@ -346,6 +346,7 @@ def test__app_dependency__several_routes_and_dependencies__should_warn_once(rout
     assert _start(router, _rename_account(), check_owner) == [
         f"- check_account reads _Transfer.account, which is different in {_OLD} (['POST'] /transfers and 2 more)",
         f"- check_owner reads _Transfer.account, which is different in {_OLD} (['POST'] /transfers and 2 more)",
+        _SETTING,
     ]
 
 
@@ -460,7 +461,7 @@ def _rename_account_of_transfer() -> Any:
 def test__app_dependency__changed_type_that_is_not_in_a_model__should_warn_about_the_body(router: VersionedAPIRouter):
     _add_route(router, dict[str, _Currency])
     lines = _start(router, version_change(enum(_Currency).had(EUR="euro")), _create_dependency(dict[str, str]))
-    assert lines == _changed("the body")
+    assert lines == [*_changed("the body"), _SETTING]
 
 
 @pytest.mark.parametrize(
@@ -487,6 +488,20 @@ def test__app_dependency__embedded_bodies__should_only_warn_about_the_same_key(
         assert lines == (_migrated("_change_account") if migrates else [*_changed("_Transfer.account"), _SETTING])
     else:
         assert lines == []
+
+
+@pytest.mark.parametrize("settings", [{}, {"run_dependencies_only_once": True}])
+def test__app_dependency__embedded_bodies_with_different_models__should_not_name_the_setting(
+    router: VersionedAPIRouter, settings: dict[str, bool]
+):
+    async def check_account(body: _AccountWithAliases): ...
+
+    @router.post("/transfers")
+    async def post(body: _TransferWithAliases, second: Annotated[str, Body()]): ...
+
+    change = version_change(schema(_TransferWithAliases).field("account").had(validation_alias="account_id"))
+    # Every param of an embedded body gets what the client has sent, so nothing makes the dependency wait
+    assert _start(router, change, check_account, **settings) == _changed("_TransferWithAliases.account")
 
 
 def test__app_dependency__form_param__should_warn_if_a_migration_can_change_it(router: VersionedAPIRouter):

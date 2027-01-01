@@ -53,7 +53,7 @@ The migrations run right before the first dependency that needs them, or right b
 
 * one of its own parameters has a model or an enum that the version changes. It then gets your HEAD model, so its code only has to know that one
 * one of its own parameters reads the body or the form, and the request has a migration, because the migration can change every part of it
-* one of its own parameters reads the body that the endpoint declares, and the version changes the endpoint's model. So a check of a field that the version hides sees what your endpoint gets, and not what the client has sent for it. This doesn't apply to a model that has no fields in common with the endpoint's one
+* one of its own parameters reads the body that the endpoint declares, and the version changes the endpoint's model. So a check of a field that the version hides sees what your endpoint gets, and not what the client has sent for it
 * only HEAD has it, because `endpoint().had(dependencies=[...])` gives the version other ones
 
 FastAPI runs what a dependency depends on before the dependency itself, so that also runs before the migrations, unless it needs them too.
@@ -192,7 +192,7 @@ class RenameCountToQuantity(VersionChange):
         request.body["quantity"] = request.body.pop("count")
 ```
 
-A dependency can also declare only the fields that it needs, such as `class OrderOwner(BaseModel): owner_id: str`. It loses nothing if the endpoint's model has these fields with the same names and types. If its model has no fields in common with the endpoint's one, it only loses them if a migration runs. If a dependency declares a `dict`, it doesn't get the keys that the endpoint's model doesn't have, if migrations run for the route.
+A dependency can also declare only the fields that it needs, such as `class OrderOwner(BaseModel): owner_id: str`. It loses nothing if the endpoint's model has these fields with the same names and types. If a dependency declares a `dict`, it doesn't get the keys that the endpoint's model doesn't have, if migrations run for the route or a version changes that model.
 
 Cadwyn compares the names that the fields have in the JSON, also in nested models, in lists and dicts of models, and in root models. The models don't have to inherit from each other. If it can't tell whether a dependency loses something, it only [warns](#warnings-about-lost-fields).
 
@@ -276,7 +276,7 @@ Some routes can't work with the new behavior, so the app refuses to start and na
 * The endpoint is a generator that streams its response, and a version changes it. Cadwyn can't migrate streams. Return a `StreamingResponse` instead.
 * A dependency declares `current_dependency_solver`, and `run_dependencies_only_once` is on.
 * A migration by schema would run because of `migrate_bodies_of_dependencies_by_schema`, but the same version change also migrates the route by path.
-* The endpoint and its dependencies declare [several models for the same body](#several-models-for-the-same-body), and a dependency would lose fields, or only dependencies declare them and a migration by schema would run.
+* The endpoint and its dependencies declare [several models for the same body](#several-models-for-the-same-body), and a dependency would lose fields, or only dependencies declare them and a migration by schema would run or a dependency of the app would lose fields.
 
 Cadwyn 10 will also refuse to start if a route uses a [type that isn't versioned](./schema_generation.md#types-that-arent-versioned) with a model that a version changes. Cadwyn 9 only warns about it, with any settings.
 

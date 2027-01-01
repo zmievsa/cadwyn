@@ -41,7 +41,7 @@ from cadwyn_core.structure.versions._migration_targets import (
     _SchemaMigrationTarget,
 )
 
-from ._body_types import find_lost_fields, has_models, has_none_of, keeps_everything_of
+from ._body_types import find_lost_fields, has_models, keeps_everything_of
 from ._dependants import (
     are_fields_embedded,
     get_dependency_keys,
@@ -82,14 +82,6 @@ class BodyReader(NamedTuple):
         if not isinstance(type_, UnionType):
             return type_
         return Union[tuple(arg for arg in get_args(type_) if arg is not NoneType)]
-
-    def decides_what_is_read_by(self, param: ModelField) -> bool:
-        """Whether the param reads the same body, and fields of it that this one could have too"""
-        # Otherwise, FastAPI has embedded both, because an outer dependency reads another body
-        return param.name == self.field.name and not all(
-            has_none_of(field.field_info.annotation, param.field_info.annotation)
-            for field in (self.field, self.head_field)
-        )
 
     def keeps_everything_of(self, other: "BodyReader") -> Union[bool, None]:
         """Whether the data of this param has everything that the other one reads, or None if we can't tell"""
@@ -288,10 +280,11 @@ class LostFields(NamedTuple):
         if self.is_certain:
             lost_by = [reader for reader in self.readers if self.source.keeps_everything_of(reader) is False]
             source, others = _describe_types([self.source]), _describe_types(lost_by)
+            place = "the endpoint" if self.source.is_of_endpoint else "the other dependencies"
             raise CadwynStructureError(
-                f"its dependencies declare the same body as {others}, which has fields that {source} of the endpoint "
-                "doesn't have. The endpoint's type decides what request converters and dependencies get, so they would "
-                f"lose these fields. Declare a type that has all of them in the endpoint too, e.g. {others}. If "
+                f"its dependencies declare the same body as {others}, which has fields that {source} of {place} "
+                f"doesn't have. {source} decides what request converters and dependencies get, so they would lose "
+                f"these fields. Declare a type that has all of them in {place} too, e.g. {others}. If "
                 f"request converters by schema migrate {source}, pass this type to them too, or instead of {source} if "
                 "no other endpoint declares it."
             )

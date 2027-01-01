@@ -201,20 +201,10 @@ def test__request_with_body__dependency_reads_other_fields_than_endpoint__client
     async def log_in(login: Annotated[Login, Body()]) -> Any:
         return login.password, login.is_admin
 
-    async def get_code_of_login(login: Inviter) -> int:
-        return login.code
-
-    @router.post("/logins_with_codes", dependencies=[Depends(get_code_of_login)])
-    async def log_in_with_code(login: Login) -> Any:
-        return login.password, login.is_admin
-
     client = create_client(router, settings, schema(Login).field("is_admin").didnt_exist)
     login = {"name": "Eve", "password": "hunter2", "is_admin": True}
 
-    response = client.post("/logins", json={"login": login, "inviter": {"code": 1}})
-    response_with_code = client.post("/logins_with_codes", json={**login, "code": 1})
-
-    assert response.json() == response_with_code.json() == ["hunter2", False]
+    assert client.post("/logins", json={"login": login, "inviter": {"code": 1}}).json() == ["hunter2", False]
 
 
 @pytest.mark.parametrize("settings", [{"migrate_bodies_of_dependencies_by_schema": True}, CADWYN_10_BEHAVIOR])

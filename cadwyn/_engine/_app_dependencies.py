@@ -121,8 +121,19 @@ class AppDependencies:
             ]
             newer_changes += version.changes
             # With `run_dependencies_only_once`, it waits for them then
-            can_wait = bool(migrations) or self._comparisons[version.value].is_param_different(
-                field.field_info.annotation
+            is_different = self._comparisons[version.value].is_param_different
+            can_wait = (
+                bool(migrations)
+                or is_different(field.field_info.annotation)
+                or (
+                    not are_fields_embedded(
+                        [reader.head_field for reader in readers_of_versions.get(version.value, ())]
+                    )
+                    and any(
+                        reader.is_of_endpoint and is_different(reader.field.field_info.annotation)
+                        for reader in body.readers
+                    )
+                )
             )
             if can_wait and self._settings.run_dependencies_only_once:
                 continue
