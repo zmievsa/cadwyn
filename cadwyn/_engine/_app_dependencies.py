@@ -41,6 +41,8 @@ class _Body(NamedTuple):
     keys: set[str]
     # The models and enums that the version of the route reads, whatever the dependency reads
     types: set[Any]
+    # Whether the dependency gets it from the endpoint's param after the migrations, like all others that read it
+    is_shared: bool
 
 
 class AppDependencies:
@@ -126,9 +128,7 @@ class AppDependencies:
                 bool(migrations)
                 or is_different(field.field_info.annotation)
                 or (
-                    not are_fields_embedded(
-                        [reader.head_field for reader in readers_of_versions.get(version.value, ())]
-                    )
+                    body.is_shared
                     and any(
                         reader.is_of_endpoint and is_different(reader.field.field_info.annotation)
                         for reader in body.readers
@@ -151,12 +151,17 @@ class AppDependencies:
         ] or list(changes_by_migrations)
 
     def _compare_body(self, field: ModelField, readers: Sequence[BodyReader]) -> _Body:
-        body = _Body([], [], set(), set())
         alias = get_validation_alias(field)
+        fields_of_route = [reader.head_field for reader in readers]
+        fields = [*(other for _, other in self._readers), *fields_of_route]
         # Then every param reads the value of its own key
-        is_embedded = are_fields_embedded(
-            [*(other for _, other in self._readers), *(reader.head_field for reader in readers)]
+        is_embedded = are_fields_embedded(fields)
+        # FastAPI also embeds different form models, each of which reads what the client has sent
+        is_shared = not is_embedded or not (
+            are_fields_embedded(fields_of_route)
+            or are_fields_embedded([other for other in fields if get_validation_alias(other) == alias])
         )
+        body = _Body([], [], set(), set(), is_shared)
         for reader in readers:
             types = [param.field_info.annotation for param in (reader.head_field, reader.field)]
             body.types.update(_Comparison(*types, Any).types)

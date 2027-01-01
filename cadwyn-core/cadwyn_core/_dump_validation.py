@@ -278,7 +278,7 @@ class _Rewriter:
         self._source = source
         # The keys that the values can come from, by the types and the keys that they are passed on as
         self.passed_on_keys: dict[Any, dict[str, set[str]]] = {}
-        self.root_types = _get_root_types(schema)
+        self.roots = _get_roots(schema)
         self.has_changes = False
         self.classes: list[Any] = []
         self.models_with_extra_keys: list[type[BaseModel]] = []
@@ -477,12 +477,12 @@ class _Rewriter:
         if self._source is None:
             return True
         keys_of_types = self._source.passed_on_keys
-        if owner.cls in keys_of_types:
+        types: Iterable[Any] = keys_of_types.keys()  # It can be in the place of any of them
+        if owner.cls in self.roots.types and not self.roots.can_be_nested:
+            if self._source.roots.types and self._source.roots.container == self.roots.container:
+                types = self._source.roots.types
+        elif owner.cls in keys_of_types:
             types = {owner.cls}
-        elif owner.cls in self.root_types and self._source.root_types:
-            types = self._source.root_types
-        else:  # It can be in the place of any of them
-            types = keys_of_types.keys()
         return any(not keys_of_types[type_].get(key, set()).isdisjoint(field.original_keys) for type_ in types)
 
     def _add_dumped_keys(
@@ -664,8 +664,16 @@ def _iter_fields(schema: _Schema) -> Iterator[tuple[str, _Schema]]:
         yield from ((field["name"], field) for field in fields if field.get("init", True))
 
 
-def _get_root_types(schema: _Schema) -> set[Any]:
-    """Return the models that the body is or that it's a list or a dict of, or nothing if it can be anything else"""
+class _Roots(NamedTuple):
+    """The models that the body is or that it's a list or a dict of, or none if it can be anything else"""
+
+    container: Union[str, None]
+    types: set[Any]
+    # Whether they can also be deeper in the body, e.g. because they refer to themselves
+    can_be_nested: bool
+
+
+def _get_roots(schema: _Schema) -> _Roots:
     definitions = {
         definition["ref"]: definition
         for child in _iter_schemas(schema)
@@ -673,10 +681,15 @@ def _get_root_types(schema: _Schema) -> set[Any]:
         for definition in child["definitions"]
     }
     members = list(_iter_members(schema, definitions))
+    container: Union[str, None] = None
     if len(members) == 1 and (key := {"list": "items_schema", "dict": "values_schema"}.get(members[0]["type"])):
+        container = members[0]["type"]
         members = list(_iter_members(members[0].get(key, {"type": "any"}), definitions))
     have_fields = all(member["type"] == "model" and not member.get("root_model") for member in members)
-    return {member["cls"] for member in members} if have_fields else set()
+    types = {member["cls"] for member in members} if have_fields else set()
+    # Pydantic only makes definitions of the types that the body has several times
+    can_be_nested = any(child.get("cls") in types for child in _iter_schemas(list(definitions.values())))
+    return _Roots(container, types, can_be_nested)
 
 
 def _iter_members(schema: _Schema, definitions: dict[str, _Schema]) -> Iterator[_Schema]:

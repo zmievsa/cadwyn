@@ -370,6 +370,29 @@ def test__only_dependencies_declare_body__app_dependency_would_lose_fields__app_
         client.get("/")
 
 
+@ignores_lost_fields
+def test__app_dependency_reads_field_that_only_the_version_has__with_single_run__should_get_it():
+    router = VersionedAPIRouter()
+    coupons: list[str] = []
+
+    async def read_coupon(login: Coupon) -> None:
+        coupons.append(login.coupon)
+
+    @router.post("/logins")
+    async def log_in(login: Login) -> Any:
+        return login.name
+
+    client = create_client(
+        router,
+        {"run_dependencies_only_once": True},
+        schema(Login).field("coupon").existed_as(type=str, info=Field(default="none")),
+        dependencies=[Depends(read_coupon)],
+    )
+
+    assert client.post("/logins", json={"name": "Eve", "coupon": "A"}).json() == "Eve"
+    assert coupons == ["A"]
+
+
 def test__app_dependency_reads_hidden_field__with_single_run__should_get_the_same_as_endpoint_without_a_warning():
     router = VersionedAPIRouter()
     roles: list[str] = []
@@ -495,6 +518,75 @@ def test__nested_model_has_the_same_name_with_another_key__client_sends_the_name
     if "pass_on_fields_with_aliases" in settings:
         assert response.json() == ["Eve", "Adam"]
         assert bodies[-1].inviter == NestedLogin(userName="Adam")
+
+
+class LoginOfInviter(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    inviter: NestedLogin | None = None
+
+
+class Inviter(BaseModel):
+    name: str = Field(default="nobody", validation_alias="userName")
+    inviter: "Inviter | None" = None
+
+
+class LoginOfRecursiveInviter(BaseModel):
+    name: str
+    inviter: Inviter | None = None
+
+
+class RecursiveLogin(BaseModel):
+    name: str = Field(default="nobody", validation_alias=AliasChoices("name", "userName"))
+    inviter: "RecursiveLogin | None" = None
+
+
+@pytest.mark.parametrize(
+    ("type_of_endpoint", "type_of_dependency", "body", "expected"),
+    [
+        pytest.param(
+            LoginOfInviter,
+            NestedLogin,
+            {"name": "Eve", "inviter": {"userName": "Adam"}},
+            NestedLogin(),
+            id="model that the endpoint's one also has in it",
+        ),
+        pytest.param(
+            LoginOfInviter,
+            dict[str, NestedLogin],
+            {"inviter": {"userName": "Adam"}},
+            {"inviter": NestedLogin(userName="Adam")},
+            id="dict of nested models",
+        ),
+        pytest.param(
+            LoginOfRecursiveInviter,
+            RecursiveLogin,
+            {"name": "Eve", "inviter": {"userName": "Adam"}},
+            RecursiveLogin(name="Eve", inviter=RecursiveLogin(name="Adam")),
+            id="recursive model",
+        ),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:Cadwyn can lose fields")
+def test__passed_on_keys_of_nested_models__should_only_be_read_where_the_client_has_sent_them(
+    type_of_endpoint: Any, type_of_dependency: Any, body: dict[str, Any], expected: Any
+):
+    router = VersionedAPIRouter()
+    bodies: list[Any] = []
+
+    async def read_body(login: type_of_dependency) -> None:
+        bodies.append(login)
+
+    @router.post("/logins", dependencies=[Depends(read_body)])
+    async def log_in(login: type_of_endpoint) -> Any:
+        return login.inviter.name
+
+    settings = {"run_dependencies_only_once": True, "pass_on_fields_with_aliases": True}
+    changes = [schema(model).field("name").had(description="Old") for model in (NestedLogin, Inviter)]
+    client = create_client(router, settings, *changes)
+
+    assert client.post("/logins", json=body).json() == "Adam"
+    assert bodies == [expected]
 
 
 class LoginWithUnresolvedType(Login):

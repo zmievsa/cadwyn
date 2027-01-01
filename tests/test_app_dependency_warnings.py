@@ -504,6 +504,37 @@ def test__app_dependency__embedded_bodies_with_different_models__should_not_name
     assert _start(router, change, check_account, **settings) == _changed("_TransferWithAliases.account")
 
 
+@pytest.mark.parametrize("settings", [{}, {"run_dependencies_only_once": True}])
+@pytest.mark.parametrize(
+    ("type_of_endpoint", "type_of_dependency", "name_of_param"),
+    [
+        pytest.param(
+            Annotated[_TransferWithAliases, Form()], Annotated[_AccountWithAliases, Form()], "body", id="forms"
+        ),
+        pytest.param(_TransferWithAliases, Annotated[_AccountWithAliases, Body(alias="body")], "other", id="same key"),
+    ],
+)
+def test__app_dependency__makes_fastapi_embed_bodies__should_not_name_the_setting(
+    router: VersionedAPIRouter,
+    settings: dict[str, bool],
+    type_of_endpoint: Any,
+    type_of_dependency: Any,
+    name_of_param: str,
+):
+    """The dependency also gets what the client has sent if it runs only once, so a client could pass the check in it"""
+    if name_of_param == "body":
+
+        async def check_account(body: type_of_dependency): ...
+
+    else:
+
+        async def check_account(other: type_of_dependency): ...
+
+    _add_route(router, type_of_endpoint)
+    change = version_change(schema(_TransferWithAliases).field("account").had(validation_alias="account_id"))
+    assert _start(router, change, check_account, **settings) == _changed("_TransferWithAliases.account")
+
+
 def test__app_dependency__form_param__should_warn_if_a_migration_can_change_it(router: VersionedAPIRouter):
     async def check_account(account: Annotated[str, Form()]): ...
 

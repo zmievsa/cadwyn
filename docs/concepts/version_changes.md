@@ -351,7 +351,7 @@ A client of the older version can send `{"account": "of someone else", "account_
 
 * Check it in the endpoint.
 * Check it in `@router.post(..., dependencies=[...])` or in `VersionedAPIRouter(dependencies=[...])`. The second run of these dependencies gets the migrated body. If an older version has the field under another name, a check that reads the field fails with a 500 in the first run, which gets the model of that version. So let the dependency return if `current_dependency_solver` is `"fastapi"`, but never do that in `Cadwyn(dependencies=[...])`, where it would turn the check off.
-* Turn on [`run_dependencies_only_once`](./cadwyn_10_behavior.md). Then the dependencies of the app get the migrated body too, if a request migration can run or if a version changes the model that they or the endpoint declare.
+* Turn on [`run_dependencies_only_once`](./cadwyn_10_behavior.md). Then the dependencies of the app get the migrated body too, if a request migration can run if a version changes the model that they declare, or if it changes the model that the endpoint declares for the same body. The last one doesn't apply if the request has several bodies, or to forms that they read with another model than the endpoint. Cadwyn still warns about those.
 
 Cadwyn warns at startup if a dependency of the app reads something of a body that an endpoint, or another dependency of its route, reads differently in some version. There is no warning about fields that the dependency doesn't read. Cadwyn can't run your migrations to see what they change, so it looks at the names in their code:
 

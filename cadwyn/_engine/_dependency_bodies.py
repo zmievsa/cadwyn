@@ -85,19 +85,17 @@ class BodyReader(NamedTuple):
 
     def keeps_everything_of(self, other: "BodyReader") -> Union[bool, None]:
         """Whether the data of this param has everything that the other one reads, or None if we can't tell"""
-        # The version can have other names of fields than an outer param, which has the types of the head
         types_of_head = self.head_field.field_info.annotation, other.head_field.field_info.annotation
-        types = (
-            types_of_head if other.is_outer else (self.field.field_info.annotation, other.field.field_info.annotation)
-        )
-        answer = keeps_everything_of(*types)
+        types = self.field.field_info.annotation, other.field.field_info.annotation
+        # The version can have other names of fields than an outer param, which has the types of the head
+        answer = keeps_everything_of(*types_of_head) if other.is_outer else keeps_everything_of(*types)
         if answer is not False:
             return answer
         # Migrations can make a field of what the version has instead, e.g. under its old name. So it's only certain
-        # that a field gets lost if the head's types lose it too
+        # that a field gets lost if the types of both the version and the head lose it
         lost_fields, lost_fields_of_head = find_lost_fields(*types), find_lost_fields(*types_of_head)
         if lost_fields is None or lost_fields_of_head is None:
-            return False if keeps_everything_of(*types_of_head) is False else None
+            return False if keeps_everything_of(*types) is keeps_everything_of(*types_of_head) is False else None
         return None if lost_fields.isdisjoint(lost_fields_of_head) else False
 
 
