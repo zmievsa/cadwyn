@@ -1501,6 +1501,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#objects-that-you-return-or-raise-several-times" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Objects that you return or raise several times
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#streamingresponse-and-fileresponse-migrations" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2196,6 +2207,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#objects-that-you-return-or-raise-several-times" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Objects that you return or raise several times
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#streamingresponse-and-fileresponse-migrations" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2682,8 +2704,11 @@ Changes:
 <p>Both give the migrations empty HTTP details for the ones that you don't pass. <code>cookies</code> and <code>query_params</code> are separate from <code>headers</code>, e.g. a <code>Cookie</code> header doesn't fill <code>request.cookies</code>. Headers need Starlette, which FastAPI installs: without it, you can't pass headers, migrations that use headers or the cookies of responses raise a <code>CadwynError</code>, and the <code>headers</code> of the results are <code>None</code>.</p>
 <p>A migration by schema for a model that no route uses, e.g. a message that only these functions migrate, makes a Cadwyn app that uses the same versions fail at startup. Pass <code>check_usage=False</code> to its decorator, as described in <a href="../../how_to/change_openapi_schemas/change_schema_without_endpoint/">how to change a schema that is not used in any endpoint</a>.</p>
 <p><code>migrate_response_body()</code> is the older way to migrate responses outside of routes, and it works as before. Its migrations get <code>latest_body</code> as you pass it, without turning models into data, and a response with the status code 200 whose headers and cookies it throws away, and it returns only the body. So pass it plain data, such as the result of <code>model_dump(by_alias=True)</code>: it passes objects of the HEAD models, also inside dicts and lists, to the migrations and the version's model as they are, so they can fail with a <code>ValidationError</code> or in the migrations that expect data (<a href="https://github.com/zmievsa/cadwyn/issues/651">#651</a>). <code>migrate_response()</code> takes them. See <a href="../../how_to/migrate_data_outside_of_routes/">how to migrate data outside of routes</a> to move to <code>migrate_response()</code>.</p>
+<h4 id="objects-that-you-return-or-raise-several-times">Objects that you return or raise several times<a class="headerlink" href="#objects-that-you-return-or-raise-several-times" title="Permanent link">&para;</a></h4>
+<p>An app can return the same <code>Response</code> object, or raise the same <code>HTTPException</code> object, for several requests, e.g. from a cache. Migrations change a copy of such an object if it is of one of these classes itself: <code>HTTPException</code>, <code>Response</code>, <code>JSONResponse</code>, <code>HTMLResponse</code>, <code>PlainTextResponse</code>, <code>RedirectResponse</code>, or <code>FileResponse</code>.</p>
+<p>Return or raise a new object of any other class for each request, such as <code>StreamingResponse</code> and all subclasses, including those from libraries. Otherwise, the changes that migrations make for one client can reach other clients, so one user could get the session cookie of another.</p>
 <h4 id="streamingresponse-and-fileresponse-migrations">StreamingResponse and FileResponse migrations<a class="headerlink" href="#streamingresponse-and-fileresponse-migrations" title="Permanent link">&para;</a></h4>
-<p>Migrations for the bodies of <code>fastapi.responses.StreamingResponse</code> and <code>fastapi.responses.FileResponse</code> are not directly supported yet (<a href="https://github.com/zmievsa/cadwyn/issues/125">1</a>, <a href="https://github.com/zmievsa/cadwyn/issues/126">2</a>). However, you can use <code>ResponseInfo._response</code> attribute to get access to the original <code>StreamingResponse</code> or <code>FileResponse</code> and modify it as needed within your migrations.</p>
+<p>Migrations for the bodies of <code>fastapi.responses.StreamingResponse</code> and <code>fastapi.responses.FileResponse</code> are not directly supported yet (<a href="https://github.com/zmievsa/cadwyn/issues/125">1</a>, <a href="https://github.com/zmievsa/cadwyn/issues/126">2</a>). However, you can use <code>ResponseInfo._response</code> attribute to get access to the <code>StreamingResponse</code> or <code>FileResponse</code> and modify it as needed within your migrations. It can be the object that the endpoint has returned or a copy of it, so return a new object for each request (see <a href="#objects-that-you-return-or-raise-several-times">above</a>). If the endpoint returns the same object again, tasks that you add to its <code>BackgroundTasks</code> in <code>background</code> also run for the later requests, even if <code>_response</code> is a copy, because the copy has the same <code>BackgroundTasks</code> object.</p>
 <h2 id="pydantic-rootmodel-migration-warning">Pydantic RootModel migration warning<a class="headerlink" href="#pydantic-rootmodel-migration-warning" title="Permanent link">&para;</a></h2>
 <p>Pydantic has an implementation detail: <code>pydantic.RootModel</code> instances are memoized. So the following code is going to output <code>True</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">RootModel</span>
