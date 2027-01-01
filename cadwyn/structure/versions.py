@@ -46,6 +46,7 @@ from .._utils import Sentinel
 from ._client_values import _ClientValues, _find_client_values
 from ._extra_keys import _without_extra_keys_of_fields
 from ._hidden_fields import _remove_hidden_fields
+from ._subclass_fields import _SubclassFields
 from .common import Endpoint, VersionedModel, VersionType
 from .data import (
     RequestInfo,
@@ -582,6 +583,7 @@ class VersionBundle:
         fastapi_response_dependency: FastapiResponse,
     ) -> Any:
         raised_exception = None
+        subclass_fields: Union[_SubclassFields, None] = None
         if response_param_name == _CADWYN_RESPONSE_PARAM_NAME:
             kwargs.pop(response_param_name)
         try:
@@ -661,6 +663,7 @@ class VersionBundle:
                     exclude_none=head_route.response_model_exclude_none,
                 ),
             )
+            subclass_fields = _SubclassFields(route, head_route, response_or_response_body, response_info.body)
 
         response_info = self._migrate_response(
             response_info,
@@ -668,6 +671,8 @@ class VersionBundle:
             head_route.response_model,
             head_route,
         )
+        if subclass_fields:
+            response_info.body = subclass_fields.remove(response_info.body)
 
         if isinstance(response_or_response_body, FastapiResponse):
             # a webserver (uvicorn for instance) calculates the body at the endpoint level.
