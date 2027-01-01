@@ -57,12 +57,16 @@ _MOVED_MODULES = [
             "_aliases",
             "_bundle",
             "_changes",
+            "_client_values",
             "_common",
             "_core_schema",
             "_enums",
+            "_extra_keys",
             "_json",
             "_migration_targets",
             "_migrations",
+            "_replacements",
+            "_returned_values",
         )
     ),
 ]
@@ -97,23 +101,20 @@ def test__old_name_of_moved_package__should_keep_its_public_names():
     assert cadwyn.structure.__all__ == cadwyn_core.structure.__all__
 
 
-@pytest.mark.parametrize("first_package", ["cadwyn", "cadwyn_core"])
-@pytest.mark.parametrize("name", _MOVED_MODULES)
-def test__old_name_of_moved_module__in_a_new_process__should_be_the_same_module(name: str, first_package: str):
-    second_package = "cadwyn_core" if first_package == "cadwyn" else "cadwyn"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                f"import {first_package}.{name}, {second_package}.{name}, sys; "
-                f"assert sys.modules['cadwyn.{name}'] is cadwyn.{name} is cadwyn_core.{name}"
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+@pytest.mark.parametrize(("first_package", "second_package"), [("cadwyn", "cadwyn_core"), ("cadwyn_core", "cadwyn")])
+def test__old_names_of_moved_modules__in_a_new_process__should_be_the_same_modules(
+    first_package: str, second_package: str
+):
+    # The first import of each package imports all of its modules, so only the order of the packages matters
+    code = f"""
+import importlib, sys
+import {first_package}, {second_package}
+
+for name in {_MOVED_MODULES}:
+    old, new = importlib.import_module(f"cadwyn.{{name}}"), importlib.import_module(f"cadwyn_core.{{name}}")
+    assert sys.modules[f"cadwyn.{{name}}"] is old is new, name
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
 
     assert result.returncode == 0, result.stderr
 

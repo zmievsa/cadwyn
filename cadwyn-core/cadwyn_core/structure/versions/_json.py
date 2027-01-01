@@ -32,6 +32,7 @@ from ._core_schema import (
     _get_validation_settings,
     _has_core_schema_of_types,
     _is_custom_serialization,
+    _is_validate_by_alias_ignored,
     _register_core_schema_definitions,
 )
 
@@ -560,7 +561,12 @@ def _describe_json_model(
     inner_schema = _get_unchanging_model_core_schema(model)
     # Models that allow extra keys dump the keys that they don't read, which can overwrite the dumps of their fields,
     # and the dump computes the computed fields once more, which might give other values (e.g. of a counter)
-    if inner_schema is None or _get_validation_settings(model)[2] == "allow" or model.model_computed_fields:
+    if (
+        inner_schema is None
+        or _is_validate_by_alias_ignored(model)
+        or _get_validation_settings(model)[2] == "allow"
+        or model.model_computed_fields
+    ):
         raise _UnsafeJsonValueError
     # The settings of the model apply to the members of its unions too
     if any(model.model_config.get(key) for key in _STRING_CONFIG_KEYS) and _has_core_schema_of_types(

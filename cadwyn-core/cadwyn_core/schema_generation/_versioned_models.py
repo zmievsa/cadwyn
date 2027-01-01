@@ -9,6 +9,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Union,
+    cast,
     overload,
 )
 
@@ -36,7 +37,14 @@ from cadwyn_core.structure.versions import (  # noqa: TC001 # Needed by runtime 
     VersionBundle,
 )
 from cadwyn_core.structure.versions._aliases import _rescue_model_data
+from cadwyn_core.structure.versions._client_values import (
+    _copy_sent_body,
+    _dump_client_body,
+    _hide_client_values,
+    _LatestPlace,
+)
 from cadwyn_core.structure.versions._enums import _get_lazy_item_walker, _to_head_values
+from cadwyn_core.structure.versions._extra_keys import _without_extra_keys_of_fields
 from cadwyn_core.structure.versions._json import (
     _ClientJsonStrings,
     _copy_decoded_json_strings,
@@ -45,11 +53,16 @@ from cadwyn_core.structure.versions._json import (
 )
 from cadwyn_core.structure.versions._migration_targets import _get_schema_migration_target, _no_union_member
 from cadwyn_core.structure.versions._migrations import (
-    _dump_request_body,
+    _has_newer_migrations,
     _keep_restored_dumps_of_head_models,
     _migrate_response,
     _prepare_response_content,
     _run_request_migrations,
+)
+from cadwyn_core.structure.versions._returned_values import (
+    _RESPONSE_SCHEMA_OF_ANYTHING,
+    _find_returned_values,
+    _ResponseSchema,
 )
 
 from ._annotation_transformer import (
@@ -81,6 +94,8 @@ from ._schema_generator import (
 
 if TYPE_CHECKING:
     from fastapi.routing import APIRouter
+
+    from cadwyn_core.structure.versions._core_schema import _CoreSchema
 else:
     from cadwyn_core._stand_ins import APIRouter  # noqa: TC001 # For runtime annotation introspection
 
@@ -155,11 +170,17 @@ def migrate_request(
         # `model_dump(by_alias=True)` and only the fields that the client has set. A route validates the JSON that the
         # client has sent, so objects only pass if they are of the model of the version, not by their attributes.
         _check_that_request_body_is_of_version(body, versioned_models[version], version)
+        sent_body = _copy_sent_body(body, versioned_request_model)
         validated_body = versioned_request_model.__pydantic_validator__.validate_python(body)
+        with _without_extra_keys_of_fields(validated_body):
+            dumped_body, replacements = _dump_client_body(validated_body, sent_body)
+        target = _get_schema_migration_target(latest_request_model)
+        if replacements and _has_newer_migrations(versions, version, target, None, "request"):
+            dumped_body = replacements.track(dumped_body)
         json_values_plan = _get_json_values_plan(target_model, versioned_request_model)
         client_json_strings = _ClientJsonStrings()
         request_info = _get_standalone_request_info(
-            _copy_decoded_json_strings(json_values_plan, _dump_request_body(validated_body), client_json_strings),
+            _copy_decoded_json_strings(json_values_plan, dumped_body, client_json_strings),
             headers,
             dict(cookies or {}),
             dict(query_params or {}),
@@ -168,7 +189,7 @@ def migrate_request(
             versions,
             request_info,
             version,
-            _get_schema_migration_target(latest_request_model),
+            target,
             _no_union_member,
             head_route=None,
             uploads=None,
@@ -182,8 +203,13 @@ def migrate_request(
                 [{"type": "missing", "loc": (), "msg": "Field required", "input": None}], body=None, version=version
             )
         replace_enum_members = versions._has_versioned_plain_enums
-        migrated_body = _to_head_values(
+        client_body = replacements.replace(
             request_info.body,
+            lambda: _LatestPlace([cast("_CoreSchema", target_model.__pydantic_core_schema__)]),
+            is_untouched=not has_run_migrations,
+        )
+        migrated_body = _to_head_values(
+            client_body,
             replace_enum_members=replace_enum_members,
             replay_lazy_iterators=False,
             walk_lazy_item=_get_lazy_item_walker(
@@ -201,13 +227,18 @@ def migrate_request(
         try:
             head_body = _validate_like_fastapi(target_model, migrated_body)
         except pydantic.ValidationError as exc:
-            raise CadwynHeadRequestValidationError(exc.errors(), body=request_info.body, version=version) from exc
-        return MigratedRequest(
-            body=head_body,
-            headers=_get_items_of_headers(request_info.headers),
-            cookies=request_info.cookies,
-            query_params=request_info.query_params,
-        )
+            if client_body is request_info.body:
+                raise CadwynHeadRequestValidationError(exc.errors(), body=client_body, version=version) from exc
+            errors = _hide_client_values(exc.errors(), request_info.body, ())
+        else:
+            return MigratedRequest(
+                body=head_body,
+                headers=_get_items_of_headers(request_info.headers),
+                cookies=request_info.cookies,
+                query_params=request_info.query_params,
+            )
+        # We raise it here, so that logs don't have the error of pydantic with the values of the client in it
+        raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=version)
 
 
 def _validate_like_fastapi(model: type[_ModelT], body: Any) -> _ModelT:
@@ -253,10 +284,26 @@ def migrate_response(
             content = _to_head_values(
                 content, replace_enum_members=True, replay_lazy_iterators=False, walk_lazy_item=None
             )
+        newest_models = generate_versioned_models(versions)[versions.version_values[0]]
+        response_schema = _ResponseSchema(
+            cast(
+                "_CoreSchema",
+                generate_versioned_models(versions)[version][latest_response_model].__pydantic_core_schema__,
+            ),
+            newest_models.__getitem__,
+        )
+        # Migrations can turn the response into an error, whose body has no type
+        replacements = _find_returned_values(body, content, response_schema, can_lose_type=True, exclude_unset=False)
+        target = _get_schema_migration_target(latest_response_model)
+        if replacements and _has_newer_migrations(versions, version, target, None, "response"):
+            content = replacements.track(content)
         response_info = _get_standalone_response_info(content, status_code, headers)
         versioned_response_model, migrated_body = _run_response_migrations(
             versions, latest_response_model, response_info, version, from_version=from_version
         )
+        if response_info.status_code >= 300:
+            response_schema = _RESPONSE_SCHEMA_OF_ANYTHING
+        migrated_body = replacements.replace(migrated_body, lambda: response_schema.place)
         migrated_headers = _get_items_of_headers(response_info.headers)
         if response_info.status_code >= 300:
             return MigratedResponse(body=migrated_body, status_code=response_info.status_code, headers=migrated_headers)

@@ -17,6 +17,7 @@ from pydantic import BaseModel, RootModel
 from cadwyn_core._utils import (
     is_same_value,
 )
+from cadwyn_core.structure.versions._client_values import _unwrap_default_factory
 from cadwyn_core.structure.versions._core_schema import (
     _CORE_SCHEMA_DEFINITIONS,
     _CORE_SCHEMA_ERRORS,
@@ -26,6 +27,7 @@ from cadwyn_core.structure.versions._core_schema import (
     _get_schema_shape,
     _get_validation_paths,
     _is_custom_serialization,
+    _is_validate_by_alias_ignored,
     _register_core_schema_definitions,
 )
 
@@ -300,6 +302,7 @@ def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -
             return None
         fields: list[tuple[str, str, _InputPlan]] = []
         keys_of_fields: dict[str, frozenset[Union[str, int]]] = {}
+        is_rejected_by_head = False
         for name, field in model.model_fields.items():
             paths = _get_validation_paths(model, name, field)
             dumped_key = field.serialization_alias or name
@@ -310,10 +313,14 @@ def _get_model_input_plan(model: type[BaseModel], head_model: type[BaseModel]) -
                 key = plain_keys[0]
             else:
                 return None
+            # The head would only find the value of a model's attribute by the name of the field
+            is_rejected_by_head |= field.is_required() and [name] not in paths
             keys_of_fields[name] = frozenset(path[0] for path in paths)
             plan = _get_input_plan(field_schemas[name]["schema"], head_field_schemas[name]["schema"])
             fields.append((name, key, plan))
     except _CORE_SCHEMA_ERRORS:  # pragma: no cover # FastAPI and Pydantic don't build such schemas
+        return None
+    if not is_rejected_by_head and (_is_validate_by_alias_ignored(model) or _is_validate_by_alias_ignored(head_model)):
         return None
     if any(
         key in other_keys
@@ -346,10 +353,3 @@ def _has_fields_of_head_model(model: type[BaseModel], head_model: type[BaseModel
         ):
             return False
     return True
-
-
-def _unwrap_default_factory(factory: object) -> object:
-    # Copies of models wrap the default factories of the head's models. `schema_generation` imports this module.
-    from cadwyn_core.schema_generation._callables import _CallableWrapper
-
-    return factory._original_callable if isinstance(factory, _CallableWrapper) else factory

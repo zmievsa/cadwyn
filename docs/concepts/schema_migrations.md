@@ -24,6 +24,8 @@ Cadwyn leaves SQLAlchemy and SQLModel classes unchanged when generating API vers
 
 A pydantic model can't drop a field that it inherits. So if a subclass declares a field again or changed it in a newer version, `schema(Subclass).field(...).didnt_exist` for it fails at startup with an `InvalidGenerationInstructionError` that names the parent if the parent still has the field in that version. Delete the field from the parent in the same version instead, which deletes it from all of its subclasses.
 
+Cadwyn drops the removed field from the request bodies of the older version before the request migrations run. There are cases where it can't tell what a key means and clients can still set the field, such as models with a `before` validator, unions of models, and models inside dataclasses (see [Known limitations](../theory/design_decisions.md#known-limitations)). If clients must never set the field, give the endpoint a separate model without it. Forbidding extra keys in the older version (see [Change model configuration in the older version](#change-model-configuration-in-the-older-version)) helps in many of these cases, but not in all.
+
 ## Change a field in the older version
 
 The following code sets an attribute of a field, such as a description:
@@ -60,7 +62,7 @@ Cadwyn:
 
 1. Receives a request for API version `V`
 2. Validates the request using the schemas from `V`
-3. Marshalls the unmarshalled request body into a raw data structure using `BaseModel.model_dump` with **exclude_unset=True** and without computed fields, which HEAD computes itself
+3. Marshalls the unmarshalled request body into a raw data structure using `BaseModel.model_dump` with **exclude_unset=True** and without computed fields, which HEAD computes itself. If a serializer changes a value in this dump, e.g. masks a password, the request migrations get the changed value
 4. Passes the request through all request migrations from `V` to `latest`
 5. Validates the request using HEAD schemas
 

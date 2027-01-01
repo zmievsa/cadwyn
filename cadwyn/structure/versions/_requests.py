@@ -1,4 +1,5 @@
 import functools
+import json
 from collections.abc import (
     Callable,  # noqa: TC003 # Needed by runtime annotation introspection.
 )
@@ -7,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Union,
+    cast,
 )
 
 from fastapi import BackgroundTasks, params
@@ -16,6 +18,7 @@ from fastapi.dependencies.models import Dependant
 from fastapi.dependencies.utils import solve_dependencies
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
+from pydantic_core import PydanticUndefined
 from starlette.datastructures import FormData
 
 from cadwyn._internal.context_vars import CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, CURRENT_DEPENDENCY_SOLVER_VAR
@@ -27,6 +30,12 @@ from cadwyn_core.structure.data import (
     RequestInfo,
 )
 from cadwyn_core.structure.versions._aliases import _rescue_body
+from cadwyn_core.structure.versions._client_values import (
+    _can_dump_change_values,
+    _dump_client_body,
+    _hide_client_values,
+    _LatestPlace,
+)
 from cadwyn_core.structure.versions._common import _CADWYN_REQUEST_PARAM_NAME
 from cadwyn_core.structure.versions._enums import (
     _can_body_have_lazy_iterators,
@@ -34,6 +43,7 @@ from cadwyn_core.structure.versions._enums import (
     _get_lazy_item_walker,
     _to_head_values,
 )
+from cadwyn_core.structure.versions._extra_keys import _without_extra_keys_of_fields
 from cadwyn_core.structure.versions._json import (
     _ClientJsonStrings,
     _copy_decoded_json_strings,
@@ -47,7 +57,8 @@ from cadwyn_core.structure.versions._migration_targets import (
     _raise_unknown_union_member_of_body,
     _SchemaMigrationTarget,
 )
-from cadwyn_core.structure.versions._migrations import _dump_request_body, _run_request_migrations
+from cadwyn_core.structure.versions._migrations import _has_newer_migrations, _run_request_migrations
+from cadwyn_core.structure.versions._replacements import _Replacements
 
 from ._body_inputs import _to_head_input
 from ._compat import _OMITTED_BODY
@@ -58,6 +69,7 @@ from ._forms import (
     _fastapi_got_no_body,
     _FormModelLookup,
     _FormModelOmission,
+    _get_data_of_form_model,
     _get_form_for_omitted_form_model,
     _get_form_model_lookup,
     _get_form_model_omission,
@@ -65,6 +77,7 @@ from ._forms import (
     _migrated_body_supplies_omitted_form_model,
     _unembed_form_model_errors,
 )
+from ._hidden_fields import _remove_hidden_fields
 from ._request_body import _get_body, _get_strict_content_type
 from ._uploads import (
     _get_uploads_read_by_fastapi,
@@ -74,7 +87,10 @@ from ._uploads import (
 )
 
 if TYPE_CHECKING:
+    from fastapi._compat import ModelField
+
     from cadwyn_core.structure.versions._bundle import VersionBundle
+    from cadwyn_core.structure.versions._core_schema import _CoreSchema
 
 
 async def _migrate_request(
@@ -97,6 +113,7 @@ async def _migrate_request(
     uploads_read_by_fastapi: "Union[_UploadPositions, None]",
     get_body_union_member: "Callable[[], Union[type[BaseModel], None]]",
     client_json_strings: "_ClientJsonStrings",
+    replacements: "_Replacements",
 ) -> dict[str, Any]:
     # Migrations can put new uploads into the form, which FastAPI doesn't know about
     uploads = _get_uploads_to_close(request) if request_info._form is not None else None
@@ -105,6 +122,13 @@ async def _migrate_request(
     )
     if has_run_migrations:
         client_json_strings.forget_shared_strings()
+    body = request_info.body
+    if dumped_body is not None:
+        body = replacements.replace(
+            body,
+            lambda: _LatestPlace([cast("_CoreSchema", head_dependant.body_params[0]._type_adapter.core_schema)]),
+            is_untouched=not has_run_migrations,
+        )
 
     request.scope["headers"] = tuple((key.encode(), value.encode()) for key, value in request_info.headers.items())
     del request._headers
@@ -114,7 +138,7 @@ async def _migrate_request(
     form_model_lookup = _FormModelLookup(head_dependant)
     # Request migrations got the members of the copies of enums, as they always did, but the head gets its own ones.
     # Each param that reads the body gets its own iterator over each lazy value, as in plain FastAPI.
-    body_with_head_members = _get_head_values(versions, request_info.body, route, head_dependant, head_route)
+    body_with_head_members = _get_head_values(versions, body, route, head_dependant, head_route)
     if request_info._form is not None:
         if uploads_read_by_fastapi:
             await _rewind_uploads_read_by_fastapi(request_info._form, uploads_read_by_fastapi)
@@ -133,7 +157,7 @@ async def _migrate_request(
             request, head_dependant, head_route, body_with_head_members, embed_body_fields=embed_body_fields
         )
     # A body is omitted if the request had none for FastAPI, or if a migration has set it to None
-    elif request_info.body is None and (request_info._body_is_assigned or body_is_omitted):
+    elif body is None and (request_info._body_is_assigned or body_is_omitted):
         body_for_solving = _OMITTED_BODY
     elif (  # pragma: no cover # FastAPI >= 0.158.2
         form_model_omission is _FormModelOmission.OMITTED_NEXT_TO_OTHER_FORM_PARAMS
@@ -152,7 +176,7 @@ async def _migrate_request(
         )
     elif form_model_omission is _FormModelOmission.OMITTED:  # pragma: no cover # FastAPI >= 0.158.2
         # A migration has set the body of an omitted form model. It isn't a dump, so we don't restore its aliases
-        body_for_solving = request_info.body
+        body_for_solving = body
         form_model_lookup = _get_omitted_form_model_lookup(
             head_dependant, head_route, body_for_solving, embed_body_fields=embed_body_fields
         )
@@ -185,9 +209,7 @@ async def _migrate_request(
             # The models that we replace with data can have members of copies of enums and lazy values too
             _get_head_values(
                 versions,
-                _to_head_input(
-                    route, head_dependant, head_route, request_info.body, embed_body_fields=embed_body_fields
-                ),
+                _to_head_input(route, head_dependant, head_route, body, embed_body_fields=embed_body_fields),
                 route,
                 head_dependant,
                 head_route,
@@ -219,6 +241,9 @@ async def _migrate_request(
         setattr(request, CURRENT_DEPENDENCY_SOLVER_REQUEST_ATTRIBUTE, solver_of_request)
     if result.errors:
         errors = _unembed_form_model_errors(result.errors, form_model_lookup.aliases)
+        # Apps log this error, so it must have the dumped values, e.g. the mask of a password
+        if body is not request_info.body:
+            errors = _hide_client_values(errors, request_info.body, ("body",))
         raise CadwynHeadRequestValidationError(errors, body=request_info.body, version=current_version)
     return result.values
 
@@ -258,6 +283,8 @@ async def _convert_endpoint_kwargs_to_version(
     validated_body: object = _UNKNOWN_BODY
     # The copies of the strings that the client has sent in `Json[...]` fields, by their paths in the body
     client_json_strings = _ClientJsonStrings()
+    # The values of the client that the serializers of its body have changed in the dump
+    replacements = _Replacements()
     # This is a kind of body param you get when you define a single pydantic schema in your route's body
     if (
         len(route.dependant.body_params) == 1
@@ -276,7 +303,13 @@ async def _convert_endpoint_kwargs_to_version(
         elif not isinstance(raw_body, BaseModel):
             body = raw_body
         else:
-            body = _dump_request_body(raw_body)
+            sent_body = (
+                await _get_sent_body(request, route, raw_body) if _can_dump_change_values(type(raw_body)) else None
+            )
+            with _without_extra_keys_of_fields(raw_body):
+                body, replacements = _dump_client_body(raw_body, sent_body)
+            if replacements and _has_newer_migrations(versions, api_version, request_target, head_route, "request"):
+                body = replacements.track(body)
             dumped_body = raw_body
         if body is not None:
             plan = _get_route_json_values_plan(head_dependant, route, embed_body_fields=embed_body_fields)
@@ -284,6 +317,8 @@ async def _convert_endpoint_kwargs_to_version(
     else:
         # This is for requests without body or with complex body such as form or file
         body = await _get_body(request, route.body_field, strict_content_type=_get_strict_content_type(request))
+        if body is not None:
+            body = _remove_hidden_fields(versions, api_version, route, body, embed_body_fields=embed_body_fields)
         if isinstance(body, FormData):
             uploads_read_by_fastapi = _get_uploads_read_by_fastapi(route, head_route, head_dependant, body)
 
@@ -319,12 +354,24 @@ async def _convert_endpoint_kwargs_to_version(
         uploads_read_by_fastapi=uploads_read_by_fastapi,
         get_body_union_member=get_body_union_member,
         client_json_strings=client_json_strings,
+        replacements=replacements,
     )
     # Because we re-added it into our kwargs when we did solve_dependencies
     if _CADWYN_REQUEST_PARAM_NAME in new_kwargs:
         new_kwargs.pop(_CADWYN_REQUEST_PARAM_NAME)
 
     return new_kwargs
+
+
+async def _get_sent_body(request: FastapiRequest, route: APIRoute, body: BaseModel) -> Any:
+    """Return the data that FastAPI has validated as the body, or a marker if we don't have it"""
+    if isinstance(cast("ModelField", route.body_field).field_info, params.Form):
+        return await _get_data_of_form_model(route.dependant.body_params[0], type(body), await request.form())
+    # Validators can have changed the data that FastAPI has parsed, so we parse it again
+    try:
+        return json.loads(await request.body())
+    except ValueError:
+        return PydanticUndefined
 
 
 def _get_head_values(

@@ -1,10 +1,13 @@
 dirs:
   - .
 useGitIgnore: true
-timeout: 5000
+# The Web Archive often takes longer than the default of a few seconds
+timeout: 30000
 retryCount: 3
 ignorePatterns:
   # The New Stack blocks headless browsers with a 403, although the article opens normally in a browser
   - pattern: "^https://thenewstack\\.io/"
+  # Medium often does the same
+  - pattern: "^https://([^/]+\\.)?medium\\.com/"
   # GitHub throttles headless browsers from CI runners with 504s and timeouts, so these checks fail at random
   - pattern: "^https://github\\.com/"

@@ -116,6 +116,7 @@ _MODULES_OF_FASTAPI_INTEGRATION = frozenset(
                 "_compat",
                 "_dependencies",
                 "_forms",
+                "_hidden_fields",
                 "_request_body",
                 "_requests",
                 "_responses",
@@ -195,9 +196,8 @@ def _run_without_fastapi(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.mark.parametrize(
-    "module_name",
-    [
+def test__import__without_fastapi_and_its_dependencies__should_succeed():
+    module_names = [
         "cadwyn_core",
         "cadwyn_core._asts",
         "cadwyn_core._utils",
@@ -211,10 +211,16 @@ def _run_without_fastapi(code: str) -> subprocess.CompletedProcess[str]:
         "cadwyn_core.schema_generation",
         "cadwyn_core.structure",
         "cadwyn_core.structure.versions",
-    ],
-)
-def test__import__without_fastapi_and_its_dependencies__should_succeed(module_name: str):
-    result = _run_without_fastapi(f"import {module_name}")
+    ]
+    # One process for all of them is much faster. Each import runs all of Cadwyn's modules again.
+    result = _run_without_fastapi(f"""
+    import importlib
+
+    for module_name in {module_names}:
+        for name in [name for name in sys.modules if name.partition(".")[0] in cadwyns_packages and name != "cadwyn"]:
+            del sys.modules[name]
+        importlib.import_module(module_name)
+    """)
 
     assert result.returncode == 0, result.stderr
 

@@ -1,7 +1,10 @@
 import functools
+import json
 import threading
 import warnings
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
 from inspect import iscoroutinefunction
 from logging import getLogger
@@ -38,7 +41,7 @@ from cadwyn.middleware import (
     VersionPickingMiddleware,
     _generate_api_version_dependency,
 )
-from cadwyn.route_generation import copy_route, generate_versioned_routers
+from cadwyn.route_generation import _restore_endpoint_of_limited_route, copy_route, generate_versioned_routers
 from cadwyn.routing import _RootCadwynAPIRouter
 from cadwyn.structure.versions._uploads import _UPLOADS_TO_CLOSE_SCOPE_KEY, _UploadsToClose
 from cadwyn_core.structure import VersionBundle
@@ -69,6 +72,36 @@ def _materialize_routes(routes: Sequence[BaseRoute]) -> list[BaseRoute]:
         copy_route(route, effective_route_context) if effective_route_context is not None else route
         for route, effective_route_context in _iter_routes_with_context(routes)
     ]
+
+
+def _copy_setting(value: Any) -> Any:
+    """Copy a setting of the OpenAPI document to find out later whether it has changed"""
+    # `deepcopy` can't copy all of these, e.g. `MappingProxyType` and `dict.values()`
+    if isinstance(value, Mapping):
+        return {key: _copy_setting(item) for key, item in value.items()}
+    if isinstance(value, Collection) and not isinstance(value, str | bytes):
+        return [_copy_setting(item) for item in value]
+    try:
+        return deepcopy(value)
+    except Exception:  # noqa: BLE001 # Classes can raise anything here
+        return value
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedOpenAPI:
+    openapi: dict[str, Any]
+    routes_version: int
+    # The ids of the routes only identify them while we keep the routes alive
+    routes: list[BaseRoute]
+    settings: dict[str, Any]
+
+    def is_up_to_date(self, routes_version: int, routes: list[BaseRoute], settings: dict[str, Any]) -> bool:
+        return (
+            self.routes_version == routes_version
+            # Equal routes can still have different docs, and the list can be changed without changing `routes_version`
+            and [*map(id, self.routes)] == [*map(id, routes)]
+            and self.settings == settings
+        )
 
 
 class _RootRouterAttribute:
@@ -295,6 +328,7 @@ class Cadwyn(FastAPI):
             "generate_unique_id_function": generate_unique_id_function,
             "strict_content_type": strict_content_type,
         }
+        self._cached_openapis: dict[str, _CachedOpenAPI] = {}
         self.api_version_format = api_version_format
         self._api_version_location: APIVersionLocation = api_version_location
         self._api_version_has_default_value = api_version_default_value is not None
@@ -318,6 +352,7 @@ class Cadwyn(FastAPI):
             assert_never(default_version_example)
         self.router = _RootCadwynAPIRouter(
             **self._kwargs_to_router,
+            form_limits=self.router.form_limits,
             on_startup=on_startup,
             on_shutdown=on_shutdown,
             lifespan=lifespan,
@@ -453,9 +488,11 @@ class Cadwyn(FastAPI):
 
         is_versioned = version is not None and version in self.router.versioned_routers
         if is_versioned:
-            routes = self.router.versioned_routers[version].routes
+            router: APIRouter = self.router.versioned_routers[version]
+            routes = router.routes
             formatted_version = version
         elif version == "unversioned" and self._there_are_public_unversioned_routes():
+            router = self.router
             routes = self.router.unversioned_routes
             formatted_version = "unversioned"
         else:
@@ -464,34 +501,66 @@ class Cadwyn(FastAPI):
                 detail=f"OpenApi file with version `{version}` not found",
             )
 
+        openapi = self._get_openapi(router, routes, formatted_version, is_versioned=is_versioned)
+
         # Add root path to servers when mounted as sub-app or proxy is used
-        servers = self.servers
-        server_urls = {server_data.get("url") for server_data in servers}
+        server_urls = {server_data.get("url") for server_data in self.servers}
         root_path = self._extract_root_path(req)
         if root_path and root_path not in server_urls and self.root_path_in_servers:
-            # A new list for each request, like in FastAPI, because the next one can have another root path
-            servers = [{"url": root_path}, *servers]
+            # A new dict and list for each request, like in FastAPI, because the next one can have another root path
+            servers = [{"url": root_path}, *openapi.get("servers", ())]
+            # The servers go after `openapi` and `info`, like the configured ones
+            fields_in_order = dict.fromkeys(["openapi", "info", "servers"])
+            openapi = fields_in_order | openapi | {"servers": servers}
 
+        if self.openapi_customizer is not None:
+            # The customizer can change the dict that it gets, so it gets a copy. This is faster than `deepcopy`
+            openapi = json.loads(json.dumps(openapi))
+            openapi = self.openapi_customizer(openapi, version if is_versioned else None)
+            if not isinstance(openapi, dict):
+                raise TypeError(
+                    f"OpenAPI customizer {self.openapi_customizer!r} must return a dict, got {type(openapi).__name__}."
+                )
+        return JSONResponse(openapi)
+
+    def _get_openapi(
+        self, router: APIRouter, routes: list[BaseRoute], version: str, *, is_versioned: bool
+    ) -> dict[str, Any]:
+        """Return the OpenAPI document without anything that depends on the request. Callers must not change it.
+
+        Generating it can take seconds and blocks the event loop, so we only do it again if the routes or the settings
+        of the app have changed, like FastAPI.
+        """
+        routes_version = router._get_routes_version()
         webhook_routes = None
-        if version is not None and version in self._versioned_webhook_routers:
+        if version in self._versioned_webhook_routers:
             webhook_routes = self._versioned_webhook_routers[version].routes
+        all_routes = [*routes, *(webhook_routes or ())]
+        arguments: dict[str, Any] = {
+            "title": self.title,
+            "openapi_version": self.openapi_version,
+            "description": self.description,
+            "summary": self.summary,
+            "terms_of_service": self.terms_of_service,
+            "contact": self.contact,
+            "license_info": self.license_info,
+            "tags": self.openapi_tags,
+            "servers": self.servers,
+            "separate_input_output_schemas": self.separate_input_output_schemas,
+            "external_docs": self.openapi_external_docs,
+        }
+        # The app can change its settings in place, e.g. append to `openapi_tags`
+        settings = _copy_setting(arguments)
+        cached = self._cached_openapis.get(version)
+        if cached is not None and cached.is_up_to_date(routes_version, all_routes, settings):
+            return cached.openapi
 
-        tags = self._filter_openapi_tags(routes)
-
+        arguments["tags"] = self._filter_openapi_tags(routes)
         openapi = get_openapi(
-            title=self.title,
-            version=formatted_version,
-            openapi_version=self.openapi_version,
-            description=self.description,
-            summary=self.summary,
-            terms_of_service=self.terms_of_service,
-            contact=self.contact,
-            license_info=self.license_info,
+            **arguments,
+            version=version,
             routes=routes,
             webhooks=webhook_routes,
-            tags=tags,
-            servers=servers,
-            separate_input_output_schemas=self.separate_input_output_schemas,
         )
         # The API version header dependency of versioned routes defaults to their version so that requests
         # without the header still reach them when api_version_default_value or a custom versioning middleware
@@ -500,13 +569,8 @@ class Cadwyn(FastAPI):
         # clients generated from OpenAPI keep sending the version of the document.
         if is_versioned and self._api_version_location == "custom_header" and not self._api_version_has_default_value:
             self._mark_api_version_header_as_required_in_openapi(openapi)
-        if self.openapi_customizer is not None:
-            openapi = self.openapi_customizer(openapi, version if is_versioned else None)
-            if not isinstance(openapi, dict):
-                raise TypeError(
-                    f"OpenAPI customizer {self.openapi_customizer!r} must return a dict, got {type(openapi).__name__}."
-                )
-        return JSONResponse(openapi)
+        self._cached_openapis[version] = _CachedOpenAPI(openapi, routes_version, all_routes, settings)
+        return openapi
 
     def _mark_api_version_header_as_required_in_openapi(self, openapi: dict[str, Any]) -> None:
         # Every route of a versioned document is only reachable with this header, so we also mark it as required
@@ -617,6 +681,8 @@ class Cadwyn(FastAPI):
         # Route generation flattens FastAPI's include trees, so there is no nested tree to preserve here, and
         # Cadwyn can materialize the routes to keep the root router's version bookkeeping stable
         newly_added_routes = _materialize_routes(versioned_router.routes[route_count_before_include:])
+        for route in newly_added_routes:
+            _restore_endpoint_of_limited_route(route)
         versioned_router.routes[route_count_before_include:] = newly_added_routes
         versioned_router._mark_routes_changed()
         added_routes.extend(newly_added_routes)

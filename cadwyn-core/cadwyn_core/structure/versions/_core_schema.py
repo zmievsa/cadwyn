@@ -1,14 +1,21 @@
 from collections.abc import (
     Callable,
+    Generator,
+    Iterable,
     Iterator,
     Mapping,
 )
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from typing import (
     Any,
     TypeAlias,
     Union,
     cast,
 )
+from uuid import UUID
 
 from pydantic import AliasChoices, AliasPath, BaseModel, RootModel
 from pydantic.fields import FieldInfo
@@ -16,7 +23,22 @@ from pydantic_core import (
     PydanticCustomError,
 )
 
+_CoreSchema: TypeAlias = dict[str, Any]
+# The keys to a value in the data of a model
+_Path: TypeAlias = tuple[Union[str, int], ...]
+# Most values are of these types, so we don't look any further to be faster
+_SCALAR_TYPES = frozenset((str, int, float, bool, bytes, type(None), datetime, date, time, timedelta, UUID, Decimal))
 _UNION_SCHEMA_TYPES = frozenset(("union", "tagged-union"))
+# All keys of core schemas that have other schemas, or lists or dicts of them. Everything else is data that can look
+# like a schema, e.g. defaults, literal values, metadata, or the context of an error.
+_KEYS_OF_SCHEMAS = frozenset(
+    (
+        *("schema", "lax_schema", "strict_schema", "json_schema", "python_schema", "json_schema_input_schema"),
+        *("items_schema", "keys_schema", "values_schema", "extras_schema", "extras_keys_schema", "fields"),
+        *("choices", "steps", "definitions", "arguments_schema", "var_args_schema", "var_kwargs_schema"),
+        *("serialization", "return_schema", "computed_fields"),
+    )
+)
 
 
 def _get_schema_shape(schema: dict[str, Any]) -> object:
@@ -54,6 +76,34 @@ def _has_core_schema_of_types(schema: dict[str, Any], types: frozenset[str]) -> 
                 # Defaults, literal values, and metadata are data, not schemas
                 stack.extend(value for key, value in node.items() if key not in ("default", "expected", "metadata"))
     return False
+
+
+def _iter_nested_schemas(schemas: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Yield the schemas and the ones in them, including the ones that they refer to"""
+    stack: list[Any] = list(schemas)
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, Mapping | list | tuple) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if not isinstance(node, Mapping):
+            stack.extend(node)
+            continue
+        # The keys of other dicts can be anything, e.g. the names of the fields whose schemas they have
+        if not isinstance(node.get("type"), str):
+            stack.extend(node.values())
+            continue
+        _register_core_schema_definitions(node)
+        yield node
+        if node["type"] == "definition-ref":
+            stack.append(_get_core_schema_definition(node["schema_ref"]))
+        stack.extend(value for key, value in node.items() if key in _KEYS_OF_SCHEMAS)
+
+
+def _get_referred_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    schema = _register_core_schema_definitions(schema)
+    return _get_core_schema_definition(schema["schema_ref"]) if schema["type"] == "definition-ref" else schema
 
 
 def _get_unchanging_model_core_schema(model: type[BaseModel]) -> Union[dict[str, Any], None]:
@@ -118,6 +168,15 @@ _CHILD_SCHEMA_KEYS: dict[str, tuple[tuple[str, bool, bool], ...]] = {
 # and models by their class. This keeps the reading of core schemas linear in their size.
 _CoreSchemaUnit: TypeAlias = tuple[str, object]
 _CORE_SCHEMA_DEFINITIONS: dict[str, dict[str, Any]] = {}
+# The definitions of a class that we look at only once
+_TEMPORARY_DEFINITIONS: ContextVar[Union[dict[str, dict[str, Any]], None]] = ContextVar(
+    "_TEMPORARY_DEFINITIONS", default=None
+)
+_FIELDS_SCHEMA_TYPES = frozenset(("model-fields", "typed-dict", "dataclass-args"))
+# The keys of the child schemas that validate the same value as their parent, e.g. as a validator or a nullable does
+_KEYS_OF_SCHEMAS_OF_SAME_VALUE = ("schema", "lax_schema", "json_schema", "python_schema")
+_NO_FIELDS: _CoreSchema = {"type": "model-fields", "fields": {}}
+_ANY_SCHEMA: _CoreSchema = {"type": "any"}
 _CORE_SCHEMA_MODELS: dict[object, dict[str, Any]] = {}
 # Units are kept in the order the schema refers to them, so that the exploration order doesn't depend on hashing
 _CORE_SCHEMA_UNIT_SUMMARIES: dict[_CoreSchemaUnit, tuple[bool, tuple[_CoreSchemaUnit, ...]]] = {}
@@ -128,9 +187,29 @@ def _register_core_schema_definitions(schema: dict[str, Any]) -> dict[str, Any]:
     """Remember the definitions of a "definitions" core schema and return the schema that refers to them"""
     if schema["type"] != "definitions":
         return schema
+    temporary_definitions = _TEMPORARY_DEFINITIONS.get()
+    definitions = _CORE_SCHEMA_DEFINITIONS if temporary_definitions is None else temporary_definitions
     for definition in schema["definitions"]:
-        _CORE_SCHEMA_DEFINITIONS.setdefault(definition["ref"], definition)
+        definitions.setdefault(definition["ref"], definition)
     return schema["schema"]
+
+
+def _get_core_schema_definition(ref: str) -> dict[str, Any]:
+    temporary_definitions = _TEMPORARY_DEFINITIONS.get() or {}
+    return temporary_definitions[ref] if ref in temporary_definitions else _CORE_SCHEMA_DEFINITIONS[ref]
+
+
+@contextmanager
+def _forgetting_definitions() -> Generator[None]:
+    """Don't keep the definitions that the code in the context finds.
+
+    An endpoint can make a new class for each request, which would stay in memory with its definitions forever.
+    """
+    token = _TEMPORARY_DEFINITIONS.set({})
+    try:
+        yield
+    finally:
+        _TEMPORARY_DEFINITIONS.reset(token)
 
 
 def _do_compiled_aliases_match(field: FieldInfo, field_schema: object) -> bool:
@@ -409,6 +488,14 @@ def _is_custom_serialization(serialization: object) -> bool:
     return isinstance(serialization, dict) and serialization.get("when_used") not in ("json", "json-unless-none")
 
 
+def _is_serializer_of_pydantic(serialization: dict[str, Any]) -> bool:
+    """Whether pydantic itself has made the function that serializes the value, e.g. for URLs, paths, or IP addresses.
+
+    These only write values in another format.
+    """
+    return str(getattr(serialization.get("function"), "__module__", "")).startswith("pydantic.")
+
+
 def _get_validation_paths(model: type[BaseModel], name: str, field: FieldInfo) -> list[list[Union[str, int]]]:
     """Return the paths in the input data that the field validates, in the order Pydantic tries them"""
     alias = field.validation_alias
@@ -431,8 +518,20 @@ def _get_validation_settings(model: type[BaseModel]) -> tuple[bool, bool, str]:
     validate_by_name = config.get("validate_by_name")
     if validate_by_name is None:
         populate_by_name = config.get("populate_by_name")
-        validate_by_name = not validate_by_alias if populate_by_name is None else populate_by_name
+        if populate_by_name is None:
+            validate_by_name = not validate_by_alias
+        else:
+            validate_by_alias, validate_by_name = True, populate_by_name
     return validate_by_alias, validate_by_name, config.get("extra") or "ignore"
+
+
+def _is_validate_by_alias_ignored(model: type[BaseModel]) -> bool:
+    """Whether the model sets `validate_by_alias=False`, but pydantic ignores it because of `populate_by_name`.
+
+    Cadwyn used to treat the settings of such models as unknown. We still do where that didn't make requests fail, so
+    that endpoints don't get other values than before.
+    """
+    return model.model_config.get("validate_by_alias") is False and _get_validation_settings(model)[0]
 
 
 def _do_compiled_settings_match(model: type[BaseModel], compiled_config: object) -> bool:
@@ -445,3 +544,97 @@ def _do_compiled_settings_match(model: type[BaseModel], compiled_config: object)
         compiled_config.get("validate_by_name", False),
         compiled_config.get("extra_fields_behavior", "ignore"),
     )
+
+
+def _get_head_model(model: type[BaseModel]) -> type[BaseModel]:
+    return getattr(model, "__cadwyn_original_model__", model)
+
+
+def _iter_schemas_of_value(schema: Any) -> Iterator[_CoreSchema]:
+    """Yield the schemas that validate the value itself, without the ones around them that pass it on"""
+    # Types can refer to the same type many times, also through other ones, so we look into each of them only once
+    seen: set[tuple[str, bool]] = set()
+    to_visit: list[tuple[_CoreSchema, Any]] = [(schema, None)]
+    while to_visit:
+        schema, serialization = to_visit.pop()
+        schema = _register_core_schema_definitions(schema)
+        if _is_serialized_as_any(schema):
+            # `SerializeAsAny` can be on a reference to a model, but it matters for the model
+            serialization = schema["serialization"]
+        if schema["type"] == "definition-ref":
+            ref = schema["schema_ref"], serialization is not None
+            if ref not in seen:
+                seen.add(ref)
+                to_visit.append((_get_core_schema_definition(schema["schema_ref"]), serialization))
+            continue
+        children = _get_schemas_of_same_value(schema)
+        if not children:
+            yield schema if serialization is None else {**schema, "serialization": serialization}
+        to_visit.extend((child, serialization) for child in reversed(children))
+
+
+def _get_schemas_of_same_value(schema: _CoreSchema) -> list[_CoreSchema]:
+    """Return the schemas in the schema that validate the same value, e.g. the ones that a union chooses from"""
+    if schema["type"] in ("model", "dataclass", "json") and not schema.get("root_model"):
+        return []
+    choices = schema.get("choices", ())
+    children = [
+        *(schema[key] for key in _KEYS_OF_SCHEMAS_OF_SAME_VALUE if key in schema),
+        *schema.get("steps", ()),
+        *(choices.values() if isinstance(choices, dict) else choices),
+    ]
+    # Union choices can be `(schema, label)` tuples
+    return [child[0] if isinstance(child, tuple) else child for child in children]
+
+
+def _is_serialized_as_any(schema: _CoreSchema) -> bool:
+    """Whether pydantic serializes the value by its own type instead of the one that has validated it"""
+    return schema.get("serialization", {}).get("type") == "any"
+
+
+def _get_extras_schema(schema: _CoreSchema) -> Union[_CoreSchema, None]:
+    """Return the schema of the extra keys that a model, a dataclass, or a typed dict keeps, or None if it keeps none"""
+    fields_schema = _get_fields_schema(schema)
+    extra = fields_schema.get("extra_behavior") or schema.get("config", {}).get("extra_fields_behavior")
+    return fields_schema.get("extras_schema", _ANY_SCHEMA) if extra == "allow" else None
+
+
+def _get_fields_schema(schema: _CoreSchema) -> _CoreSchema:
+    while schema["type"] not in _FIELDS_SCHEMA_TYPES:
+        # A custom `__get_pydantic_core_schema__` can replace the fields. Root models have none and can refer to
+        # themselves.
+        schema = _NO_FIELDS if schema.get("root_model") else _get_referred_schema(schema.get("schema", _NO_FIELDS))
+    return schema
+
+
+def _iter_fields(schema: _CoreSchema) -> Iterator[tuple[str, _Path, _CoreSchema]]:
+    """Yield the name, the path in the data, and the schema of each field of a model, a dataclass, or a typed dict.
+
+    A field that reads one of several paths comes once for each of them.
+    """
+    fields = _get_fields_schema(schema)["fields"]
+    model = schema["cls"] if schema["type"] == "model" else None
+    config = schema.get("config", {})
+    for field_name, field_schema in fields.items() if isinstance(fields, dict) else enumerate(fields):
+        name = field_schema.get("name", field_name)
+        # A custom `__get_pydantic_core_schema__` can add fields that the model doesn't know
+        if model is not None and name in model.model_fields:
+            paths = _get_validation_paths(model, name, model.model_fields[name])
+        else:
+            alias = field_schema.get("validation_alias")
+            by_alias = alias is not None and config.get("validate_by_alias", True)
+            paths = cast("list[list[Union[str, int]]]", _normalize_validation_alias(alias)) if by_alias else []
+            if not by_alias or config.get("validate_by_name", False):
+                paths = [*paths, [name]]
+        for path in paths:
+            yield name, tuple(path), field_schema["schema"]
+
+
+def _get_item_schema(schema: _CoreSchema, index: int) -> Union[_CoreSchema, None]:
+    """Return the schema of the item with the index, if the value can be a list"""
+    items_schema: Any = schema.get("items_schema")
+    if schema["type"] != "tuple":
+        return items_schema
+    # The last schema of a tuple can be the one of any number of items
+    index = min(index, schema.get("variadic_item_index", index))
+    return items_schema[index] if index < len(items_schema) else None

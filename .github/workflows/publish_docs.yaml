@@ -44,6 +44,7 @@ jobs:
           restore-keys: |
             mkdocs-material-
       - uses: ./.github/actions/setup-python-uv
+      - run: uv sync --frozen --all-extras --dev
       - name: Deploy dev docs from main
         if: github.event_name == 'push'
         run: uv run mike deploy --push dev

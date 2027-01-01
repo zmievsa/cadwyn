@@ -88,7 +88,6 @@ _FASTAPI_DEVIATIONS: dict[str, str] = {
     "model_construct_with_wrong_type_in_response": (
         "Returned models are validated again by the response model, which coerces their values (#592)"
     ),
-    "field_serializer_in_request_body": "Head validates the dump of the body, which serializers changed (#682)",
     "field_serializer_in_response_model": (
         "Returned models are dumped and validated again, after serializers have changed the dump (#592)"
     ),
@@ -652,6 +651,32 @@ def _streaming_response(router: APIRouter) -> None:
         return StreamingResponse(iter(["a", "b"]), media_type="text/plain")
 
 
+def _body_over_the_limit_of_the_route(router: APIRouter) -> None:
+    @router.post(_PATH, max_body_size=10)
+    async def route(body: dict[str, str]):  # pragma: no cover # FastAPI rejects the request
+        return body
+
+
+def _body_over_the_limit_of_the_router(router: APIRouter) -> None:
+    limited_router = APIRouter(max_body_size=10)
+
+    @limited_router.post(_PATH)
+    async def route(body: dict[str, str]):  # pragma: no cover # FastAPI rejects the request
+        return body
+
+    router.include_router(limited_router)
+
+
+def _body_within_the_limit_of_the_route(router: APIRouter) -> None:
+    limited_router = APIRouter(max_body_size=1)
+
+    @limited_router.post(_PATH, max_body_size=1000)
+    async def route(body: dict[str, str]):
+        return body
+
+    router.include_router(limited_router)
+
+
 _CASES = [
     _Case("json_in_request_body", _json_in_request_body, request={"json": {"data": '"123"'}}),
     _Case("json_object_in_request_body", _json_object_in_request_body, request={"json": {"data": '{"a": 1}'}}),
@@ -769,6 +794,21 @@ _CASES = [
     _Case("http_exception", _http_exception),
     _Case("returned_json_response", _returned_json_response),
     _Case("streaming_response", _streaming_response),
+    _Case(
+        "body_over_the_limit_of_the_route",
+        _body_over_the_limit_of_the_route,
+        request={"json": {"name": "a" * 10}},
+    ),
+    _Case(
+        "body_over_the_limit_of_the_router",
+        _body_over_the_limit_of_the_router,
+        request={"json": {"name": "a" * 10}},
+    ),
+    _Case(
+        "body_within_the_limit_of_the_route",
+        _body_within_the_limit_of_the_route,
+        request={"json": {"name": "a" * 10}},
+    ),
 ]
 
 

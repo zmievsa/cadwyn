@@ -217,7 +217,7 @@ In order to solve this issue, Cadwyn uses a concept of **internal representation
 
 So all your requests get migrated to HEAD, which is the internal representation of latest, rather than the latest itself. Its data is very similar to that of latest. The same applies to your responses: instead of responding with and migrating from the latest version of your data, you use its **internal representation** which is pretty similar to the actual latest schemas.
 
-For responses, returning the internal representation is simple: return your database model or a dictionary with everything you need for all your versions. In the user address example, it is recommended to continue storing the list of addresses in the database and include a single address in a response. The latest schemas will strip it while previous schemas will be able to use it.
+For responses, returning the internal representation is simple: return your database model or a dictionary with everything you need for all your versions. In the user address example, it is recommended to continue storing the list of addresses in the database and include a single address in a response. The latest schemas will strip it while previous schemas will be able to use it. If a schema has `extra="allow"`, Cadwyn leaves out the additional fields of a returned model where the schema of the client's version doesn't have them, like FastAPI does. Dictionaries keep all of their keys then.
 
 ```python
 {! ./docs_src/concepts/version_changes/block009.py [ln:18-] !}
@@ -263,9 +263,15 @@ A migration by schema for a model that no route uses, e.g. a message that only t
 
 `migrate_response_body()` is the older way to migrate responses outside of routes, and it works as before. Its migrations get `latest_body` as you pass it, without turning models into data, and a response with the status code 200 whose headers and cookies it throws away, and it returns only the body. So pass it plain data, such as the result of `model_dump(by_alias=True)`: it passes objects of the HEAD models, also inside dicts and lists, to the migrations and the version's model as they are, so they can fail with a `ValidationError` or in the migrations that expect data ([#651](https://github.com/zmievsa/cadwyn/issues/651)). `migrate_response()` takes them. See [how to migrate data outside of routes](../how_to/migrate_data_outside_of_routes.md) to move to `migrate_response()`.
 
+#### Objects that you return or raise several times
+
+An app can return the same `Response` object, or raise the same `HTTPException` object, for several requests, e.g. from a cache. Migrations change a copy of such an object if it is of one of these classes itself: `HTTPException`, `Response`, `JSONResponse`, `HTMLResponse`, `PlainTextResponse`, `RedirectResponse`, or `FileResponse`.
+
+Return or raise a new object of any other class for each request, such as `StreamingResponse` and all subclasses, including those from libraries. Otherwise, the changes that migrations make for one client can reach other clients, so one user could get the session cookie of another.
+
 #### StreamingResponse and FileResponse migrations
 
-You can use `ResponseInfo._response` attribute to access the original `StreamingResponse` or `FileResponse` and modify it as needed within your migrations.
+You can use `ResponseInfo._response` attribute to access the original `StreamingResponse` or `FileResponse` and modify it as needed within your migrations. It can be the object that the endpoint has returned or a copy of it, so return a new object for each request (see [above](#objects-that-you-return-or-raise-several-times)). If the endpoint returns the same object again, tasks that you add to its `BackgroundTasks` in `background` also run for the later requests, even if `_response` is a copy, because the copy has the same `BackgroundTasks` object.
 
 ## Pydantic RootModel migration warning
 
@@ -298,6 +304,8 @@ To avoid this, you can use the `cadwyn.current_dependency_solver` dependency whi
 But most of your dependencies will not need this as they should not have side effects or network calls within them.
 
 Dependencies that read uploaded files or change their position (e.g. to skip a header) need care: both runs operate on the same files. Perform such operations during the run that gives your endpoint its arguments, i.e. when `current_dependency_solver` equals `"cadwyn"`, or `"fastapi"` for requests that Cadwyn doesn't migrate (requests without an API version). Before the `"cadwyn"` run, Cadwyn moves the files that FastAPI has read for `bytes` params back to their start, so a file that a dependency has moved only in the `"fastapi"` run can be moved back.
+
+Dependencies in `Cadwyn(dependencies=[...])` are different: they run once, before the migrations, and they read the client's body with your HEAD schemas in every version. If an older version has another key for a field, they get another value than your endpoint, or none. So don't check the body there, e.g. whether an account belongs to the user. Do it in the endpoint, in `@router.post(..., dependencies=[...])`, or in `VersionedAPIRouter(dependencies=[...])`, whose second run gets the migrated body. If an older version has the field under another name, a check that reads the field fails with a 500 in the first run, which gets the model of that version. So let the dependency return if `current_dependency_solver` is `"fastapi"`, but never do that in `Cadwyn(dependencies=[...])`, where it would turn the check off.
 
 ### Background tasks added by dependencies
 

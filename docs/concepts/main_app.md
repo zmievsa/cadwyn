@@ -53,7 +53,7 @@ For example, add a component used by a client SDK even though no endpoint refere
 {! ./docs_src/concepts/main_app/block005.py !}
 ```
 
-Return the edited dict or a replacement dict. Any other return value, including `None`, raises a `TypeError` naming the callback; exceptions raised by the callback propagate. Each request gets a freshly generated dict, and Cadwyn does not cache customized schemas. Omitting the callback or passing `None` preserves the existing output.
+Return the edited dict or a replacement dict. Any other return value, including `None`, raises a `TypeError` naming the callback; exceptions raised by the callback propagate. Cadwyn calls the callback for each request with a new copy of the generated dict, and does not cache customized schemas. Omitting the callback or passing `None` preserves the existing output.
 
 ## Custom docs static assets
 
