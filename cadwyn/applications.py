@@ -1,4 +1,5 @@
 import inspect
+import json
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import date
@@ -183,6 +184,8 @@ class Cadwyn(FastAPI):
     ) -> None:
         self.versions = versions
         self._cadwyn_initialized = False
+        # By version: the settings and the routes that the document is for, and the document
+        self._cached_openapis: dict[str, tuple[str, list[BaseRoute], dict[str, Any]]] = {}
 
         if api_version_header_name is not None:
             warnings.warn(
@@ -454,29 +457,38 @@ class Cadwyn(FastAPI):
 
         tags = self._filter_openapi_tags(routes)
 
-        openapi = get_openapi(
-            title=self.title,
-            version=formatted_version,
-            openapi_version=self.openapi_version,
-            description=self.description,
-            summary=self.summary,
-            terms_of_service=self.terms_of_service,
-            contact=self.contact,
-            license_info=self.license_info,
-            routes=routes,
-            webhooks=webhook_routes,
-            tags=tags,
-            servers=self.servers,
-            separate_input_output_schemas=self.separate_input_output_schemas,
-        )
-        # The API version header dependency of versioned routes defaults to their version so that requests
-        # without the header still reach them when api_version_default_value or a custom versioning middleware
-        # picks their version. FastAPI therefore documents the header as optional, but without
-        # api_version_default_value the server returns a 404 for requests without it. We keep the default so that
-        # clients generated from OpenAPI keep sending the version of the document.
-        if is_versioned and self._api_version_location == "custom_header" and not self._api_version_has_default_value:
-            self._mark_api_version_header_as_required_in_openapi(openapi)
-        return JSONResponse(openapi)
+        settings: dict[str, Any] = {
+            "title": self.title,
+            "openapi_version": self.openapi_version,
+            "description": self.description,
+            "summary": self.summary,
+            "terms_of_service": self.terms_of_service,
+            "contact": self.contact,
+            "license_info": self.license_info,
+            "tags": tags,
+            "servers": self.servers,
+            "separate_input_output_schemas": self.separate_input_output_schemas,
+        }
+        # Generating the document can take seconds and blocks the event loop, so we only do it again after changes, like
+        # FastAPI. The ids of the routes only identify them while we keep the routes alive.
+        settings_key = json.dumps(settings, default=repr)
+        all_routes = [*routes, *(route for route, _ in _iter_routes_with_context(routes)), *(webhook_routes or ())]
+        cached = self._cached_openapis.get(formatted_version)
+        if cached is None or cached[0] != settings_key or [*map(id, cached[1])] != [*map(id, all_routes)]:
+            openapi = get_openapi(version=formatted_version, routes=routes, webhooks=webhook_routes, **settings)
+            # The API version header dependency of versioned routes defaults to their version so that requests
+            # without the header still reach them when api_version_default_value or a custom versioning middleware
+            # picks their version. FastAPI therefore documents the header as optional, but without
+            # api_version_default_value the server returns a 404 for requests without it. We keep the default so that
+            # clients generated from OpenAPI keep sending the version of the document.
+            if (
+                is_versioned
+                and self._api_version_location == "custom_header"
+                and not self._api_version_has_default_value
+            ):
+                self._mark_api_version_header_as_required_in_openapi(openapi)
+            cached = self._cached_openapis[formatted_version] = settings_key, all_routes, openapi
+        return JSONResponse(cached[2])
 
     def _mark_api_version_header_as_required_in_openapi(self, openapi: dict[str, Any]) -> None:
         # Every route of a versioned document is only reachable with this header, so we also mark it as required
