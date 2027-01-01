@@ -37,7 +37,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum, Flag, FlagBoundary, IntEnum, StrEnum
 from io import BufferedRandom, BytesIO, FileIO, RawIOBase, StringIO, UnsupportedOperation
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Literal, Optional, Self, TypeVar, Union, cast
 from uuid import UUID
 
@@ -1373,9 +1373,32 @@ async def _read_json_body(request: Request) -> None:
         await request.json()
 
 
-@pytest.mark.parametrize(
-    "endpoint",
-    [
+def _get_responses_to_every_body(
+    client: TestClient,
+    endpoints: Sequence[FunctionType],
+    contents: Sequence[bytes],
+    all_headers: Sequence[dict[str, str]],
+) -> dict[tuple[str, bytes, str | None], tuple[int, Any]]:
+    """Return what the client gets for every body with each of the headers from endpoints that are at their names.
+
+    One app for all of them is much faster than a test and its apps for each of them.
+    """
+    responses: dict[tuple[str, bytes, str | None], tuple[int, Any]] = {}
+    for endpoint, content, headers in itertools.product(endpoints, contents, all_headers):
+        response = client.post(f"/{endpoint.__name__}", content=content, headers=headers)
+        responses[endpoint.__name__, content, headers.get("content-type")] = (response.status_code, response.json())
+    return responses
+
+
+# FastAPI only parses bodies without a content type as JSON with `strict_content_type=False`
+@pytest.mark.parametrize("strict_content_type", [True, False])
+# Starlette caches the JSON that a dependency parses, which must not change how Cadwyn sees the body
+@pytest.mark.parametrize("dependencies", [[], [Depends(_read_json_body)]])
+def test__request_body_parsing__omitted_null_and_present_bodies__should_be_handled_as_in_fastapi(
+    create_versioned_clients: CreateVersionedClients, strict_content_type: bool, dependencies: list[Any]
+):
+    # FastAPI 0.151.0 and newer validate a JSON null body as None and apply defaults only to omitted bodies
+    endpoints = [
         _nullable_body_with_default,
         _required_nullable_body,
         _non_nullable_body_with_default,
@@ -1385,34 +1408,18 @@ async def _read_json_body(request: Request) -> None:
         _optional_file,
         _validated_body_with_default,
         _validated_required_body,
-    ],
-)
-@pytest.mark.parametrize("content", [b"", b"null", b'{"a": 1}'])
-@pytest.mark.parametrize("headers", [{"content-type": "application/json"}, {}])
-# FastAPI only parses bodies without a content type as JSON with `strict_content_type=False`
-@pytest.mark.parametrize("strict_content_type", [True, False])
-# Starlette caches the JSON that a dependency parses, which must not change how Cadwyn sees the body
-@pytest.mark.parametrize("dependencies", [[], [Depends(_read_json_body)]])
-def test__request_body_parsing__omitted_null_and_present_bodies__should_be_handled_as_in_fastapi(
-    create_versioned_clients: CreateVersionedClients,
-    test_path: Literal["/test"],
-    endpoint: Callable[..., Coroutine[Any, Any, dict[str, Any]]],
-    content: bytes,
-    headers: dict[str, str],
-    strict_content_type: bool,
-    dependencies: list[Any],
-):
-    # FastAPI 0.151.0 and newer validate a JSON null body as None and apply defaults only to omitted bodies
+    ]
     router = VersionedAPIRouter(strict_content_type=strict_content_type)
-    router.post(test_path, dependencies=dependencies)(endpoint)
     fastapi_app = fastapi.FastAPI(strict_content_type=strict_content_type)
-    fastapi_app.post(test_path, dependencies=dependencies)(endpoint)
+    for endpoint, app_or_router in itertools.product(endpoints, (router, fastapi_app)):
+        app_or_router.post(f"/{endpoint.__name__}", dependencies=dependencies)(endpoint)
     clients = create_versioned_clients(version_change(), router=router)
+    requests = (endpoints, [b"", b"null", b'{"a": 1}'], [{"content-type": "application/json"}, {}])
 
-    expected = TestClient(fastapi_app).post(test_path, content=content, headers=headers)
+    expected = _get_responses_to_every_body(TestClient(fastapi_app), *requests)
+
     for version_client in clients.values():
-        response = version_client.post(test_path, content=content, headers=headers)
-        assert (response.status_code, response.json()) == (expected.status_code, expected.json())
+        assert _get_responses_to_every_body(version_client, *requests) == expected
 
 
 class _NameModel(BaseModel):
@@ -1465,9 +1472,12 @@ def _add_post_route(
     return router
 
 
-@pytest.mark.parametrize(
-    "endpoint",
-    [
+@pytest.mark.parametrize("strict_content_type", [True, False])
+@pytest.mark.parametrize("level", ["app", "router", "route", "included_router"])
+def test__request_body_parsing__body_without_content_type__should_be_read_as_in_fastapi(
+    strict_content_type: bool, level: str
+):
+    endpoints = [
         _optional_embedded_bodies,
         _required_embedded_bodies,
         _optional_embedded_body,
@@ -1477,40 +1487,29 @@ def _add_post_route(
         _optional_form_fields,
         _aliased_body,
         _body_in_dependency,
-    ],
-)
-@pytest.mark.parametrize(
-    "content",
-    [b"", b"null", b"[1]", b'"hello"', b'{"name": "n", "age": 1, "payload": {"name": "p"}}', b'{"name": '],
-)
-# FastAPI treats an empty content type like none
-@pytest.mark.parametrize("headers", [{}, {"content-type": ""}], ids=["no_content_type", "empty_content_type"])
-@pytest.mark.parametrize("strict_content_type", [True, False])
-@pytest.mark.parametrize("level", ["app", "router", "route", "included_router"])
-def test__request_body_parsing__body_without_content_type__should_be_read_as_in_fastapi(
-    test_path: Literal["/test"],
-    endpoint: Callable[..., Coroutine[Any, Any, dict[str, Any]]],
-    content: bytes,
-    headers: dict[str, str],
-    strict_content_type: bool,
-    level: str,
-):
+    ]
+    contents = [b"", b"null", b"[1]", b'"hello"', b'{"name": "n", "age": 1, "payload": {"name": "p"}}', b'{"name": ']
+    # FastAPI treats an empty content type like none
+    requests = (endpoints, contents, [{}, {"content-type": ""}])
     # True is the default of both apps
     app_strict_content_type = strict_content_type if level == "app" else True
     fastapi_app = fastapi.FastAPI(strict_content_type=app_strict_content_type)
-    fastapi_app.include_router(_add_post_route(APIRouter(), test_path, endpoint, strict_content_type, level))
     app = Cadwyn(
         versions=VersionBundle(Version("2001-01-01", version_change()), Version("2000-01-01")),
         strict_content_type=app_strict_content_type,
     )
-    app.generate_and_include_versioned_routers(
-        _add_post_route(VersionedAPIRouter(), test_path, endpoint, strict_content_type, level)
-    )
+    versioned_routers: list[Any] = []
+    for endpoint in endpoints:
+        path = f"/{endpoint.__name__}"
+        fastapi_app.include_router(_add_post_route(APIRouter(), path, endpoint, strict_content_type, level))
+        versioned_routers.append(_add_post_route(VersionedAPIRouter(), path, endpoint, strict_content_type, level))
+    app.generate_and_include_versioned_routers(*versioned_routers)
 
-    expected = TestClient(fastapi_app).post(test_path, content=content, headers=headers)
+    expected = _get_responses_to_every_body(TestClient(fastapi_app), *requests)
+
     for version in ("2000-01-01", "2001-01-01"):
-        response = TestClient(app).post(test_path, content=content, headers={**headers, "x-api-version": version})
-        assert (response.status_code, response.json()) == (expected.status_code, expected.json())
+        client = TestClient(app, headers={"x-api-version": version})
+        assert _get_responses_to_every_body(client, *requests) == expected
 
 
 @pytest.mark.parametrize(
