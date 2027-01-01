@@ -5,6 +5,7 @@ from functools import cached_property
 from logging import getLogger
 from typing import Any, Union
 
+import fastapi.routing
 from fastapi.routing import APIRouter
 from starlette.datastructures import URL
 from starlette.responses import RedirectResponse
@@ -18,6 +19,14 @@ from cadwyn.middleware import APIVersionFormat
 from cadwyn.structure.common import VersionType
 
 _logger = getLogger(__name__)
+
+
+def _update_scope(scope: Scope, child_scope: Scope) -> None:
+    # FastAPI has `form_limits` since 0.165.0 and keeps the ones of the outer routers in the scope
+    if hasattr(fastapi.routing, "_apply_router_form_limits"):  # pragma: no cover # Depends on the version of FastAPI
+        vars(fastapi.routing)["_update_scope"](scope, child_scope)
+    else:
+        scope.update(child_scope)
 
 
 class _RootCadwynAPIRouter(APIRouter):
@@ -142,6 +151,10 @@ class _RootCadwynAPIRouter(APIRouter):
         # It's a copy-paste from starlette.routing.Router
         # but in this version self.routes were replaced with routes from the function arguments
 
+        # FastAPI's router does this first too
+        if form_limits := getattr(self, "form_limits", None):  # pragma: no cover # Depends on the version of FastAPI
+            vars(fastapi.routing)["_apply_router_form_limits"](scope, form_limits)
+
         partial = None
         partial_scope = {}
         for route in routes:
@@ -149,7 +162,7 @@ class _RootCadwynAPIRouter(APIRouter):
             # and hand over to the matching route if found.
             match, child_scope = route.matches(scope)
             if match == Match.FULL:
-                scope.update(child_scope)
+                _update_scope(scope, child_scope)
                 await route.handle(scope, receive, send)
                 return None
             if match == Match.PARTIAL and partial is None:
@@ -160,7 +173,7 @@ class _RootCadwynAPIRouter(APIRouter):
             #  Handle partial matches. These are cases where an endpoint is
             # able to handle the request, but is not a preferred option.
             # We use this in particular to deal with "405 Method Not Allowed".
-            scope.update(partial_scope)
+            _update_scope(scope, partial_scope)
             return await partial.handle(scope, receive, send)
 
         if scope["type"] == "http" and self.redirect_slashes and scope["path"] != "/":

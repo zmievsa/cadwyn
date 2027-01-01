@@ -311,6 +311,8 @@ class Cadwyn(FastAPI):
             assert_never(default_version_example)
         self.router = _RootCadwynAPIRouter(
             **self._kwargs_to_router,
+            # FastAPI has them since 0.165.0
+            **({"form_limits": form_limits} if (form_limits := getattr(self.router, "form_limits", None)) else {}),
             on_startup=on_startup,
             on_shutdown=on_shutdown,
             lifespan=lifespan,

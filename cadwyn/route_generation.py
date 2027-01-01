@@ -1,6 +1,6 @@
 import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -15,7 +15,7 @@ from typing import (
 import fastapi.routing
 from fastapi import APIRouter
 from fastapi.datastructures import _Unset
-from fastapi.routing import APIRoute, _EffectiveRouteContext, _iter_routes_with_context
+from fastapi.routing import APIRoute, _EffectiveRouteContext, _IncludedRouter, _iter_routes_with_context
 from pydantic import BaseModel
 from starlette.routing import BaseRoute
 from typing_extensions import TypeVar, assert_never
@@ -108,11 +108,39 @@ class VersionedAPIRouter(fastapi.routing.APIRouter):
 def copy_router(router: _R) -> _R:
     router = copy(router)
     router.routes = [
-        copy_route(route, effective_route_context)
-        for route, effective_route_context in _iter_routes_with_context(router.routes)
+        _copy_route_with_form_limits(route, effective_route_context, form_limits)
+        for (route, effective_route_context), form_limits in zip(
+            _iter_routes_with_context(router.routes), _iter_inherited_form_limits(router.routes, {}), strict=True
+        )
     ]
     router._mark_routes_changed()
     return router
+
+
+def _iter_inherited_form_limits(routes: Sequence[BaseRoute], inherited: dict[str, int]) -> Iterator[dict[str, int]]:
+    """Yield the form limits of the included routers around each route of `_iter_routes_with_context`
+
+    The effective route contexts don't have these limits: FastAPI applies them when a request enters each router.
+    """
+    for route in routes:
+        if not isinstance(route, _IncludedRouter):
+            yield inherited
+            continue
+        # FastAPI has them since 0.165.0
+        form_limits = {**inherited, **getattr(route.include_context, "form_limits", {})}
+        for candidate in route.effective_candidates():
+            candidates = [candidate if isinstance(candidate, _IncludedRouter) else candidate.original_route]
+            yield from _iter_inherited_form_limits(candidates, form_limits)
+
+
+def _copy_route_with_form_limits(
+    route: _RouteT, effective_route_context: _EffectiveRouteContext | None, form_limits: dict[str, int]
+) -> _RouteT:
+    new_route = copy_route(route, effective_route_context)
+    if form_limits and isinstance(new_route, APIRoute):  # pragma: no cover # Depends on the version of FastAPI
+        vars(new_route)["form_limits"] = {**form_limits, **vars(new_route)["form_limits"]}
+        _refresh_route_app(new_route)
+    return new_route
 
 
 def copy_route(route: _RouteT, effective_route_context: _EffectiveRouteContext | None = None) -> _RouteT:
@@ -178,6 +206,10 @@ def _copy_effective_route_context_attr(attr_name: str, attr_value: Any) -> Any:
 
 def _refresh_route_app(route: APIRoute) -> None:
     route.app = fastapi.routing.request_response(route.get_route_handler())
+    # FastAPI has it since 0.164.0, and applies it around the handler, so a rebuilt app needs it too
+    max_body_size = getattr(route, "max_body_size", None)
+    if max_body_size is not None:  # pragma: no cover # Depends on the version of FastAPI
+        route.app = vars(fastapi.routing)["wrap_app_with_body_limit"](route.app, max_body_size)
 
 
 def _route_methods(route: APIRoute) -> set[str]:
