@@ -1,3 +1,4 @@
+# pyright: reportImportCycles=false
 import copy
 import dataclasses
 import functools
