@@ -5,24 +5,33 @@ on:
   pull_request:
     branches: [main, 3.x.x]
 
+# A new push makes the results of the previous one useless
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   Tests:
+    name: Tests (${{ matrix.os }}, ${{ matrix.python-version }})
     strategy:
       # Every platform reports its own result; the "CI passed" job fails if any of them fails
       fail-fast: false
       matrix:
+        # Coverage makes the tests slower, and the oldest and the newest version cover all lines together.
+        # The "Twice Daily Package Update Testing" workflow also runs the tests on macOS, whose runners can take
+        # longer to start than all of these jobs to finish.
         include:
           - os: ubuntu-latest
             python-version: "3.11"
+            coverage: true
           - os: ubuntu-latest
             python-version: "3.12"
           - os: ubuntu-latest
             python-version: "3.13"
           - os: ubuntu-latest
             python-version: "3.14"
+            coverage: true
           - os: windows-latest
-            python-version: "3.11"
-          - os: macos-latest
             python-version: "3.11"
 
     runs-on: ${{ matrix.os }}
@@ -31,10 +40,12 @@ jobs:
       - uses: ./.github/actions/setup-python-uv
         with:
           python-version: ${{ matrix.python-version }}
-      - run: tox run -e py${{ matrix.python-version }}
+      - run: tox run -e py${{ matrix.python-version }} -- -n auto --dist worksteal
+        env:
+          PYTEST: ${{ matrix.coverage && 'coverage run -m pytest' || 'pytest' }}
       - name: Upload coverage results
         uses: actions/upload-artifact@v6
-        if: matrix.os == 'ubuntu-latest' # Cross-platform coverage combination doesn't work
+        if: matrix.coverage
         with:
           name: coverage-results-${{ matrix.python-version }}
           path: .coverage*
@@ -88,13 +99,11 @@ jobs:
           pattern: coverage-results-*
           merge-multiple: true
           path: .
-      - uses: actions/setup-python@v6
+      - uses: ./.github/actions/setup-python-uv
         with:
-          python-version: "3.11"
-      - run: |
-          pip install uv
-          uv pip install --system tox tox-uv
-          tox run -e coverage_report
+          # The `base_python` of `coverage_report` in `tox.ini`
+          python-version: "3.14"
+      - run: tox run -e coverage_report
       # `coverage report` above enforces 100% coverage, so an outage of Codecov must not block merges
       - name: Upload to Codecov
         uses: codecov/codecov-action@v5

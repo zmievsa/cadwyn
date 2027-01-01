@@ -25,7 +25,7 @@ def test__type_hints_of_cadwyn_core__should_resolve(first_import: str):
         # Pytest imports the package first, as a plugin
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", first_import, str(_TEST_OF_CADWYN_CORE)],
         capture_output=True,
-        text=True,
+        encoding="utf-8",  # inline-snapshot reports to pytest-xdist workers with box characters, also on Windows
         check=False,
     )
 

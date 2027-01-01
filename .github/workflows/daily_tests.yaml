@@ -9,7 +9,7 @@ on:
 jobs:
   update-dependencies-and-test:
     name: Update dependencies and run tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     env:
       # Give transient PyPI stalls more time to recover before failing the run
       UV_HTTP_RETRIES: 6
@@ -17,7 +17,12 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          # CI doesn't test macOS
+          - os: macos-latest
+            python-version: "3.11"
 
     steps:
       - uses: actions/checkout@v6
@@ -25,7 +30,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv lock --upgrade
-      - run: tox run -e py${{ matrix.python-version }}
+      - run: tox run -e py${{ matrix.python-version }} -- -n auto --dist worksteal
+        env:
+          PYTEST: pytest
 
   notify-on-failure:
     name: Notify on failure

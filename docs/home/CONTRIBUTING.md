@@ -77,6 +77,11 @@ early and print the matching `uv tool install ...` command to install it.
 Use `make lint` to run only the prek hooks. For a focused test run, use
 `uv run pytest` followed by the test path and any pytest options.
 
+CI runs the same checks, and runs the tests on all cores with
+`-n auto --dist worksteal`. Add these options to your own test runs to make them
+faster too. `make check` doesn't use them because it already runs the Python
+versions in parallel.
+
 Name tests using the `what`, `when`, `expected` convention:
 
 `test__{what}__{when}__{expected}`
