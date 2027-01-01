@@ -1,3 +1,4 @@
+# pyright: reportImportCycles=false
 import ast
 import copy
 import dataclasses

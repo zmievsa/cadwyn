@@ -1,0 +1,349 @@
+"""Clients can't set the fields that `didnt_exist` hides in their version, whatever the shape of the body is"""
+
+import copy
+from typing import Annotated, Any, Generic, Literal, Union
+
+import pytest
+from fastapi import Body, Depends, Form
+from fastapi.testclient import TestClient
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    Json,
+    RootModel,
+    model_validator,
+)
+from typing_extensions import TypeVar
+
+from cadwyn import VersionedAPIRouter
+from cadwyn.structure import convert_request_to_next_version_for, schema
+from cadwyn.structure.data import RequestInfo
+from tests.conftest import CreateVersionedClients, version_change
+
+T = TypeVar("T")
+
+
+class User(BaseModel):
+    name: str = "guest"
+    is_admin: bool = False
+
+
+class UserWithAliases(BaseModel):
+    model_config = ConfigDict(validate_by_name=True)
+
+    name: str = Field(default="guest", validation_alias="userName")
+    is_admin: bool = Field(default=False, validation_alias=AliasChoices("isAdmin", "admin"))
+
+
+class RecursiveUser(User):
+    friends: list["RecursiveUser"] = []
+
+
+class Team(BaseModel):
+    lead: User
+    deputy: Union[User, None] = None
+    guest: Union[User, str, None] = None
+    members: list[User] = []
+    by_role: dict[str, list[User]] = {}
+
+
+class Page(BaseModel, Generic[T]):
+    items: list[T]
+    is_admin: bool = False
+
+
+class Account(BaseModel):
+    kind: Literal["account"] = "account"
+    is_admin: bool = False
+
+
+class Users(RootModel[Any]):
+    root: list[User]
+
+
+class UserOrItself(RootModel[Union["UserOrItself", None]]):
+    pass
+
+
+class UserWithPath(BaseModel):
+    name: str = Field(default="guest", validation_alias=AliasPath("profile", "name"))
+    is_admin: bool = Field(default=False, validation_alias=AliasPath("profile", "is_admin"))
+
+
+class UserWithExtraKeys(User):
+    model_config = ConfigDict(extra="allow")
+
+
+class OldSettings(BaseModel):
+    theme: str = "light"
+
+
+class Settings(BaseModel):
+    theme: str = "light"
+    is_admin: bool = False
+
+
+class UserWithInit(User):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+
+class UserWithSettings(BaseModel):
+    settings: Settings
+
+
+HIDDEN: list[Any] = [
+    schema(model).field("is_admin").didnt_exist for model in (User, UserWithAliases, Page, UserWithPath)
+]
+HIDDEN.append(schema(UserWithSettings).field("settings").had(type=OldSettings))
+ADMIN = {"name": "Eve", "is_admin": True}
+EVE = {"name": "Eve"}
+
+
+@pytest.fixture(params=["older version", "HeadVersion"])
+def create_client(request: pytest.FixtureRequest, create_versioned_clients: CreateVersionedClients):
+    """Return a client of a version that hides the fields, which either an older version or all versions do"""
+
+    def create_client(router: VersionedAPIRouter, **migrations: Any) -> TestClient:
+        change = version_change(*HIDDEN)
+        if request.param == "HeadVersion":
+            clients = create_versioned_clients(
+                version_change(**migrations), head_version_changes=[change], router=router
+            )
+        else:
+            clients = create_versioned_clients(version_change(*HIDDEN, **migrations), router=router)
+        return clients["2000-01-01"]
+
+    return create_client
+
+
+SHAPES: list[Any] = [
+    (User, ADMIN, EVE),
+    (Union[User, None], ADMIN, EVE),
+    (Annotated[User, AfterValidator(lambda user: user)], ADMIN, EVE),
+    (UserWithAliases, {"userName": "Eve", "isAdmin": True, "admin": True, "is_admin": True}, {"userName": "Eve"}),
+    (UserWithInit, ADMIN, EVE),
+    (list[User], [ADMIN, {"name": "Bob"}], [EVE, {"name": "Bob"}]),
+    # The keys of dicts can be the same as the ones of fields
+    (dict[str, User], {"is_admin": ADMIN}, {"is_admin": EVE}),
+    (Users, [ADMIN], [EVE]),
+    (
+        RecursiveUser,
+        {**ADMIN, "friends": [{**ADMIN, "friends": [ADMIN]}]},
+        {**EVE, "friends": [{**EVE, "friends": [EVE]}]},
+    ),
+    (
+        Team,
+        {"lead": ADMIN, "deputy": ADMIN, "guest": ADMIN, "members": [ADMIN], "by_role": {"qa": [ADMIN]}},
+        {"lead": EVE, "deputy": EVE, "guest": EVE, "members": [EVE], "by_role": {"qa": [EVE]}},
+    ),
+    (Team, {"lead": ADMIN, "deputy": None, "guest": "Bob"}, {"lead": EVE, "deputy": None, "guest": "Bob"}),
+    # Nothing is hidden in these
+    (Account, {"is_admin": True}, {"is_admin": True}),
+    (list[UserOrItself], [None], [None]),
+    (dict[str, Any], ADMIN, ADMIN),
+]
+
+
+@pytest.mark.parametrize(("body_type", "body", "visible_body"), SHAPES)
+def test__request_with_several_body_params__client_sends_hidden_fields__migrations_and_endpoint_should_get_the_rest(
+    create_client: Any, router: VersionedAPIRouter, body_type: Any, body: Any, visible_body: Any
+):
+    bodies = []
+
+    @router.post("/users", response_model=None)
+    async def create_user(user: Annotated[body_type, Body()], reason: Annotated[int, Body()]) -> Any:
+        return repr(user)
+
+    @router.post("/embedded", response_model=None)
+    async def create_embedded_user(user: Annotated[body_type, Body(embed=True)]) -> Any:
+        return repr(user)
+
+    def migrate(request: RequestInfo) -> None:
+        bodies.append(copy.deepcopy(request.body))
+
+    client = create_client(
+        router,
+        migrate=convert_request_to_next_version_for("/users", ["POST"])(migrate),
+        migrate_embedded=convert_request_to_next_version_for("/embedded", ["POST"])(migrate),
+    )
+    # The version doesn't read these keys, but it doesn't hide them either
+    unknown = {"unknown": ADMIN, "is_admin": 1}
+
+    for path, other_params in [("/users", {"reason": "1", **unknown}), ("/embedded", unknown)]:
+        response = client.post(path, json={"user": body, **other_params})
+        expected = client.post(path, json={"user": visible_body, **other_params})
+
+        assert response.status_code == expected.status_code == 200, response.json()
+        assert response.json() == expected.json()
+        assert "is_admin=True" not in response.json() or body == visible_body
+    assert bodies == [
+        *([{"user": visible_body, "reason": "1", **unknown}] * 2),
+        *([{"user": visible_body, **unknown}] * 2),
+    ]
+
+
+@pytest.mark.parametrize(("body_type", "body", "visible_body"), SHAPES)
+def test__request_body_of_dependency__client_sends_hidden_fields__dependency_should_get_the_rest(
+    create_client: Any, router: VersionedAPIRouter, body_type: Any, body: Any, visible_body: Any
+):
+    async def get_user(user: Annotated[body_type, Body()]) -> Any:
+        return user
+
+    # Several dependencies can read the same body
+    async def get_same_user(user: Annotated[body_type, Body()]) -> Any:
+        return user
+
+    @router.post("/users", response_model=None)
+    async def create_user(user: Any = Depends(get_user), same: Any = Depends(get_same_user)) -> Any:
+        return [repr(user), repr(same)]
+
+    client = create_client(router)
+    response = client.post("/users", json=body)
+
+    assert response.status_code == 200, response.json()
+    assert response.json() == client.post("/users", json=visible_body).json()
+    assert "is_admin=True" not in response.text or body == visible_body
+
+
+def test__request_with_several_body_params__client_of_version_with_fields_sends_them__endpoint_should_get_them(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    @router.post("/users", response_model=None)
+    async def create_user(user: User, team: Team) -> Any:
+        return [user.is_admin, team.lead.is_admin]
+
+    clients = create_versioned_clients(version_change(*HIDDEN))
+    body = {"user": ADMIN, "team": {"lead": ADMIN}}
+
+    assert clients["2001-01-01"].post("/users", json=body).json() == [True, True]
+    assert clients["2000-01-01"].post("/users", json=body).json() == [False, False]
+
+
+def test__request_with_several_body_params__fields_are_nested_as_deep_as_pydantic_allows__endpoint_should_get_none(
+    create_client: Any, router: VersionedAPIRouter
+):
+    @router.post("/users")
+    async def create_user(user: RecursiveUser, unknown: Any = Body(None)) -> list[bool]:
+        flags = [user.is_admin]
+        while user.friends:
+            user = user.friends[0]
+            flags.append(user.is_admin)
+        return flags
+
+    user: dict[str, Any] = ADMIN
+    for _ in range(100):
+        user = {**ADMIN, "friends": [user]}
+    unknown: list[Any] = []
+    for _ in range(500):
+        unknown = [unknown]
+
+    response = create_client(router).post("/users", json={"user": user, "unknown": unknown})
+
+    assert response.json() == [False] * 101
+
+
+@pytest.mark.parametrize("is_in_dependency", [False, True])
+def test__form_model__client_sends_hidden_field__endpoint_should_get_the_rest(
+    create_client: Any, router: VersionedAPIRouter, is_in_dependency: bool
+):
+    async def get_user(user: Annotated[UserWithAliases, Form()]) -> UserWithAliases:
+        return user
+
+    param = Depends(get_user) if is_in_dependency else Form()
+
+    @router.post("/users")
+    async def create_user(user: Annotated[UserWithAliases, param]) -> list[Any]:
+        return [user.name, user.is_admin]
+
+    client = create_client(router)
+    form = {"userName": "Eve", "isAdmin": "true", "admin": "no"}
+
+    assert client.post("/users", data=form).json() == ["Eve", False]
+    assert client.post("/users", data={"userName": "Eve"}).json() == ["Eve", False]
+
+
+def test__dependency_override__client_sends_hidden_field__endpoint_should_get_it_only_if_override_shows_it(
+    create_client: Any, router: VersionedAPIRouter
+):
+    async def get_name(user: Annotated[Any, Body(embed=True)]) -> Any:
+        raise NotImplementedError
+
+    async def get_name_from_shown_data(user: Annotated[Account, Body(embed=True)]) -> str:
+        return user.kind
+
+    @router.post("/users")
+    async def create_user(
+        user: Annotated[User, Body(embed=True)], name: Annotated[str, Depends(get_name)]
+    ) -> list[Any]:
+        return [user.is_admin, name]
+
+    client = create_client(router)
+    client.app.dependency_overrides[get_name] = get_name_from_shown_data
+    assert client.post("/users", json={"user": ADMIN}).json() == [True, "account"]
+
+    client.app.dependency_overrides[get_name] = lambda: "Eve"
+    assert client.post("/users", json={"user": ADMIN}).json() == [False, "Eve"]
+
+
+class UserWithBeforeValidator(User):
+    @model_validator(mode="before")
+    @classmethod
+    def validate_before(cls, data: Any) -> Any:
+        return data
+
+
+class UserWithNestedPath(BaseModel):
+    user: User = Field(validation_alias=AliasPath("data", "user"))
+
+
+# The changelog names these
+@pytest.mark.parametrize(
+    ("body_type", "body"),
+    [
+        (UserWithBeforeValidator, ADMIN),
+        (Annotated[User, BeforeValidator(lambda user: user)], ADMIN),
+        (Union[User, list[User]], ADMIN),
+        (Union[User, dict[str, Any]], ADMIN),
+        (UserWithNestedPath, {"data": {"user": ADMIN}}),
+        (UserWithPath, {"profile": {"is_admin": True}}),
+        (tuple[User, ...], [ADMIN]),
+        (Json[User], '{"is_admin": true}'),
+        (UserWithSettings, {"settings": {"is_admin": True}}),
+        (UserWithExtraKeys, ADMIN),
+        # Cadwyn doesn't version the type args of generic models
+        (Page[User], {"items": [ADMIN]}),
+    ],
+)
+def test__request_with_several_body_params__cadwyn_cant_tell_what_is_hidden__endpoint_should_get_it(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter, body_type: Any, body: Any
+):
+    @router.post("/users", response_model=None)
+    async def create_user(user: Annotated[body_type, Body()], reason: Annotated[str, Body()]) -> Any:
+        return repr(user)
+
+    client = create_versioned_clients(version_change(*HIDDEN), router=router)["2000-01-01"]
+
+    assert "is_admin=True" in client.post("/users", json={"user": body, "reason": "why"}).json()
+
+
+def test__request_with_several_body_params__another_param_shows_hidden_field_of_same_data__endpoint_should_get_it(
+    create_versioned_clients: CreateVersionedClients, router: VersionedAPIRouter
+):
+    async def get_account(user: Annotated[Account, Body(embed=True)]) -> Account:
+        return user
+
+    @router.post("/users")
+    async def create_user(
+        user: Annotated[User, Body(embed=True)], account: Annotated[Account, Depends(get_account)]
+    ) -> list[bool]:
+        return [user.is_admin, account.is_admin]
+
+    client = create_versioned_clients(version_change(*HIDDEN))["2000-01-01"]
+
+    assert client.post("/users", json={"user": ADMIN}).json() == [True, True]
