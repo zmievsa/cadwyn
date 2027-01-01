@@ -2088,6 +2088,7 @@
     <span class="p">)</span>
 </code></pre></div>
 <p>A pydantic model can't drop a field that it inherits. So if a subclass declares a field again or changed it in a newer version, <code>schema(Subclass).field(...).didnt_exist</code> for it fails at startup with an <code>InvalidGenerationInstructionError</code> that names the parent if the parent still has the field in that version. Delete the field from the parent in the same version instead, which deletes it from all of its subclasses.</p>
+<p>Cadwyn drops the removed field from the request bodies of the older version before the request migrations run. There are cases where it can't tell what a key means and clients can still set the field, such as models with a <code>before</code> validator, unions of models, and models inside dataclasses (see <a href="../../theory/design_decisions/#known-limitations">Known limitations</a>). If clients must never set the field, give the endpoint a separate model without it. Forbidding extra keys in the older version (see <a href="#change-model-configuration-in-the-older-version">Change model configuration in the older version</a>) helps in many of these cases, but not in all.</p>
 <h2 id="change-a-field-in-the-older-version">Change a field in the older version<a class="headerlink" href="#change-a-field-in-the-older-version" title="Permanent link">&para;</a></h2>
 <p>The following code sets an attribute of a field, such as a description:</p>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">cadwyn</span><span class="w"> </span><span class="kn">import</span> <span class="n">VersionChange</span><span class="p">,</span> <span class="n">schema</span>
@@ -2157,7 +2158,7 @@
 <ol>
 <li>Receives a request for API version <code>V</code></li>
 <li>Validates the request using the schemas from <code>V</code></li>
-<li>Marshalls the unmarshalled request body into a raw data structure using <code>BaseModel.model_dump</code> with <strong>exclude_unset=True</strong> and without computed fields, which HEAD computes itself</li>
+<li>Marshalls the unmarshalled request body into a raw data structure using <code>BaseModel.model_dump</code> with <strong>exclude_unset=True</strong> and without computed fields, which HEAD computes itself. If a serializer changes a value in this dump, e.g. masks a password, the request migrations get the changed value</li>
 <li>Passes the request through all request migrations from <code>V</code> to <code>latest</code></li>
 <li>Validates the request using HEAD schemas</li>
 </ol>
