@@ -45,6 +45,7 @@ from cadwyn.exceptions import (
 
 from .._utils import Sentinel
 from ._client_values import _ClientValues, _find_client_values
+from ._extra_keys import _without_extra_keys_of_fields
 from ._hidden_fields import _remove_hidden_fields
 from .common import Endpoint, VersionedModel, VersionType
 from .data import (
@@ -764,7 +765,8 @@ class VersionBundle:
             elif not isinstance(raw_body, BaseModel):
                 body = raw_body
             else:
-                body = raw_body.model_dump(by_alias=True, exclude_unset=True)
+                with _without_extra_keys_of_fields(request, route, head_dependant, raw_body):
+                    body = raw_body.model_dump(by_alias=True, exclude_unset=True)
                 body, client_values = await _find_client_values(
                     request,
                     route,
